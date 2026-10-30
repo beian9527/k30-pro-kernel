@@ -283,6 +283,9 @@ static int adreno_probe(struct platform_device *pdev)
 	    msm_gpu_no_components())
 		return msm_gpu_probe(pdev, &a3xx_ops);
 
+	if (!adreno_has_gpu(pdev->dev.of_node))
+		return -ENODEV;
+
 	return component_add(&pdev->dev, &a3xx_ops);
 }
 
