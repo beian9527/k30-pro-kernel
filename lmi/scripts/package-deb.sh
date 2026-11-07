@@ -172,7 +172,7 @@ if [ ! -s "${OUT_DIR}/include/config/kernel.release" ]; then
     exit 1
 fi
 KERNELRELEASE="$(<"${OUT_DIR}/include/config/kernel.release")"
-if [[ ! "$KERNELRELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+-lmi[1-9][0-9]*$ ]]; then
+if [[ ! "$KERNELRELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+-(lmi[1-9][0-9]*|(stable|lts)-lmi)$ ]]; then
     echo "FATAL: invalid compiled KERNELRELEASE: ${KERNELRELEASE}" >&2
     exit 1
 fi
@@ -204,7 +204,8 @@ else
     STAMP_SCHEME="$(awk -F= '$1 == "config_hash_scheme" { print $2 }' "$BUILD_STAMP")"
     if [ "$STAMP_SCHEME" = "normalized" ]; then
         STAMP_HASH_ABI="$(awk -F= '$1 == "config_hash_abi" { print $2 }' "$BUILD_STAMP")"
-        STAMP_HASH_ABI="${STAMP_HASH_ABI:-${KERNELRELEASE##*-lmi}}"
+        STAMP_HASH_ABI="${STAMP_HASH_ABI:-${TARGET_ABI:-${KERNELRELEASE##*-lmi}}}"
+        [ -n "$STAMP_HASH_ABI" ] || STAMP_HASH_ABI=54
         CUR_CONFIG_STAMP="$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-config "${OUT_DIR}/.config" --abi "$STAMP_HASH_ABI")"
     else
         CUR_CONFIG_STAMP="$(sha256sum "${OUT_DIR}/.config" | awk '{print $1}')"
