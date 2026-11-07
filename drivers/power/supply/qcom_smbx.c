@@ -5,7 +5,8 @@
  * Author: Casey Connolly <casey.connolly@linaro.org>
  *
  * This driver is for the switch-mode battery charger and boost
- * hardware found in pmi8998 and related PMICs.
+ * hardware found in pmi8998 (SMB2) and pm8150b/pm7250b (SMB5) and
+ * related PMICs.
  */
 
 #include <linux/bits.h>
@@ -15,6 +16,7 @@
 #include <linux/kernel.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
@@ -22,6 +24,23 @@
 #include <linux/regmap.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
+
+/*
+ * Charger generations handled here.  The two differ in where the
+ * status/ICL register block lives, which status bits mean what, and
+ * the current programming step size.
+ */
+enum smb_generation {
+	SMB2,	/* pmi8998, pm660 */
+	SMB5,	/* pm7250b, pm8150b */
+};
+
+/* Offset of the ICL/POWER_PATH status block for the given generation */
+#define SMB_STATUS_BLOCK_OFFSET(chip)	\
+	((chip)->gen == SMB2 ? 0x600 : 0x100)
+
+#define SMB_ICL_STATUS(chip)		(SMB_STATUS_BLOCK_OFFSET(chip) + 0x07)
+#define SMB_POWER_PATH_STATUS(chip)	(SMB_STATUS_BLOCK_OFFSET(chip) + 0x0B)
 
 /* clang-format off */
 #define BATTERY_CHARGER_STATUS_1			0x06
@@ -56,6 +75,17 @@
 #define HOT_SL_ADC_BIT					BIT(1)
 #define COLD_SL_ADC_BIT					BIT(0)
 
+/*
+ * BATTERY_CHARGER_STATUS_7 doubles as the SMB5 battery status register:
+ * bit 1 is its battery-overvoltage flag and bits 5:2 carry its JEITA
+ * temperature state.
+ */
+#define SMB5_CHARGER_ERROR_STATUS_BAT_OV_BIT		BIT(1)
+#define SMB5_BAT_TEMP_STATUS_HOT_SOFT_BIT		BIT(5)
+#define SMB5_BAT_TEMP_STATUS_COLD_SOFT_BIT		BIT(4)
+#define SMB5_BAT_TEMP_STATUS_TOO_HOT_BIT		BIT(3)
+#define SMB5_BAT_TEMP_STATUS_TOO_COLD_BIT		BIT(2)
+
 #define CHARGING_ENABLE_CMD				0x42
 #define CHARGING_ENABLE_CMD_BIT				BIT(0)
 
@@ -78,11 +108,16 @@
 #define FLOAT_VOLTAGE_CFG				0x70
 #define FLOAT_VOLTAGE_SETTING_MASK			GENMASK(7, 0)
 
+/* SMB2 only: recharge threshold source selection */
 #define FG_UPDATE_CFG_2_SEL				0x7D
 #define SOC_LT_OTG_THRESH_SEL_BIT			BIT(3)
 #define SOC_LT_CHG_RECHARGE_THRESH_SEL_BIT		BIT(2)
 #define VBT_LT_CHG_RECHARGE_THRESH_SEL_BIT		BIT(1)
 #define IBT_LT_CHG_TERM_THRESH_SEL_BIT			BIT(0)
+
+/* SMB5 only: recharge threshold, 8-bit code (250 ~= 98% SOC) */
+#define SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG		0x7D
+#define SMB5_CHARGE_RCHG_SOC_THRESHOLD_MASK		GENMASK(7, 0)
 
 #define JEITA_EN_CFG					0x90
 #define JEITA_EN_HARDLIMIT_BIT				BIT(4)
@@ -133,9 +168,6 @@
 #define CDP_CHARGER_BIT					BIT(2)
 #define OCP_CHARGER_BIT					BIT(1)
 #define SDP_CHARGER_BIT					BIT(0)
-
-#define USBIN_CMD_IL					0x340
-#define USBIN_SUSPEND_BIT				BIT(0)
 
 #define TYPE_C_STATUS_1					0x30B
 #define UFP_TYPEC_MASK					GENMASK(7, 5)
@@ -188,9 +220,31 @@
 #define TYPEC_TRYSOURCE_DETECT_STATUS_BIT		BIT(1)
 #define TYPEC_TRYSINK_DETECT_STATUS_BIT			BIT(0)
 
+/* 0x5xx region: SMB5-only Type-C control registers */
+#define SMB5_TYPE_C_SRC_STATUS				0x508
+#define SMB5_DETECTED_SNK_TYPE_MASK			GENMASK(4, 0)
+#define SMB5_SRC_DEBUG_ACCESS_BIT			BIT(4)
+#define SMB5_SRC_RD_OPEN_BIT				BIT(3)
+#define SMB5_SRC_RD_RA_VCONN_BIT			BIT(2)
+#define SMB5_AUDIO_ACCESS_RA_RA_BIT			BIT(0)
+
+#define SMB5_TYPE_C_DEBUG_ACCESS_SINK			0x54A
+#define SMB5_TYPEC_DEBUG_ACCESS_SINK_MASK		GENMASK(4, 0)
+
+#define SMB5_TYPE_C_EXIT_STATE_CFG			0x550
+#define SMB5_BYPASS_VSAFE0V_DURING_ROLE_SWAP_BIT	BIT(3)
+#define SMB5_SEL_SRC_UPPER_REF_BIT			BIT(2)
+#define SMB5_EXIT_SNK_BASED_ON_CC_BIT			BIT(0)
+
+#define USBIN_CMD_IL					0x340
+#define USBIN_SUSPEND_BIT				BIT(0)
+
 #define CMD_APSD					0x341
-#define ICL_OVERRIDE_BIT				BIT(1)
 #define APSD_RERUN_BIT					BIT(0)
+
+/* SMB5 moved the input-current-limit override to its own command reg */
+#define CMD_ICL_OVERRIDE				0x342
+#define ICL_OVERRIDE_BIT				BIT(0)
 
 #define TYPE_C_CFG					0x358
 #define APSD_START_ON_CC_BIT				BIT(7)
@@ -303,10 +357,12 @@
 #define AICL_SWITCH_ENABLE_BIT				BIT(1)
 #define ZIN_ICL_ENABLE_BIT				BIT(0)
 
-#define ICL_STATUS					0x607
+/*
+ * ICL_STATUS / POWER_PATH_STATUS sit in a generation-dependent block,
+ * see SMB_ICL_STATUS() / SMB_POWER_PATH_STATUS() above.
+ */
 #define INPUT_CURRENT_LIMIT_MASK			GENMASK(7, 0)
 
-#define POWER_PATH_STATUS				0x60B
 #define P_PATH_INPUT_SS_DONE_BIT			BIT(7)
 #define P_PATH_USBIN_SUSPEND_STS_BIT			BIT(6)
 #define P_PATH_DCIN_SUSPEND_STS_BIT			BIT(5)
@@ -315,8 +371,8 @@
 #define P_PATH_POWER_PATH_MASK				GENMASK(2, 1)
 #define P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT		BIT(0)
 
-#define BARK_BITE_WDOG_PET				0x643
-#define BARK_BITE_WDOG_PET_BIT				BIT(0)
+#define AICL_CMD					0x644
+#define RESTART_AICL_BIT				BIT(1)
 
 #define WD_CFG						0x651
 #define WATCHDOG_TRIGGER_AFP_EN_BIT			BIT(7)
@@ -348,10 +404,17 @@
 #define SDP_CURRENT_UA					500000
 #define CDP_CURRENT_UA					1500000
 #define DCP_CURRENT_UA					1500000
-#define CURRENT_MAX_UA					DCP_CURRENT_UA
 
-/* pmi8998 registers represent current in increments of 1/40th of an amp */
-#define CURRENT_SCALE_FACTOR				25000
+/*
+ * Battery-side fast-charge limit used when the board does not override it
+ * with "qcom,fast-charge-current-max-microamp".  1.95 A is the value the
+ * lmi thermal budget was validated with; it is always clamped to the
+ * battery's constant-charge-current-max-microamp below.
+ */
+#define FAST_CHARGE_CURRENT_UA_DEFAULT			1950000
+
+/* AICL rerun interval encoding for AICL_RERUN_TIME_CFG */
+#define AICL_RERUN_TIME_3S				0x0
 /* clang-format on */
 
 enum charger_status {
@@ -378,9 +441,15 @@ struct smb_init_register {
  * @base:		Base address for smb registers
  * @regmap:		Register map
  * @batt_info:		Battery data from DT
+ * @batt_info_fallback:	Local battery description used when DT has none
+ * @gen:		Charger generation (SMB2 / SMB5)
+ * @icl_step_ua:	ICL register step size in uA
+ * @icl_max_ua:		Maximum programmable input current in uA
+ * @icl_user_lock:	Serializes the ICL cap and hardware programming
+ * @icl_user_ua:	Userspace input current cap in uA
+ * @icl_user_set:	Whether a userspace cap is in effect
  * @status_change_work: Worker to handle plug/unplug events
  * @cable_irq:		USB plugin IRQ
- * @wakeup_enabled:	If the cable IRQ will cause a wakeup
  * @usb_in_i_chan:	USB_IN current measurement channel
  * @usb_in_v_chan:	USB_IN voltage measurement channel
  * @chg_psy:		Charger power supply instance
@@ -391,10 +460,21 @@ struct smb_chip {
 	unsigned int base;
 	struct regmap *regmap;
 	struct power_supply_battery_info *batt_info;
+	/*
+	 * Kept inside @smb_chip so the fallback lives exactly as long as the
+	 * chip and can never be freed under a running status_change_work.
+	 */
+	struct power_supply_battery_info batt_info_fallback;
+
+	enum smb_generation gen;
+	unsigned int icl_step_ua;
+	unsigned int icl_max_ua;
+	struct mutex icl_user_lock;	/* ICL policy and hardware writes */
+	unsigned int icl_user_ua;
+	bool icl_user_set;
 
 	struct delayed_work status_change_work;
 	int cable_irq;
-	bool wakeup_enabled;
 
 	struct iio_channel *usb_in_i_chan;
 	struct iio_channel *usb_in_v_chan;
@@ -402,13 +482,25 @@ struct smb_chip {
 	struct power_supply *chg_psy;
 };
 
+/* Per-variant parameters, selected through the .data of the match table */
+struct smb_variant {
+	const char *name;
+	enum smb_generation gen;
+	unsigned int icl_step_ua;
+	unsigned int icl_max_ua;
+	const struct smb_init_register *init_seq;
+	size_t init_seq_len;
+};
+
 static enum power_supply_property smb_properties[] = {
 	POWER_SUPPLY_PROP_MANUFACTURER,
 	POWER_SUPPLY_PROP_MODEL_NAME,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_USB_TYPE,
@@ -419,7 +511,8 @@ static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
 	unsigned int stat;
 	int rc;
 
-	rc = regmap_read(chip->regmap, chip->base + POWER_PATH_STATUS, &stat);
+	rc = regmap_read(chip->regmap, chip->base + SMB_POWER_PATH_STATUS(chip),
+			 &stat);
 	if (rc < 0) {
 		dev_err(chip->dev, "Couldn't read power path status: %d\n", rc);
 		return rc;
@@ -474,9 +567,41 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 	return 0;
 }
 
+/*
+ * Battery overvoltage flag: lives in different registers per
+ * generation.  Returns 1 when in OV state, 0 otherwise, or a negative
+ * errno.
+ */
+static int smbx_bat_ov_status(struct smb_chip *chip)
+{
+	u16 reg;
+	u32 mask;
+	u32 val;
+	int rc;
+
+	switch (chip->gen) {
+	case SMB2:
+		reg = BATTERY_CHARGER_STATUS_2;
+		mask = CHARGER_ERROR_STATUS_BAT_OV_BIT;
+		break;
+	case SMB5:
+		reg = BATTERY_CHARGER_STATUS_7;
+		mask = SMB5_CHARGER_ERROR_STATUS_BAT_OV_BIT;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	rc = regmap_read(chip->regmap, chip->base + reg, &val);
+	if (rc)
+		return rc;
+
+	return !!(val & mask);
+}
+
 static int smb_get_prop_status(struct smb_chip *chip, int *val)
 {
-	unsigned char stat[2];
+	unsigned int stat;
 	int usb_online = 0;
 	int rc;
 
@@ -486,22 +611,27 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 		return rc;
 	}
 
-	rc = regmap_bulk_read(chip->regmap,
-			      chip->base + BATTERY_CHARGER_STATUS_1, &stat, 2);
+	rc = regmap_read(chip->regmap,
+			 chip->base + BATTERY_CHARGER_STATUS_1, &stat);
 	if (rc < 0) {
 		dev_err(chip->dev, "Failed to read charging status ret=%d\n",
 			rc);
 		return rc;
 	}
 
-	if (stat[1] & CHARGER_ERROR_STATUS_BAT_OV_BIT) {
+	rc = smbx_bat_ov_status(chip);
+	if (rc < 0)
+		return rc;
+
+	/* In overvoltage state */
+	if (rc == 1) {
 		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		return 0;
 	}
 
-	stat[0] = stat[0] & BATTERY_CHARGER_STATUS_MASK;
+	stat = stat & BATTERY_CHARGER_STATUS_MASK;
 
-	switch (stat[0]) {
+	switch (stat) {
 	case TRICKLE_CHARGE:
 	case PRE_CHARGE:
 	case FAST_CHARGE:
@@ -522,29 +652,287 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 	}
 }
 
-static inline int smb_get_current_limit(struct smb_chip *chip,
-					 unsigned int *val)
+/*
+ * POWER_SUPPLY_PROP_CURRENT_MAX describes what the attached adapter can
+ * deliver, i.e. the BC1.2/APSD detection result.  It must not be derived
+ * from the input limit currently programmed into the charger: userspace
+ * lowers that limit for thermal reasons, and reading the lowered limit
+ * back as "capability" turned every throttle step into a permanent cap
+ * (PWR-X1).  The programmed limit is exposed through
+ * POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT and accepts writes instead.
+ */
+static int smb_get_current_max(struct smb_chip *chip, unsigned int *val)
 {
-	int rc = regmap_read(chip->regmap, chip->base + ICL_STATUS, val);
+	int charger_type;
+	int usb_online = 0;
+	int rc;
+
+	rc = smb_get_prop_usb_online(chip, &usb_online);
+	if (rc < 0)
+		return rc;
+	if (!usb_online) {
+		*val = 0;
+		return 0;
+	}
+
+	rc = smb_apsd_get_charger_type(chip, &charger_type);
+	if (rc == -EAGAIN ||
+	    (rc == 0 && charger_type == POWER_SUPPLY_USB_TYPE_UNKNOWN)) {
+		/* No established contract yet: retain the conservative USB cap. */
+		*val = min(SDP_CURRENT_UA, chip->icl_max_ua);
+		return 0;
+	}
+	if (rc < 0)
+		return rc;
+
+	switch (charger_type) {
+	case POWER_SUPPLY_USB_TYPE_CDP:
+		*val = CDP_CURRENT_UA;
+		break;
+	case POWER_SUPPLY_USB_TYPE_DCP:
+		/* BC1.2 does not establish any higher input-current contract. */
+		*val = DCP_CURRENT_UA;
+		break;
+	case POWER_SUPPLY_USB_TYPE_SDP:
+	default:
+		*val = SDP_CURRENT_UA;
+		break;
+	}
+
+	*val = min(*val, chip->icl_max_ua);
+	return 0;
+}
+
+static inline int smb_get_configured_current_limit(struct smb_chip *chip,
+						   unsigned int *val)
+{
+	int rc = regmap_read(chip->regmap,
+			     chip->base + USBIN_CURRENT_LIMIT_CFG, val);
 
 	if (rc >= 0)
-		*val *= CURRENT_SCALE_FACTOR;
+		*val = (*val & INPUT_CURRENT_LIMIT_MASK) * chip->icl_step_ua;
 	return rc;
+}
+
+/*
+ * Present input current.  On SMB5 the buck/boost converter sits
+ * between USBIN and the measurement shunt, so the raw ADC reading
+ * needs a generation-specific scale factor that also depends on
+ * whether a sink is attached.
+ *
+ * The usbin_i channel is the ADC5 USB_IN_I channel, which reports a
+ * voltage in uV (drivers/iio/adc/qcom-spmi-adc5.c maps it through
+ * SCALE_HW_CALIB_DEFAULT, i.e. qcom_vadc_scale_hw_calib_volt).  The
+ * factors below therefore fold the sense resistor and the
+ * current-sense amplifier gain into one constant:
+ *
+ *	uA = uV * 100 / 40  ->  2.5 uA/uV (sink attached)
+ *	uA = uV * 100 / 20  ->  5.0 uA/uV (nothing attached)
+ *
+ * i.e. a 10 mOhm shunt with 40x resp. 20x gain (1000 / 10 / 40 = 2.5,
+ * 1000 / 10 / 20 = 5).  Neither value is documented anywhere in this
+ * tree; both come from the vendor SMB5 read path, so this is a board
+ * assumption until a USB ammeter comparison confirms it (PWR-N1).
+ * A wrong scale here only affects this diagnostic property: the
+ * charging control loop uses the input current limit, not this value.
+ */
+static int smb_get_current_now(struct smb_chip *chip, int *val)
+{
+	unsigned int stat;
+	bool sink_connected;
+	int usb_online = 0;
+	int rc;
+
+	rc = smb_get_prop_usb_online(chip, &usb_online);
+	if (rc < 0)
+		return rc;
+	if (!usb_online) {
+		*val = 0;
+		return 0;
+	}
+
+	rc = iio_read_channel_processed(chip->usb_in_i_chan, val);
+	if (rc < 0 || chip->gen == SMB2)
+		return rc;
+
+	rc = regmap_read(chip->regmap, chip->base + SMB5_TYPE_C_SRC_STATUS,
+			 &stat);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't read type-C status rc=%d\n", rc);
+		return rc;
+	}
+
+	switch (stat & SMB5_DETECTED_SNK_TYPE_MASK) {
+	case SMB5_AUDIO_ACCESS_RA_RA_BIT:
+	case SMB5_SRC_DEBUG_ACCESS_BIT:
+	case SMB5_SRC_RD_RA_VCONN_BIT:
+	case SMB5_SRC_RD_OPEN_BIT:
+		sink_connected = true;
+		break;
+	default:
+		sink_connected = false;
+		break;
+	}
+
+	if (sink_connected)
+		*val = DIV_ROUND_CLOSEST(*val * 100, 40);
+	else
+		*val = DIV_ROUND_CLOSEST(*val * 100, 20);
+
+	return rc;
+}
+
+static int smb_run_aicl(struct smb_chip *chip)
+{
+	int usb_online = 0;
+	int rc;
+
+	if (chip->gen != SMB5)
+		return 0;
+
+	rc = smb_get_prop_usb_online(chip, &usb_online);
+	if (rc < 0 || !usb_online)
+		return rc;
+
+	return regmap_write_bits(chip->regmap, chip->base + AICL_CMD,
+				 RESTART_AICL_BIT, RESTART_AICL_BIT);
+}
+
+static int smb_set_float_voltage(struct smb_chip *chip, unsigned int voltage_uv)
+{
+	unsigned int min_uv, max_uv, step_uv, val_raw;
+
+	if (chip->gen == SMB5) {
+		min_uv = 3600000;
+		max_uv = 4790000;
+		step_uv = 10000;
+	} else {
+		min_uv = 3487500;
+		max_uv = 4920000;
+		step_uv = 7500;
+	}
+
+	if (voltage_uv < min_uv || voltage_uv > max_uv)
+		return -EINVAL;
+
+	val_raw = (voltage_uv - min_uv) / step_uv;
+	/* Preserve the existing SMB2 encoding; SMB5 starts at raw zero. */
+	if (chip->gen == SMB2)
+		val_raw++;
+
+	return regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
+				  FLOAT_VOLTAGE_SETTING_MASK, val_raw);
 }
 
 static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 {
-	unsigned char val_raw;
+	unsigned int val_raw;
+	int rc;
 
-	if (val > 4800000) {
+	lockdep_assert_held(&chip->icl_user_lock);
+
+	if (val < chip->icl_step_ua || val > chip->icl_max_ua) {
 		dev_err(chip->dev,
-			"Can't set current limit higher than 4800000uA");
+			"current limit %u uA outside valid range %u-%u uA\n",
+			val, chip->icl_step_ua, chip->icl_max_ua);
 		return -EINVAL;
 	}
-	val_raw = val / CURRENT_SCALE_FACTOR;
 
-	return regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
-			    val_raw);
+	val_raw = val / chip->icl_step_ua;
+
+	/*
+	 * SMB5 needs the ICL override latched after APSD for the
+	 * programmed limit to actually apply.
+	 */
+	if (chip->gen == SMB5) {
+		rc = regmap_update_bits(chip->regmap,
+					chip->base + USBIN_LOAD_CFG,
+					ICL_OVERRIDE_AFTER_APSD_BIT,
+					ICL_OVERRIDE_AFTER_APSD_BIT);
+		if (rc < 0)
+			return rc;
+	}
+
+	rc = regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
+			  val_raw);
+	if (rc < 0)
+		return rc;
+
+	/*
+	 * USBIN_LOAD_CFG only arms the post-APSD override.  The command
+	 * register is what actually latches the newly programmed limit on
+	 * SMB5; without it the write above is ignored by the charger.
+	 */
+	if (chip->gen == SMB5) {
+		rc = regmap_update_bits(chip->regmap,
+					chip->base + CMD_ICL_OVERRIDE,
+					ICL_OVERRIDE_BIT, ICL_OVERRIDE_BIT);
+		if (rc < 0)
+			return rc;
+	}
+
+	rc = smb_run_aicl(chip);
+	if (rc < 0)
+		dev_warn(chip->dev, "Couldn't restart AICL rc=%d\n", rc);
+
+	return 0;
+}
+
+static int smb_update_current_limit(struct smb_chip *chip,
+				    unsigned int current_ua)
+{
+	int rc;
+
+	mutex_lock(&chip->icl_user_lock);
+	if (chip->icl_user_set)
+		current_ua = min(current_ua, chip->icl_user_ua);
+	rc = smb_set_current_limit(chip, current_ua);
+	mutex_unlock(&chip->icl_user_lock);
+
+	return rc;
+}
+
+/*
+ * Userspace input current cap: writing a value below the maximum
+ * clamps every future limit decision (including the automatic ones
+ * made on plug events); writing the maximum clears the cap.  This is
+ * the knob the thermal/charging daemon on lmi uses.
+ */
+static int smb_set_user_current_limit(struct smb_chip *chip, unsigned int val)
+{
+	unsigned int protocol_ua;
+	int rc;
+
+	if (val < chip->icl_step_ua || val > chip->icl_max_ua) {
+		dev_err(chip->dev,
+			"current limit %u uA outside valid range %u-%u uA\n",
+			val, chip->icl_step_ua, chip->icl_max_ua);
+		return -EINVAL;
+	}
+
+	mutex_lock(&chip->icl_user_lock);
+	if (val == chip->icl_max_ua) {
+		chip->icl_user_set = false;
+		rc = 0;
+	} else {
+		/* A user cap must never raise the detected protocol ceiling. */
+		rc = smb_get_current_max(chip, &protocol_ua);
+		if (!rc && protocol_ua > 0)
+			rc = smb_set_current_limit(chip, min(val, protocol_ua));
+		if (!rc) {
+			chip->icl_user_ua = val;
+			chip->icl_user_set = true;
+		}
+	}
+	mutex_unlock(&chip->icl_user_lock);
+	if (rc < 0)
+		return rc;
+
+	if (val == chip->icl_max_ua)
+		schedule_delayed_work(&chip->status_change_work, 0);
+
+	power_supply_changed(chip->chg_psy);
+	return 0;
 }
 
 static void smb_status_change_work(struct work_struct *work)
@@ -557,7 +945,7 @@ static void smb_status_change_work(struct work_struct *work)
 	chip = container_of(work, struct smb_chip, status_change_work.work);
 
 	smb_get_prop_usb_online(chip, &usb_online);
-	if (!usb_online)
+	if (!usb_online || !chip->batt_info)
 		return;
 
 	for (count = 0; count < 3; count++) {
@@ -595,32 +983,32 @@ static void smb_status_change_work(struct work_struct *work)
 		break;
 	}
 
-	smb_set_current_limit(chip, current_ua);
+	current_ua = min(current_ua, chip->icl_max_ua);
+	rc = smb_update_current_limit(chip, current_ua);
+	if (rc < 0)
+		return;
+
 	power_supply_changed(chip->chg_psy);
 }
 
 static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
-			     int *val)
+			    int *val)
 {
+	int usb_online = 0;
 	int rc;
-	union power_supply_propval status;
 
-	rc = power_supply_get_property(chip->chg_psy, POWER_SUPPLY_PROP_STATUS,
-				       &status);
-	if (rc < 0 || status.intval != POWER_SUPPLY_STATUS_CHARGING) {
+	rc = smb_get_prop_usb_online(chip, &usb_online);
+	if (rc < 0)
+		return rc;
+	if (!usb_online) {
 		*val = 0;
 		return 0;
-	}
-
-	if (IS_ERR(chan)) {
-		dev_err(chip->dev, "Failed to chan, err = %li", PTR_ERR(chan));
-		return PTR_ERR(chan);
 	}
 
 	return iio_read_channel_processed(chan, val);
 }
 
-static int smb_get_prop_health(struct smb_chip *chip, int *val)
+static int smb2_get_prop_health(struct smb_chip *chip, int *val)
 {
 	int rc;
 	unsigned int stat;
@@ -654,11 +1042,101 @@ static int smb_get_prop_health(struct smb_chip *chip, int *val)
 	}
 }
 
+static int smb5_get_prop_health(struct smb_chip *chip, int *val)
+{
+	int rc;
+	unsigned int stat;
+
+	rc = smbx_bat_ov_status(chip);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't determine overvoltage status\n");
+		return rc;
+	}
+	if (rc) {
+		dev_err(chip->dev, "battery over-voltage\n");
+		*val = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+		return 0;
+	}
+
+	rc = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_7,
+			 &stat);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't read charger status 7 rc=%d\n", rc);
+		return rc;
+	}
+
+	if (stat & SMB5_BAT_TEMP_STATUS_TOO_COLD_BIT)
+		*val = POWER_SUPPLY_HEALTH_COLD;
+	else if (stat & SMB5_BAT_TEMP_STATUS_TOO_HOT_BIT)
+		*val = POWER_SUPPLY_HEALTH_OVERHEAT;
+	else if (stat & SMB5_BAT_TEMP_STATUS_COLD_SOFT_BIT)
+		*val = POWER_SUPPLY_HEALTH_COOL;
+	else if (stat & SMB5_BAT_TEMP_STATUS_HOT_SOFT_BIT)
+		*val = POWER_SUPPLY_HEALTH_WARM;
+	else
+		*val = POWER_SUPPLY_HEALTH_GOOD;
+
+	return 0;
+}
+
+static int smb_get_prop_health(struct smb_chip *chip, int *val)
+{
+	if (chip->gen == SMB5)
+		return smb5_get_prop_health(chip, val);
+
+	return smb2_get_prop_health(chip, val);
+}
+
+static int smb_get_charge_behaviour(struct smb_chip *chip, int *val)
+{
+	unsigned int stat;
+	int rc;
+
+	rc = regmap_read(chip->regmap, chip->base + CHARGING_ENABLE_CMD, &stat);
+	if (rc < 0)
+		return rc;
+
+	if (stat & CHARGING_ENABLE_CMD_BIT)
+		*val = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+	else
+		*val = POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+
+	return 0;
+}
+
+static int smb_set_charge_behaviour(struct smb_chip *chip, int val)
+{
+	unsigned int enable;
+	int rc;
+
+	switch (val) {
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+		enable = CHARGING_ENABLE_CMD_BIT;
+		break;
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+		enable = 0;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	rc = regmap_update_bits(chip->regmap,
+				chip->base + CHARGING_ENABLE_CMD,
+				CHARGING_ENABLE_CMD_BIT, enable);
+	if (rc < 0)
+		return rc;
+
+	power_supply_changed(chip->chg_psy);
+	return 0;
+}
+
 static int smb_get_property(struct power_supply *psy,
-			     enum power_supply_property psp,
+			    enum power_supply_property psp,
 			     union power_supply_propval *val)
 {
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
+	unsigned int current_max;
+	int rc;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_MANUFACTURER:
@@ -668,17 +1146,26 @@ static int smb_get_property(struct power_supply *psy,
 		val->strval = chip->name;
 		return 0;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
-		return smb_get_current_limit(chip, &val->intval);
+		/* Adapter capability, never the limit userspace programmed. */
+		rc = smb_get_current_max(chip, &current_max);
+		if (rc < 0)
+			return rc;
+		val->intval = current_max;
+		return 0;
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		return smb_get_configured_current_limit(chip, &val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		return smb_get_iio_chan(chip, chip->usb_in_i_chan,
-					 &val->intval);
+		return smb_get_current_now(chip, &val->intval);
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		return smb_get_iio_chan(chip, chip->usb_in_v_chan,
-					 &val->intval);
+		rc = smb_get_iio_chan(chip, chip->usb_in_v_chan,
+				      &val->intval);
+		return rc;
 	case POWER_SUPPLY_PROP_ONLINE:
 		return smb_get_prop_usb_online(chip, &val->intval);
 	case POWER_SUPPLY_PROP_STATUS:
 		return smb_get_prop_status(chip, &val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		return smb_get_charge_behaviour(chip, &val->intval);
 	case POWER_SUPPLY_PROP_HEALTH:
 		return smb_get_prop_health(chip, &val->intval);
 	case POWER_SUPPLY_PROP_USB_TYPE:
@@ -690,17 +1177,26 @@ static int smb_get_property(struct power_supply *psy,
 }
 
 static int smb_set_property(struct power_supply *psy,
-			     enum power_supply_property psp,
+			    enum power_supply_property psp,
 			     const union power_supply_propval *val)
 {
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
 
 	switch (psp) {
-	case POWER_SUPPLY_PROP_STATUS:
-		return regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
-					  USBIN_SUSPEND_BIT, !val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
-		return smb_set_current_limit(chip, val->intval);
+		/*
+		 * Read-only: CURRENT_MAX reports the adapter capability.  If it
+		 * accepted writes, the next read would return the written value
+		 * as capability and userspace would ratchet its own limit down
+		 * (PWR-X1).  INPUT_CURRENT_LIMIT is the writable knob.
+		 */
+		return -EINVAL;
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		if (val->intval < 0)
+			return -EINVAL;
+		return smb_set_user_current_limit(chip, val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		return smb_set_charge_behaviour(chip, val->intval);
 	default:
 		dev_err(chip->dev, "No setter for property: %d\n", psp);
 		return -EINVAL;
@@ -708,11 +1204,11 @@ static int smb_set_property(struct power_supply *psy,
 }
 
 static int smb_property_is_writable(struct power_supply *psy,
-				     enum power_supply_property psp)
+				    enum power_supply_property psp)
 {
 	switch (psp) {
-	case POWER_SUPPLY_PROP_STATUS:
-	case POWER_SUPPLY_PROP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return 1;
 	default:
 		return 0;
@@ -722,14 +1218,21 @@ static int smb_property_is_writable(struct power_supply *psy,
 static irqreturn_t smb_handle_batt_overvoltage(int irq, void *data)
 {
 	struct smb_chip *chip = data;
-	unsigned int status;
+	int ov;
 
-	regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
-		    &status);
+	ov = smbx_bat_ov_status(chip);
+	if (ov < 0) {
+		dev_err(chip->dev, "Couldn't read battery OV status rc=%d\n", ov);
+		return IRQ_HANDLED;
+	}
 
-	if (status & CHARGER_ERROR_STATUS_BAT_OV_BIT) {
+	if (ov) {
 		/* The hardware stops charging automatically */
 		dev_err(chip->dev, "battery overvoltage detected\n");
+		power_supply_changed(chip->chg_psy);
+	} else {
+		/* Report the clearing edge so userspace can resume charging. */
+		dev_info(chip->dev, "battery overvoltage cleared\n");
 		power_supply_changed(chip->chg_psy);
 	}
 
@@ -757,24 +1260,11 @@ static irqreturn_t smb_handle_usb_icl_change(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static irqreturn_t smb_handle_wdog_bark(int irq, void *data)
-{
-	struct smb_chip *chip = data;
-	int rc;
-
-	power_supply_changed(chip->chg_psy);
-
-	rc = regmap_write(chip->regmap, BARK_BITE_WDOG_PET,
-			  BARK_BITE_WDOG_PET_BIT);
-	if (rc < 0)
-		dev_err(chip->dev, "Couldn't pet the dog rc=%d\n", rc);
-
-	return IRQ_HANDLED;
-}
-
 static const struct power_supply_desc smb_psy_desc = {
-	.name = "pmi8998_charger",
+	.name = "qcom-smbx-charger",
 	.type = POWER_SUPPLY_TYPE_USB,
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
 	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
@@ -786,8 +1276,8 @@ static const struct power_supply_desc smb_psy_desc = {
 	.property_is_writeable = smb_property_is_writable,
 };
 
-/* Init sequence derived from vendor downstream driver */
-static const struct smb_init_register smb_init_seq[] = {
+/* SMB2 (pmi8998/pm660) init sequence, derived from the vendor driver */
+static const struct smb_init_register smb2_init_seq[] = {
 	{ .addr = AICL_RERUN_TIME_CFG, .mask = AICL_RERUN_TIME_MASK, .val = 0 },
 	/*
 	 * By default configure us as an upstream facing port
@@ -878,28 +1368,149 @@ static const struct smb_init_register smb_init_seq[] = {
 	 */
 	{ .addr = PRE_CHARGE_CURRENT_CFG,
 	  .mask = PRE_CHARGE_CURRENT_SETTING_MASK,
-	  .val = 500000 / CURRENT_SCALE_FACTOR },
-	/*
-	 * This overrides all of the current limit options exposed to userspace
-	 * and prevents the device from pulling more than ~1A. This is done
-	 * to minimise potential fire hazard risks.
-	 */
-	{ .addr = FAST_CHARGE_CURRENT_CFG,
-	  .mask = FAST_CHARGE_CURRENT_SETTING_MASK,
-	  .val = 1000000 / CURRENT_SCALE_FACTOR },
+	  /* 20 * 25 mA step = 500 mA */
+	  .val = 20 },
 };
 
-static int smb_init_hw(struct smb_chip *chip)
+/*
+ * SMB5 (pm8150b/pm7250b) init sequence, derived from the vendor driver
+ * for the lmi charger bring-up.
+ */
+static const struct smb_init_register smb5_init_seq[] = {
+	/* Make sure USBIN is not suspended */
+	{ .addr = USBIN_CMD_IL, .mask = USBIN_SUSPEND_BIT, .val = 0 },
+	{ .addr = SMB5_TYPE_C_EXIT_STATE_CFG,
+	  .mask = SMB5_SEL_SRC_UPPER_REF_BIT,
+	  .val = SMB5_SEL_SRC_UPPER_REF_BIT },
+	/*
+	 * Disable Type-C factory mode and stay in Attached.SRC state when
+	 * VCONN over-current happens.
+	 */
+	{ .addr = TYPE_C_CFG,
+	  .mask = APSD_START_ON_CC_BIT,
+	  .val = 0 },
+	{ .addr = SMB5_TYPE_C_DEBUG_ACCESS_SINK,
+	  .mask = SMB5_TYPEC_DEBUG_ACCESS_SINK_MASK,
+	  .val = 0x17 },
+	/* Configure VBUS for software control */
+	{ .addr = OTG_CFG, .mask = OTG_EN_SRC_CFG_BIT, .val = 0 },
+	/* Recharge when the state of charge drops below 98%. */
+	{ .addr = SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG,
+	  .mask = SMB5_CHARGE_RCHG_SOC_THRESHOLD_MASK,
+	  .val = 250 },
+	/*
+	 * Charger enable source, termination and recharge policy.  Without
+	 * this write every one of these bits keeps whatever ABL left behind,
+	 * which is why charge_behaviour = inhibit-charge could not be trusted
+	 * to actually stop charging (PWR-N2).
+	 *
+	 * CHGR_CFG2 (0x51) and its bit assignment are shared with the SMB2
+	 * block above (see the smb2_init_seq entry and CHGR_CFG2's bit
+	 * definitions); the values mirror both that entry and the downstream
+	 * defaults it was derived from:
+	 *  CHG_EN_SRC      = 0  enable comes from software
+	 *                       (CHARGING_ENABLE_CMD), not the enable pin
+	 *  CHG_EN_POLARITY = 0  enable pin polarity, only meaningful for
+	 *                       hardware control, kept at its reset value
+	 *  I_TERM          = 0  charge termination enabled
+	 *  AUTO_RECHG      = 0  automatic recharge when the battery is full
+	 *  CHARGER_INHIBIT = 1  let the charger also inhibit itself based on
+	 *                       battery voltage
+	 * PRETOFAST_TRANSITION, BAT_OV_ECC and EN_ANALOG_DROP_IN_VBATT stay
+	 * cleared, as in the SMB2 sequence.  Written before
+	 * CHARGING_ENABLE_CMD so the software enable is already in effect.
+	 */
+	{ .addr = CHGR_CFG2,
+	  .mask = CHG_EN_SRC_BIT | CHG_EN_POLARITY_BIT |
+		  PRETOFAST_TRANSITION_CFG_BIT | BAT_OV_ECC_BIT | I_TERM_BIT |
+		  AUTO_RECHG_BIT | EN_ANALOG_DROP_IN_VBATT_BIT |
+		  CHARGER_INHIBIT_BIT,
+	  .val = CHARGER_INHIBIT_BIT },
+	/* Enable charging */
+	{ .addr = CHARGING_ENABLE_CMD,
+	  .mask = CHARGING_ENABLE_CMD_BIT,
+	  .val = CHARGING_ENABLE_CMD_BIT },
+	/* Enable BC1.2 automatic source detection */
+	{ .addr = USBIN_OPTIONS_1_CFG,
+	  .mask = AUTO_SRC_DETECT_BIT,
+	  .val = AUTO_SRC_DETECT_BIT },
+	/* Set the default SDP charger type to a 500mA USB 2.0 port */
+	{ .addr = USBIN_ICL_OPTIONS,
+	  .mask = USBIN_MODE_CHG_BIT,
+	  .val = USBIN_MODE_CHG_BIT },
+	{ .addr = CMD_ICL_OVERRIDE,
+	  .mask = ICL_OVERRIDE_BIT,
+	  .val = 0 },
+	{ .addr = USBIN_LOAD_CFG,
+	  .mask = ICL_OVERRIDE_AFTER_APSD_BIT,
+	  .val = 0 },
+	/* Disable watchdog */
+	{ .addr = SNARL_BARK_BITE_WD_CFG, .mask = 0xff, .val = 0 },
+	{ .addr = WD_CFG,
+	  .mask = WATCHDOG_TRIGGER_AFP_EN_BIT | WDOG_TIMER_EN_ON_PLUGIN_BIT |
+		  BARK_WDOG_INT_EN_BIT,
+	  .val = 0 },
+	/*
+	 * Enable Automatic Input Current Limit: ramp the input current up
+	 * on a wall charger and back off on collapse, and rerun the
+	 * measurement periodically.
+	 */
+	{ .addr = USBIN_AICL_OPTIONS_CFG,
+	  .mask = USBIN_AICL_RERUN_EN_BIT | USBIN_AICL_ADC_EN_BIT |
+		  USBIN_AICL_EN_BIT | SUSPEND_ON_COLLAPSE_USBIN_BIT,
+	  .val = USBIN_AICL_RERUN_EN_BIT | USBIN_AICL_ADC_EN_BIT |
+		 USBIN_AICL_EN_BIT | SUSPEND_ON_COLLAPSE_USBIN_BIT },
+};
+
+static const struct smb_variant pmi8998_variant = {
+	.name = "pmi8998",
+	.gen = SMB2,
+	.icl_step_ua = 25000,
+	.icl_max_ua = 4800000,
+	.init_seq = smb2_init_seq,
+	.init_seq_len = ARRAY_SIZE(smb2_init_seq),
+};
+
+static const struct smb_variant pm660_variant = {
+	.name = "pm660",
+	.gen = SMB2,
+	.icl_step_ua = 25000,
+	.icl_max_ua = 4800000,
+	.init_seq = smb2_init_seq,
+	.init_seq_len = ARRAY_SIZE(smb2_init_seq),
+};
+
+static const struct smb_variant pm8150b_variant = {
+	.name = "pm8150b",
+	.gen = SMB5,
+	.icl_step_ua = 50000,
+	.icl_max_ua = 5000000,
+	.init_seq = smb5_init_seq,
+	.init_seq_len = ARRAY_SIZE(smb5_init_seq),
+};
+
+static const struct smb_variant pm7250b_variant = {
+	.name = "pm7250b",
+	.gen = SMB5,
+	.icl_step_ua = 50000,
+	.icl_max_ua = 5000000,
+	.init_seq = smb5_init_seq,
+	.init_seq_len = ARRAY_SIZE(smb5_init_seq),
+};
+
+static int smb_init_hw(struct smb_chip *chip,
+		       const struct smb_init_register *init_seq,
+		       size_t init_seq_len)
 {
 	int rc, i;
 
-	for (i = 0; i < ARRAY_SIZE(smb_init_seq); i++) {
+	for (i = 0; i < init_seq_len; i++) {
 		dev_dbg(chip->dev, "%d: Writing 0x%02x to 0x%02x\n", i,
-			smb_init_seq[i].val, smb_init_seq[i].addr);
+			init_seq[i].val, init_seq[i].addr);
 		rc = regmap_update_bits(chip->regmap,
-					chip->base + smb_init_seq[i].addr,
-					smb_init_seq[i].mask,
-					smb_init_seq[i].val);
+					chip->base + init_seq[i].addr,
+					init_seq[i].mask,
+					init_seq[i].val);
 		if (rc < 0)
 			return dev_err_probe(chip->dev, rc,
 					     "%s: init command %d failed\n",
@@ -909,8 +1520,21 @@ static int smb_init_hw(struct smb_chip *chip)
 	return 0;
 }
 
+static void smb_disable_charging(void *data)
+{
+	struct smb_chip *chip = data;
+
+	/*
+	 * If probe fails after the hardware has been enabled (or the driver
+	 * is unbound), leave the charger in a safe state instead of letting
+	 * it continue with a partially configured current limit.
+	 */
+	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+			   CHARGING_ENABLE_CMD_BIT, 0);
+}
+
 static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
-			 irqreturn_t (*handler)(int irq, void *data))
+			irqreturn_t (*handler)(int irq, void *data))
 {
 	int irqnum;
 	int rc;
@@ -922,7 +1546,8 @@ static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
 	rc = devm_request_threaded_irq(chip->dev, irqnum, NULL, handler,
 				       IRQF_ONESHOT, name, chip);
 	if (rc < 0)
-		return rc;
+		return dev_err_probe(chip->dev, rc, "Couldn't request irq %s\n",
+				     name);
 
 	if (irq)
 		*irq = irqnum;
@@ -932,10 +1557,13 @@ static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
 
 static int smb_probe(struct platform_device *pdev)
 {
+	const struct smb_variant *variant;
 	struct power_supply_config supply_config = {};
 	struct power_supply_desc *desc;
 	struct smb_chip *chip;
-	int rc, irq;
+	unsigned int fast_charge_max_ua, jeita;
+	bool have_batt_info, have_cc;
+	int rc, irq, vmax;
 
 	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
 	if (!chip)
@@ -954,6 +1582,20 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc,
 				     "Couldn't read base address\n");
 
+	variant = device_get_match_data(chip->dev);
+	if (!variant)
+		return dev_err_probe(chip->dev, -ENODEV,
+				     "missing charger variant data\n");
+
+	chip->gen = variant->gen;
+	chip->icl_step_ua = variant->icl_step_ua;
+	chip->icl_max_ua = variant->icl_max_ua;
+	mutex_init(&chip->icl_user_lock);
+
+	/*
+	 * Both IIO channels are mandatory and are validated here, once.  The
+	 * property paths therefore use them directly without IS_ERR() checks.
+	 */
 	chip->usb_in_v_chan = devm_iio_channel_get(chip->dev, "usbin_v");
 	if (IS_ERR(chip->usb_in_v_chan))
 		return dev_err_probe(chip->dev, PTR_ERR(chip->usb_in_v_chan),
@@ -965,9 +1607,30 @@ static int smb_probe(struct platform_device *pdev)
 				     "Couldn't get usbin_i IIO channel\n");
 	}
 
-	rc = smb_init_hw(chip);
+	rc = devm_add_action_or_reset(chip->dev, smb_disable_charging, chip);
+	if (rc)
+		return rc;
+
+	rc = smb_init_hw(chip, variant->init_seq, variant->init_seq_len);
 	if (rc < 0)
 		return rc;
+
+	/*
+	 * Record the JEITA configuration the bootloader left behind.  This
+	 * driver does not program JEITA itself: the per-pack thresholds and
+	 * slope limits are not described by any documented DT property, and
+	 * guessing them would silently move the thermal envelope (PWR-07,
+	 * technical debt filed with the battery pack data as the gate).
+	 * Reading the register back at least makes "JEITA disabled" visible
+	 * in dmesg instead of being an invisible assumption.
+	 */
+	rc = regmap_read(chip->regmap, chip->base + JEITA_EN_CFG, &jeita);
+	if (rc < 0)
+		dev_warn(chip->dev, "Couldn't read JEITA config rc=%d\n", rc);
+	else
+		dev_info(chip->dev,
+			 "JEITA config inherited from bootloader: 0x%02x%s\n",
+			 jeita, jeita ? "" : " (disabled)");
 
 	supply_config.drv_data = chip;
 	supply_config.fwnode = dev_fwnode(&pdev->dev);
@@ -976,11 +1639,17 @@ static int smb_probe(struct platform_device *pdev)
 	if (!desc)
 		return -ENOMEM;
 	memcpy(desc, &smb_psy_desc, sizeof(smb_psy_desc));
-	desc->name =
-		devm_kasprintf(chip->dev, GFP_KERNEL, "%s-charger",
-			       (const char *)device_get_match_data(chip->dev));
+	desc->name = devm_kasprintf(chip->dev, GFP_KERNEL, "%s-charger",
+				    variant->name);
 	if (!desc->name)
 		return -ENOMEM;
+
+	/*
+	 * Initialise the work before userspace can see the power supply.
+	 * The devm autocancel registration below still runs after the psy
+	 * registration so that devres unwinding cancels the work first.
+	 */
+	INIT_DELAYED_WORK(&chip->status_change_work, smb_status_change_work);
 
 	chip->chg_psy =
 		devm_power_supply_register(chip->dev, desc, &supply_config);
@@ -988,39 +1657,97 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, PTR_ERR(chip->chg_psy),
 				     "failed to register power supply\n");
 
-	rc = power_supply_get_battery_info(chip->chg_psy, &chip->batt_info);
-	if (rc)
-		return dev_err_probe(chip->dev, rc,
-				     "Failed to get battery info\n");
-
+	/*
+	 * Register delayed work after power supply so that during devres unwinding
+	 * (LIFO), the delayed work is cancelled before chg_psy is unregistered,
+	 * preventing a use-after-free race.
+	 */
 	rc = devm_delayed_work_autocancel(chip->dev, &chip->status_change_work,
 					  smb_status_change_work);
 	if (rc)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to init status change work\n");
 
-	rc = (chip->batt_info->voltage_max_design_uv - 3487500) / 7500 + 1;
-	rc = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
-				FLOAT_VOLTAGE_SETTING_MASK, rc);
-	if (rc < 0)
-		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
+	rc = power_supply_get_battery_info(chip->chg_psy, &chip->batt_info);
+	if (rc) {
+		/*
+		 * Not every board describes its battery: the monitored-battery
+		 * reference may be absent, the referenced node may not be a
+		 * simple-battery, or the description may be incomplete.  The
+		 * charger is usable without it, so substitute a local
+		 * description instead of failing probe.  That description is
+		 * embedded in @smb_chip, so it is released with the driver
+		 * data and cannot go away under a running work item.
+		 */
+		dev_warn(chip->dev,
+			 "no battery info (%d); using conservative defaults\n",
+			 rc);
+
+		chip->batt_info = &chip->batt_info_fallback;
+
+		/*
+		 * constant_charge_current_max_ua feeds the DCP/AICL current
+		 * limit in smb_status_change_work(); zero there would program a
+		 * 0 A limit, so start from the driver's own conservative DCP
+		 * current.
+		 */
+		chip->batt_info->constant_charge_current_max_ua = DCP_CURRENT_UA;
+
+		/*
+		 * Negative values mean "unknown" - the same sentinel that
+		 * power_supply_get_battery_info() leaves in a partial
+		 * description - so the float-voltage logic below keeps the
+		 * bootloader setting instead of programming 0 V.
+		 */
+		chip->batt_info->voltage_min_design_uv = -1;
+		chip->batt_info->voltage_max_design_uv = -1;
+		chip->batt_info->constant_charge_voltage_max_uv = -1;
+	}
+
+	have_batt_info = rc == 0;
+
+	/* Not every board describes a constant-charge current. */
+	have_cc = chip->batt_info->constant_charge_current_max_ua > 0;
+	if (!have_cc)
+		chip->batt_info->constant_charge_current_max_ua = DCP_CURRENT_UA;
+
+	/*
+	 * A board may describe only the charge voltage, or neither.  Keep the
+	 * bootloader's float voltage instead of failing probe for boards that
+	 * do not fill in voltage-max-design.
+	 */
+	vmax = chip->batt_info->constant_charge_voltage_max_uv;
+	if (vmax < 0)
+		vmax = chip->batt_info->voltage_max_design_uv;
+	if (vmax < 0) {
+		dev_warn(chip->dev,
+			 "no battery float voltage; keeping bootloader setting\n");
+	} else {
+		rc = smb_set_float_voltage(chip, vmax);
+		if (rc < 0)
+			return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
+	}
 
 	rc = smb_init_irq(chip, &irq, "bat-ov", smb_handle_batt_overvoltage);
 	if (rc < 0)
 		return rc;
 
 	rc = smb_init_irq(chip, &chip->cable_irq, "usb-plugin",
-			   smb_handle_usb_plugin);
+			  smb_handle_usb_plugin);
 	if (rc < 0)
 		return rc;
 
 	rc = smb_init_irq(chip, &irq, "usbin-icl-change",
-			   smb_handle_usb_icl_change);
+			  smb_handle_usb_icl_change);
 	if (rc < 0)
 		return rc;
-	rc = smb_init_irq(chip, &irq, "wdog-bark", smb_handle_wdog_bark);
-	if (rc < 0)
-		return rc;
+
+	/*
+	 * No "wdog-bark" handler: both init sequences disable the charger
+	 * watchdog, so the interrupt could never fire and the old handler only
+	 * wrote a pet command for a watchdog that was never armed (PWR-05).
+	 * The DT interrupt entry stays harmless and can be dropped separately.
+	 */
 
 	devm_device_init_wakeup(chip->dev);
 
@@ -1030,6 +1757,56 @@ static int smb_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, chip);
 
+	/*
+	 * Fast-charge current.  Boards override it through
+	 * "qcom,fast-charge-current-max-microamp" when their thermal budget
+	 * allows more than the conservative default; the value is always
+	 * clamped to the battery's constant-charge-current-max-microamp, so
+	 * the property can only lower - never raise - the pack limit.
+	 *
+	 * The property is optional: without it the driver keeps the 1.95 A
+	 * it has always programmed on lmi (~0.41 C for the 4.7 Ah pack),
+	 * which is below what the battery description allows (PWR-N3).
+	 */
+	rc = device_property_read_u32(chip->dev,
+				      "qcom,fast-charge-current-max-microamp",
+				      &fast_charge_max_ua);
+	if (rc < 0)
+		fast_charge_max_ua = FAST_CHARGE_CURRENT_UA_DEFAULT;
+
+	/*
+	 * Program a fast-charge cap only when the battery actually describes
+	 * one.  Without battery info (have_batt_info == false) the bootloader
+	 * setting is kept instead of inheriting lmi's 1.95 A or a made-up
+	 * default; the DCP limit is still applied later by
+	 * smb_status_change_work() once a charger is detected.
+	 */
+	if (have_cc && have_batt_info) {
+		unsigned int fast_ua, max_ua;
+
+		max_ua = chip->batt_info->constant_charge_current_max_ua;
+		fast_ua = min(fast_charge_max_ua, max_ua);
+		fast_ua -= fast_ua % chip->icl_step_ua;
+		if (fast_ua >= chip->icl_step_ua) {
+			rc = regmap_write(chip->regmap,
+					  chip->base + FAST_CHARGE_CURRENT_CFG,
+					  fast_ua / chip->icl_step_ua);
+			if (rc < 0)
+				return dev_err_probe(chip->dev, rc,
+						     "Couldn't write fast charge current cfg\n");
+		} else {
+			dev_dbg(chip->dev,
+				"fast-charge current %u uA is below one ICL step (%u uA); keeping bootloader value\n",
+				fast_charge_max_ua, chip->icl_step_ua);
+		}
+	}
+
+	rc = regmap_write_bits(chip->regmap, chip->base + AICL_RERUN_TIME_CFG,
+			       AICL_RERUN_TIME_MASK, AICL_RERUN_TIME_3S);
+	if (rc < 0)
+		return dev_err_probe(chip->dev, rc,
+				     "Couldn't write AICL rerun time\n");
+
 	/* Initialise charger state */
 	schedule_delayed_work(&chip->status_change_work, 0);
 
@@ -1037,8 +1814,10 @@ static int smb_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id smb_match_id_table[] = {
-	{ .compatible = "qcom,pmi8998-charger", .data = "pmi8998" },
-	{ .compatible = "qcom,pm660-charger", .data = "pm660" },
+	{ .compatible = "qcom,pmi8998-charger", .data = &pmi8998_variant },
+	{ .compatible = "qcom,pm660-charger", .data = &pm660_variant },
+	{ .compatible = "qcom,pm7250b-charger", .data = &pm7250b_variant },
+	{ .compatible = "qcom,pm8150b-charger", .data = &pm8150b_variant },
 	{ /* sentinal */ }
 };
 MODULE_DEVICE_TABLE(of, smb_match_id_table);
@@ -1054,6 +1833,5 @@ static struct platform_driver qcom_spmi_smb = {
 module_platform_driver(qcom_spmi_smb);
 
 MODULE_AUTHOR("Casey Connolly <casey.connolly@linaro.org>");
-MODULE_DESCRIPTION("Qualcomm SMB2 Charger Driver");
+MODULE_DESCRIPTION("Qualcomm SMB2/SMB5 Switch-Mode Battery Charger Driver");
 MODULE_LICENSE("GPL");
-MODULE_IMPORT_NS("IIO_CONSUMER");
