@@ -19,6 +19,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
 #include <linux/property.h>
+#include <linux/regulator/consumer.h>
 #include <linux/workqueue.h>
 
 #include <video/mipi_display.h>
