@@ -103,6 +103,9 @@
 #define GPII_n_CH_CMD_UART_RFR_READY	(33)
 #define GPII_n_CH_CMD_UART_RFR_NOT_READY (34)
 
+/* Channel context precedes event context (0x21000); MMIO is 32-bit. */
+#define GPI_EE_OFFSET_MAX	GPII_n_CH_k_CNTXT_0_OFFS(0, 0)
+
 /* EV Context Array */
 #define GPII_n_EV_CH_k_CNTXT_0_OFFS(n, k) (0x21000 + (0x4000 * (n)) + (0x80 * (k)))
 #define GPII_n_EV_k_CNTXT_0_EL_SIZE	GENMASK(31, 24)
@@ -1621,8 +1624,7 @@ gpi_peripheral_config(struct dma_chan *chan, struct dma_slave_config *config)
 }
 
 static int gpi_create_i2c_tre(struct gchan *chan, struct gpi_desc *desc,
-			      struct scatterlist *sgl, enum dma_transfer_direction direction,
-			      unsigned long flags)
+			      struct scatterlist *sgl, enum dma_transfer_direction direction)
 {
 	struct gpi_i2c_config *i2c = chan->config;
 	struct device *dev = chan->gpii->gpi_dev->dev;
@@ -1687,9 +1689,6 @@ static int gpi_create_i2c_tre(struct gchan *chan, struct gpi_desc *desc,
 
 		tre->dword[3] = u32_encode_bits(TRE_TYPE_DMA, TRE_FLAGS_TYPE);
 		tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_IEOT);
-
-		if (!(flags & DMA_PREP_INTERRUPT))
-			tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_BEI);
 	}
 
 	for (i = 0; i < tre_idx; i++)
@@ -1833,10 +1832,7 @@ gpi_prep_slave_sg(struct dma_chan *chan, struct scatterlist *sgl,
 		return NULL;
 	}
 
-	if (!(flags & DMA_PREP_INTERRUPT) && (nr - nr_tre < 2))
-		return NULL;
-
-	gpi_desc = kzalloc_obj(*gpi_desc, GFP_NOWAIT);
+	gpi_desc = kzalloc(sizeof(*gpi_desc), GFP_NOWAIT);
 	if (!gpi_desc)
 		return NULL;
 
@@ -1844,7 +1840,7 @@ gpi_prep_slave_sg(struct dma_chan *chan, struct scatterlist *sgl,
 	if (gchan->protocol == QCOM_GPI_SPI) {
 		i = gpi_create_spi_tre(gchan, gpi_desc, sgl, direction);
 	} else if (gchan->protocol == QCOM_GPI_I2C) {
-		i = gpi_create_i2c_tre(gchan, gpi_desc, sgl, direction, flags);
+		i = gpi_create_i2c_tre(gchan, gpi_desc, sgl, direction);
 	} else {
 		dev_err(dev, "invalid peripheral: %d\n", gchan->protocol);
 		kfree(gpi_desc);
@@ -2158,6 +2154,27 @@ static struct dma_chan *gpi_of_dma_xlate(struct of_phandle_args *args,
 	return dma_get_slave_channel(&gchan->vc.chan);
 }
 
+/* Validate every enabled instance, including the final 32-bit register. */
+static bool gpi_reg_layout_valid(u32 offset, u32 count, u32 mask,
+				 resource_size_t start, resource_size_t size)
+{
+	u32 i;
+
+	if (!IS_ALIGNED(start, sizeof(u32)) ||
+	    !IS_ALIGNED(offset, sizeof(u32)) || offset > GPI_EE_OFFSET_MAX ||
+	    !count || count > 31 || !mask || (mask >> count))
+		return false;
+
+	for (i = 0; i < count; i++) {
+		if (!(mask & BIT(i)))
+			continue;
+		if (GPII_n_CNTXT_SCRATCH_1_OFFS(i) - offset + sizeof(u32) > size)
+			return false;
+	}
+
+	return true;
+}
+
 static int gpi_probe(struct platform_device *pdev)
 {
 	struct gpi_dev *gpi_dev;
@@ -2189,7 +2206,22 @@ static int gpi_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	ee_offset = (uintptr_t)device_get_match_data(gpi_dev->dev);
+	/* The board override and match data must both fit the MMIO layout. */
+	ret = of_property_read_u32(gpi_dev->dev->of_node, "qcom,gpi-ee-offset",
+				   &ee_offset);
+	if (ret == -EINVAL || ret == -ENODATA) {
+		ee_offset = (uintptr_t)device_get_match_data(gpi_dev->dev);
+	} else if (ret) {
+		return dev_err_probe(gpi_dev->dev, ret,
+				     "invalid qcom,gpi-ee-offset\n");
+	}
+	if (!gpi_reg_layout_valid(ee_offset, gpi_dev->max_gpii,
+				  gpi_dev->gpii_mask, gpi_dev->res->start,
+				  resource_size(gpi_dev->res)))
+		return dev_err_probe(gpi_dev->dev, -EINVAL,
+				     "invalid GPI EE offset or register layout\n");
+	if (ee_offset)
+		dev_dbg(gpi_dev->dev, "using EE offset 0x%x\n", ee_offset);
 	gpi_dev->ee_base = gpi_dev->ee_base - ee_offset;
 
 	gpi_dev->ev_factor = EV_FACTOR;
@@ -2289,6 +2321,8 @@ static int gpi_probe(struct platform_device *pdev)
 					 gpi_of_dma_xlate, gpi_dev);
 	if (ret) {
 		dev_err(gpi_dev->dev, "of_dma_controller_reg failed ret:%d", ret);
+		/* Undo the dmaengine registration done just above. */
+		dma_async_device_unregister(&gpi_dev->dma_device);
 		return ret;
 	}
 

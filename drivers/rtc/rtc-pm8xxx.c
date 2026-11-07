@@ -246,6 +246,15 @@ static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
 	u32 offset;
 	int rc;
 
+	/*
+	 * When neither nvmem nor UEFI variable is available, the RTC
+	 * cannot store an offset. The hardware RTC register (0x6046) is
+	 * write-protected for APPS EE by the SPMI arbiter on SM8250.
+	 * allow_set_time must stay false so that pm8xxx_rtc_set_time()
+	 * calls pm8xxx_rtc_update_offset() which returns -ENODEV.
+	 * This allows kernel NTP sync (update_rtc) to fail gracefully
+	 * with -ENODEV and stop without spamming disallowed SPMI writes.
+	 */
 	if (!rtc_dd->nvmem_cell && !rtc_dd->use_uefi)
 		return -ENODEV;
 
@@ -623,8 +632,14 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 						      "allow-set-time");
 	if (!rtc_dd->allow_set_time) {
 		rc = pm8xxx_rtc_probe_offset(rtc_dd);
-		if (rc)
+		if (rc == -ENOENT) {
+			/* U-Boot does not expose the QCOM UEFI RTC variable. */
+			dev_warn(rtc_dd->dev,
+				 "UEFI RTC info not found; using the RTC without an offset\n");
+			rtc_dd->use_uefi = false;
+		} else if (rc) {
 			return rc;
+		}
 	}
 
 	rc = pm8xxx_rtc_enable(rtc_dd);
