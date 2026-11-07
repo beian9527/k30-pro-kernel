@@ -63,9 +63,42 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	struct snd_interval *channels = hw_param_interval(params,
 					SNDRV_PCM_HW_PARAM_CHANNELS);
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_dai *codec_dai;
+	unsigned int tx_num, rx_num, tx_slot[SDW_MAX_PORTS], rx_slot[SDW_MAX_PORTS];
+	bool mapped = false;
+	int i, ret;
 
 	rate->min = rate->max = 48000;
 	channels->min = channels->max = 2;
+
+	/*
+	 * The WCD capture link must follow the TX decimator actually enabled by
+	 * DAPM.  The channel map is only valid once the codec widgets are up, so
+	 * always default TX3 to mono; only use the map when the board opted in.
+	 */
+	if (cpu_dai->id == TX_CODEC_DMA_TX_3) {
+		channels->min = channels->max = 1;
+
+		if (of_property_read_bool(rtd->card->dev->of_node,
+					  "qcom,tx3-channel-map")) {
+			for_each_rtd_codec_dais(rtd, i, codec_dai) {
+				tx_num = rx_num = 0;
+				ret = snd_soc_dai_get_channel_map(codec_dai,
+								  &tx_num, tx_slot,
+								  &rx_num, rx_slot);
+				if (!ret && tx_num) {
+					channels->min = channels->max = tx_num;
+					mapped = true;
+					break;
+				}
+			}
+		}
+
+		if (!mapped)
+			dev_warn_once(rtd->dev,
+				      "TX_CODEC_DMA_TX_3 has no active channel map, defaulting to mono\n");
+	}
 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 
 	return 0;
