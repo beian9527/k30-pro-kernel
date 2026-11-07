@@ -1,23 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * U-Boot board device tree for the Xiaomi Redmi K30 Pro / POCO F2 Pro (lmi).
+ * Xiaomi Redmi K30 Pro / POCO F2 Pro (lmi), SM8250.
  *
- * This tree is the U-Boot *control* DT only. It is deliberately maintained
- * here, independent of the kernel's identically-named DTS: the kernel gets
- * its runtime DTB from the ESP (/dtbs/...), refreshed with every kernel
- * update, while this one is frozen into the U-Boot binary.
- *
- * Hardware facts carried here were measured on device (see
- * docs/adaptation-notes.md for provenance):
- *   - the ABL splash framebuffer is 1080x2400 with a tight 4320-byte
- *     stride (a 4352-byte stride shears 8 pixels per scanline);
- *   - only RAM banks common to the 6/8/12 GiB SKUs are advertised, since
- *     U-Boot must run on any of them (Linux later gets the full map from
- *     the ABL-provided tree, see patches/0003).
+ * Shared hardware description for desktop and headless Linux images.
+ * Audio, DSPs, display, touch and Venus are enabled; camera and cellular
+ * modem support remain outside the product scope.
  */
 
 /dts-v1/;
 
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
@@ -26,20 +19,20 @@
 #include "pm8150.dtsi"
 #include "pm8150b.dtsi"
 
+/delete-node/ &xbl_aop_mem;
+
 / {
-	model = "Xiaomi Redmi K30 Pro / POCO F2 Pro (lmi)";
+	model = "Xiaomi Redmi K30 Pro / POCO F2 Pro";
 	compatible = "xiaomi,lmi", "qcom,sm8250";
 	qcom,msm-id = <0x164 0x20001>;
 	qcom,board-id = <0x25 0x00>;
 
-	#address-cells = <2>;
-	#size-cells = <2>;
-
 	aliases {
-		serial0 = &uart12;
-		/* Bluetooth HCI attaches to uart6; keep the alias in sync with
-		 * the kernel DTS so a userspace/U-Boot path that looks up
-		 * "hsuart0" resolves to the same port. */
+		/*
+		 * No serial console: the handset has no exposed UART pads and
+		 * the debug channel is USB NCM.  serial0 used to point at
+		 * uart12, which is disabled in sm8250.dtsi.
+		 */
 		hsuart0 = &uart6;
 	};
 
@@ -48,30 +41,32 @@
 		#size-cells = <2>;
 		ranges;
 
-		stdout-path = "serial0:115200n8";
-
 		/*
-		 * Fallback copy of the kernel command line, byte-identical
-		 * to configs/lmi.env (the primary source) and to the ESP
-		 * LMI.ENV derived from it. Any boot path that reaches the
-		 * kernel without the ESP env import must still find root=,
-		 * otherwise the kernel silently waits on /dev/root forever.
+		 * Fallback only: on a normal boot U-Boot imports LMI.ENV from
+		 * the ESP and overwrites /chosen/bootargs with the real command
+		 * line (root=PARTLABEL=userdata ...).  The string below must
+		 * therefore stay free of any root= decision.
 		 */
-		bootargs = "root=PARTLABEL=userdata rw rootwait console=tty1 consoleblank=180 fbcon=font:TER16x32 audit=0 earlycon=msm_geni_serial,0xa90000 panic=5 reboot=panic_warm pstore.backend=ramoops";
+		bootargs = "console=tty1 consoleblank=0 fbcon=font:TER16x32 audit=0 panic=5 reboot=panic_warm pstore.backend=ramoops";
 
-		framebuffer0: framebuffer@9c000000 {
+		framebuffer@9c000000 {
 			compatible = "simple-framebuffer";
 			reg = <0x0 0x9c000000 0x0 0x02300000>;
 			width = <1080>;
 			height = <2400>;
-			/* Device-measured: ABL scans out a tight pitch. */
+			/*
+			 * ABL scans out with a tight pitch (1080 * 4 bytes).
+			 * The 32-pixel-aligned 4352 carried by downstream
+			 * trees shifts every scanline by 8 pixels and shears
+			 * the image; 4320 is the value measured via U-Boot on
+			 * this handset.
+			 */
 			stride = <4320>;
 			format = "a8r8g8b8";
 			status = "okay";
 		};
 	};
 
-	/* Volume-up is a PMIC GPIO; power/volume-down come from the PON block. */
 	gpio-keys {
 		compatible = "gpio-keys";
 
@@ -88,16 +83,18 @@
 		};
 	};
 
+	/*
+	 * Read out of ABL's own device tree on this handset (U-Boot keeps
+	 * the pointer in $prevbl_fdt_addr): three banks totalling 11.899
+	 * GiB, i.e. the 12 GiB SKU.  The upstream layout describes an
+	 * 8 GiB device, which hid 3.967 GiB from Linux and also ran bank0
+	 * 34 MiB past this device's real bank0 end into ABL's carve-out.
+	 */
 	memory@80000000 {
 		device_type = "memory";
-		/*
-		 * Conservative cross-SKU view: only the banks every lmi
-		 * variant has. The 12 GiB device's real map reaches the
-		 * ABL-provided external tree via patches/0003, and the ESP
-		 * runtime DTB handed to Linux carries the full three banks.
-		 */
-		reg = <0x0 0x80000000 0x0 0x3bb00000>,
-		      <0x0 0xc0000000 0x0 0xc0000000>;
+		reg = <0x0 0x80000000 0x0 0x39900000>,
+		      <0x0 0xc0000000 0x1 0x40000000>,
+		      <0x2 0x00000000 0x1 0x80000000>;
 	};
 
 	battery: battery {
@@ -106,6 +103,34 @@
 		energy-full-design-microwatt-hours = <17500000>;
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4460000>;
+		constant-charge-current-max-microamp = <3000000>;
+		constant-charge-voltage-max-microvolt = <4460000>;
+	};
+
+	wcd938x: audio-codec {
+		compatible = "qcom,wcd9380-codec";
+		pinctrl-names = "default";
+		pinctrl-0 = <&wcd938x_reset_default>;
+
+		reset-gpios = <&tlmm 32 GPIO_ACTIVE_LOW>;
+
+		vdd-buck-supply = <&vreg_s4a_1p8>;
+		vdd-rxtx-supply = <&vreg_s4a_1p8>;
+		vdd-io-supply = <&vreg_s4a_1p8>;
+		vdd-mic-bias-supply = <&vreg_bob>;
+
+		qcom,micbias1-microvolt = <2750000>;
+		qcom,micbias2-microvolt = <2750000>;
+		qcom,micbias3-microvolt = <2750000>;
+		qcom,micbias4-microvolt = <2750000>;
+		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000
+							  500000 500000 500000 500000>;
+		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
+		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
+		qcom,rx-device = <&wcd_rx>;
+		qcom,tx-device = <&wcd_tx>;
+
+		#sound-dai-cells = <1>;
 	};
 
 	vph_pwr: vph-pwr-regulator {
@@ -134,29 +159,13 @@
 		vin-supply = <&vph_pwr>;
 	};
 
-	wcd938x: audio-codec {
-		compatible = "qcom,wcd9380-codec";
-
-		reset-gpios = <&tlmm 32 GPIO_ACTIVE_LOW>;
-
-		vdd-buck-supply = <&vreg_s4a_1p8>;
-		vdd-rxtx-supply = <&vreg_s4a_1p8>;
-		vdd-io-supply = <&vreg_s4a_1p8>;
-		vdd-mic-bias-supply = <&vreg_bob>;
-
-		qcom,micbias1-microvolt = <2750000>;
-		qcom,micbias2-microvolt = <2750000>;
-		qcom,micbias3-microvolt = <2750000>;
-		qcom,micbias4-microvolt = <2750000>;
-		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
-		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
-		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
-		qcom,rx-device = <&wcd_rx>;
-		qcom,tx-device = <&wcd_tx>;
-
-		#sound-dai-cells = <1>;
-	};
-
+	/*
+	 * QCA6390 (WiFi 6 + BT 5) companion PMU.  Handled by the
+	 * pwrseq-qcom-wcn driver: it enables the eight bulk inputs plus the
+	 * WLAN/BT enable GPIOs in order.  The inner LDO bank describes the
+	 * PMU-internal rails consumed by the WLAN (PCI) and BT (UART)
+	 * device nodes below.
+	 */
 	qca6390-pmu {
 		compatible = "qcom,qca6390-pmu";
 
@@ -216,6 +225,22 @@
 				regulator-name = "vreg_pmu_pcie_1p8";
 			};
 		};
+	};
+};
+
+&soc {
+	/*
+	 * Reference-voltage regulator for the DSI/PCIe PHYs.  This 6.18
+	 * sm8250.dtsi baseline does not carry the node yet (upstream master
+	 * has since added it to the SoC dtsi); the DSI host asks for a
+	 * "refgen" supply and otherwise ends up on the dummy regulator.
+	 *
+	 * It is a SoC MMIO block, so describe it below /soc@0 the way
+	 * upstream does instead of hanging it off the root node.
+	 */
+	refgen: regulator@88e7000 {
+		compatible = "qcom,sm8250-refgen-regulator";
+		reg = <0x0 0x088e7000 0x0 0x84>;
 	};
 };
 
@@ -356,7 +381,13 @@
 		vdd-s1-supply = <&vph_pwr>;
 		vdd-s2-supply = <&vph_pwr>;
 		vdd-l2-supply = <&vreg_s8c_1p3>;
-		vdd-l3-l4-supply = <&vreg_bob>;
+		/*
+		 * PM8009-1 feeds LDO3 and LDO4 from separate inputs; the driver
+		 * (pm8009_1_vreg_data) looks them up as "vdd-l3"/"vdd-l4", so a
+		 * combined "vdd-l3-l4" property would never be consumed.
+		 */
+		vdd-l3-supply = <&vreg_bob>;
+		vdd-l4-supply = <&vreg_bob>;
 		vdd-l5-l6-supply = <&vreg_bob>;
 		vdd-l7-supply = <&vreg_s4a_1p8>;
 
@@ -366,37 +397,10 @@
 			regulator-max-microvolt = <952000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
 		};
-
-		vreg_l3f_1p2: ldo3 {
-			regulator-name = "vreg_l3f_1p2";
-			regulator-min-microvolt = <1200000>;
-			regulator-max-microvolt = <1200000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-			regulator-allow-set-load;
-			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
-						   RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		vreg_l7f_1p8: ldo7 {
-			regulator-name = "vreg_l7f_1p8";
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <1800000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-			regulator-allow-set-load;
-			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
-						   RPMH_REGULATOR_MODE_HPM>;
-		};
 	};
 };
 
-/*
- * Carve-out sizes differ per board; keep the partitions intact so the
- * memory layout does not move underneath the firmware that owns them.
- */
-&xbl_aop_mem {
-	reg = <0x0 0x80600000 0x0 0x00260000>;
-};
-
+/* ABL-provided carve-outs, sizes measured on this handset. */
 &slpi_mem {
 	reg = <0x0 0x88c00000 0x0 0x02f00000>;
 };
@@ -414,6 +418,11 @@
 };
 
 &{/reserved-memory} {
+	xbl_aop_mem: xbl-aop@80600000 {
+		reg = <0x0 0x80600000 0x0 0x00260000>;
+		no-map;
+	};
+
 	reserved_xbl_uefi_log: memory@80880000 {
 		compatible = "removed-dma-pool";
 		no-map;
@@ -427,6 +436,13 @@
 		label = "cont_splash_region";
 	};
 
+	/*
+	 * ABL/SDE carve-outs without a mainline consumer.  They are kept as
+	 * no-map reservations because "no consumer in Linux" does not prove
+	 * the firmware stopped touching them; freeing the ranges could let
+	 * the allocator hand out memory the display firmware still writes.
+	 * TD-25 tracks a decision once real-device/firmware evidence exists.
+	 */
 	dfps_data_memory: memory@9e300000 {
 		compatible = "removed-dma-pool";
 		no-map;
@@ -438,9 +454,9 @@
 		compatible = "ramoops";
 		no-map;
 		reg = <0x0 0xb0000000 0x0 0x00400000>;
-		record-size = <0x0>;
-		console-size = <0x00200000>;
-		pmsg-size = <0x00200000>;
+		record-size = <0x00200000>;
+		console-size = <0x00100000>;
+		pmsg-size = <0x00100000>;
 		ecc-size = <0x0>;
 		max-reason = <3>;
 	};
@@ -454,354 +470,27 @@
 };
 
 &adsp {
-	firmware-name = "qcom/sm8250/adsp.mdt";
 	status = "okay";
+	firmware-name = "qcom/sm8250/xiaomi/lmi/adsp.mdt";
 };
 
-&gmu {
+&slpi {
 	status = "okay";
-};
-
-&gpu {
-	status = "okay";
-};
-
-&gpu_zap_shader {
-	firmware-name = "qcom/sm8250/xiaomi/lmi/a650_zap.mdt";
-};
-
-&mdss {
-	memory-region = <&cont_splash_memory>;
-	status = "okay";
-};
-
-&mdss_dsi0 {
-	vdda-supply = <&vreg_l9a_1p2>;
-	status = "okay";
-
-	panel@0 {
-		compatible = "xiaomi,lmi-ams667uu01";
-		reg = <0>;
-
-		pinctrl-0 = <&sde_dsi_active>, <&sde_te_active>;
-		pinctrl-1 = <&sde_dsi_sleep>, <&sde_te_sleep>;
-		pinctrl-names = "default", "sleep";
-
-		vddio-supply = <&vreg_l14a_1p8>;
-		vci-supply = <&vreg_l10c_3p0>;
-		reset-gpios = <&tlmm 46 GPIO_ACTIVE_LOW>;
-
-		port {
-			panel_in: endpoint {
-				remote-endpoint = <&mdss_dsi0_out>;
-			};
-		};
-	};
-};
-
-&mdss_dsi0_out {
-	remote-endpoint = <&panel_in>;
-	data-lanes = <0 1 2 3>;
-};
-
-&mdss_dsi0_phy {
-	vdds-supply = <&vreg_l5a_0p875>;
-	status = "okay";
-};
-
-&pcie0 {
-	vdda-supply = <&vreg_l9a_1p2>;
-	vddpe-3v3-supply = <&vreg_l11c_3p3>;
-	status = "okay";
-};
-
-&pcie0_phy {
-	vdda-phy-supply = <&vreg_s6c_0p88>;
-	vdda-pll-supply = <&vreg_l9a_1p2>;
-	status = "okay";
-};
-
-&pcieport0 {
-	wifi@0 {
-		compatible = "pci17cb,1101";
-		reg = <0x10000 0x0 0x0 0x0 0x0>;
-
-		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
-		vddaon-supply = <&vreg_pmu_aon_0p59>;
-		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
-		vddwlmx-supply = <&vreg_pmu_wlmx_0p85>;
-		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
-		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
-		vddrfa1p7-supply = <&vreg_pmu_rfa_1p7>;
-		vddpcie0p9-supply = <&vreg_pmu_pcie_0p9>;
-		vddpcie1p8-supply = <&vreg_pmu_pcie_1p8>;
-	};
-};
-
-&gpi_dma0 {
-	status = "okay";
-};
-
-&gpi_dma1 {
-	qcom,gpi-ee-offset = <0x6000>;
-	status = "okay";
-};
-
-&i2c3 {
-	clock-frequency = <100000>;
-	status = "okay";
-
-	tfa9874: codec@34 {
-		compatible = "nxp,tfa9874";
-		reg = <0x34>;
-
-		reset-gpios = <&tlmm 114 GPIO_ACTIVE_HIGH>;
-
-		pinctrl-0 = <&smartpa_int_active &smartpa_enable_active>;
-		pinctrl-names = "default";
-
-		sound-name-prefix = "Speaker";
-		#sound-dai-cells = <0>;
-	};
-};
-
-&i2c13 {
-	status = "okay";
-
-	touchscreen@38 {
-		compatible = "focaltech,ft3518";
-		reg = <0x38>;
-		interrupt-parent = <&tlmm>;
-		interrupts = <39 IRQ_TYPE_EDGE_FALLING>;
-		reset-gpios = <&tlmm 38 GPIO_ACTIVE_LOW>;
-
-		pinctrl-0 = <&tp_active>;
-		pinctrl-1 = <&tp_sleep>;
-		pinctrl-names = "default", "sleep";
-
-		touchscreen-size-x = <1080>;
-		touchscreen-size-y = <2400>;
-
-		vcc-supply = <&vreg_l10c_3p0>;
-		iovcc-supply = <&vreg_l1c_1p8>;
-	};
-};
-
-&pm8150b_typec {
-	vdd-pdphy-supply = <&vreg_l2a_3p1>;
-	status = "okay";
-
-	connector {
-		compatible = "usb-c-connector";
-		op-sink-microwatt = <18000000>;
-		/* Sink-only: the board never sources VBUS (no OTG boost path is
-		 * wired), so advertising dual-role/source PDOs only makes the
-		 * Type-C state machine negotiate a role it cannot fulfil. Keep
-		 * this identical to the kernel DTS. */
-		power-role = "sink";
-		data-role = "dual";
-		self-powered;
-
-		sink-pdos = <PDO_FIXED(5000, 3000,
-				       PDO_FIXED_USB_COMM |
-				       PDO_FIXED_DATA_SWAP)
-			     PDO_VAR(5000, 12000, 3000)>;
-
-		ports {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			port@0 {
-				reg = <0>;
-
-				pm8150b_hs_in: endpoint {
-					remote-endpoint = <&usb_1_dwc3_hs_out>;
-				};
-			};
-		};
-	};
-};
-
-&pm8150b_vbus {
-	regulator-min-microamp = <500000>;
-	regulator-max-microamp = <3000000>;
-	status = "okay";
-};
-
-/*
- * Volume-up: PM8150 GPIO6, switch to ground, ACTIVE_LOW. input-enable +
- * bias-pull-up are what patches/0001 makes effective (the upstream driver
- * used to ignore them and even clear the pull on every input).
- */
-&pm8150_gpios {
-	vol_up_n: vol-up-n-state {
-		pins = "gpio6";
-		function = "normal";
-		power-source = <1>;
-		input-enable;
-		bias-pull-up;
-	};
-};
-
-&pon {
-	mode-bootloader = <0x2>;
-	mode-fastboot = <0x2>;
-	mode-recovery = <0x1>;
-};
-
-&pon_pwrkey {
-	status = "okay";
-};
-
-&pon_resin {
-	linux,code = <KEY_VOLUMEDOWN>;
-	status = "okay";
-};
-
-&qupv3_id_0 {
-	status = "okay";
-};
-
-&qupv3_id_1 {
-	status = "okay";
-};
-
-&q6afedai {
-	dai@16 {
-		reg = <PRIMARY_MI2S_RX>;
-		qcom,sd-lines = <0>;
-	};
-
-	dai@113 {
-		reg = <RX_CODEC_DMA_RX_0>;
-	};
-
-	dai@120 {
-		reg = <TX_CODEC_DMA_TX_3>;
-	};
-};
-
-&q6asmdai {
-	dai@0 {
-		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
-	};
-
-	dai@1 {
-		reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
-	};
-
-	dai@2 {
-		reg = <MSM_FRONTEND_DAI_MULTIMEDIA3>;
-		is-compress-dai;
-	};
-};
-
-&sound {
-	compatible = "qcom,sm8250-sndcard";
-	pinctrl-0 = <&pri_mi2s_active>;
-	pinctrl-names = "default";
-	model = "Xiaomi lmi";
-	audio-routing =
-		"IN1_HPHL", "HPHL_OUT",
-		"IN2_HPHR", "HPHR_OUT",
-		"IN3_AUX", "AUX_OUT",
-		"AMIC1", "MIC BIAS1",
-		"AMIC2", "MIC BIAS2",
-		"AMIC3", "MIC BIAS3",
-		"AMIC4", "MIC BIAS3",
-		"AMIC5", "MIC BIAS3",
-		"ADC1", "AMIC1",
-		"ADC2", "AMIC2",
-		"ADC3", "AMIC3",
-		"ADC4", "AMIC5",
-		"TX SWR_ADC0", "ADC1_OUTPUT",
-		"TX SWR_ADC1", "ADC2_OUTPUT",
-		"TX SWR_ADC2", "ADC3_OUTPUT",
-		"TX SWR_ADC3", "ADC4_OUTPUT",
-		"RX_TX DEC0_INP", "TX DEC0 MUX",
-		"RX_TX DEC1_INP", "TX DEC1 MUX",
-		"RX_TX DEC2_INP", "TX DEC2 MUX",
-		"RX_TX DEC3_INP", "TX DEC3 MUX";
-
-	mm1-dai-link {
-		link-name = "MultiMedia1";
-
-		cpu {
-			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
-		};
-	};
-
-	mm2-dai-link {
-		link-name = "MultiMedia2";
-
-		cpu {
-			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
-		};
-	};
-
-	mm3-dai-link {
-		link-name = "MultiMedia3";
-
-		cpu {
-			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
-		};
-	};
-
-	speaker-dai-link {
-		link-name = "TFA9874 Playback";
-		no-pcm;
-
-		cpu {
-			sound-dai = <&q6afedai PRIMARY_MI2S_RX>;
-		};
-
-		platform {
-			sound-dai = <&q6routing>;
-		};
-
-		codec {
-			sound-dai = <&tfa9874>;
-		};
-	};
-
-	wcd-playback-dai-link {
-		link-name = "WCD Playback";
-		no-pcm;
-
-		cpu {
-			sound-dai = <&q6afedai RX_CODEC_DMA_RX_0>;
-		};
-
-		platform {
-			sound-dai = <&q6routing>;
-		};
-
-		codec {
-			sound-dai = <&wcd938x 0>, <&swr1 0>, <&rxmacro 0>;
-		};
-	};
-
-	wcd-capture-dai-link {
-		link-name = "WCD Capture";
-		no-pcm;
-
-		cpu {
-			sound-dai = <&q6afedai TX_CODEC_DMA_TX_3>;
-		};
-
-		platform {
-			sound-dai = <&q6routing>;
-		};
-
-		codec {
-			sound-dai = <&wcd938x 1>, <&swr2 1>, <&txmacro 0>;
-		};
-	};
+	firmware-name = "qcom/sm8250/xiaomi/lmi/slpi.mdt";
+	/* Userspace must publish the SLPI registry before the first boot. */
+	qcom,no-auto-boot;
+	/*
+	 * Keep this node free of a fastrpc "memory-region": like upstream
+	 * sm8250.dtsi it declares no "qcom,vmids", and an SCM memory
+	 * assignment with an empty destination list is rejected with -EINVAL,
+	 * which fails the whole fastrpc probe (see fastrpc_rpmsg_probe()).
+	 */
 };
 
 &vamacro {
-	vdd-micb-supply = <&vreg_bob>;
-	qcom,dmic-sample-rate = <4800000>;
+	/* lmi's factory kona-va-bolero.dtsi: S4A, 600 kHz DMIC clock. */
+	vdd-micb-supply = <&vreg_s4a_1p8>;
+	qcom,dmic-sample-rate = <600000>;
 	status = "okay";
 };
 
@@ -833,17 +522,521 @@
 	};
 };
 
+&lpass_tlmm {
+	status = "okay";
+};
+
+&venus {
+	firmware-name = "qcom/sm8250/xiaomi/lmi/venus.mdt";
+	status = "okay";
+};
+
+&gmu {
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+};
+
+&gpu_zap_shader {
+	firmware-name = "qcom/sm8250/xiaomi/lmi/a650_zap.mdt";
+};
+
+&mdss {
+	/*
+	 * No "memory-region" here: the msm/mdss driver never looks at it (only
+	 * the Adreno zap-shader node consumes memory-region), and the bootloader
+	 * splash buffer is already described by /chosen/framebuffer@9c000000
+	 * plus the cont_splash_memory reserve.
+	 */
+	/*
+	 * Stop the bootloader scanout before attaching the DPU paging domain.
+	 * Known workaround (D-13): the resulting ~20 ms panel flash still needs
+	 * real-device validation and debt registration.
+	 */
+	resets = <&dispcc DISP_CC_MDSS_CORE_BCR>;
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	/*
+	 * sm8250.dtsi assigns BYTE0/PCLK0 to the DSI PHY PLLs at probe time, but
+	 * those PLLs are still off then; the DSI host reparents the source
+	 * clocks itself once the PHY is enabled
+	 * (dsi_link_clk_set_rate_6g_v2_9(): "DSI PHY PLLs have to be enabled to
+	 * allow reparenting to them, so cannot use assigned-clock-parents").
+	 * Delete the inherited pair here instead of patching the shared SoC
+	 * dtsi, so the other SM8250 boards keep the upstream description.
+	 */
+	/delete-property/ assigned-clocks;
+	/delete-property/ assigned-clock-parents;
+
+	vdda-supply = <&vreg_l9a_1p2>;
+	refgen-supply = <&refgen>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "xiaomi,lmi-ams667uu01";
+		reg = <0>;
+
+		pinctrl-0 = <&sde_dsi_active>, <&sde_te_active>;
+		pinctrl-names = "default";
+
+		vddio-supply = <&vreg_l14a_1p8>;
+		vci-supply = <&vreg_l10c_3p0>;
+		reset-gpios = <&tlmm 46 GPIO_ACTIVE_LOW>;
+		/*
+		 * Panel ESD fault line: a healthy panel drives it HIGH, a
+		 * fault latches it LOW, hence ACTIVE_LOW with logical 1
+		 * meaning "fault asserted".
+		 */
+		esd-gpios = <&tlmm 51 GPIO_ACTIVE_LOW>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	remote-endpoint = <&panel_in>;
+	data-lanes = <0 1 2 3>;
+};
+
+&mdss_dsi0_phy {
+	vdds-supply = <&vreg_l5a_0p875>;
+	status = "okay";
+};
+
+/* PCIe0 hosts the QCA6390 WLAN device.  PCIe1/PCIe2 (modem) stay off. */
+&pcie0 {
+	vdda-supply = <&vreg_l9a_1p2>;
+	vddpe-3v3-supply = <&vreg_l11c_3p3>;
+	status = "okay";
+};
+
+&pcie0_phy {
+	vdda-phy-supply = <&vreg_s6c_0p88>;
+	vdda-pll-supply = <&vreg_l9a_1p2>;
+	status = "okay";
+};
+
+&pcieport0 {
+	wifi@0 {
+		compatible = "pci17cb,1101";
+		reg = <0x10000 0x0 0x0 0x0 0x0>;
+
+		/*
+		 * Factory WLAN MAC is dynamically read from the persist partition
+		 * and injected into this node by U-Boot's k30_macsync command.
+		 */
+
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
+		vddaon-supply = <&vreg_pmu_aon_0p59>;
+		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
+		vddwlmx-supply = <&vreg_pmu_wlmx_0p85>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p7-supply = <&vreg_pmu_rfa_1p7>;
+		vddpcie0p9-supply = <&vreg_pmu_pcie_0p9>;
+		vddpcie1p8-supply = <&vreg_pmu_pcie_1p8>;
+	};
+};
+
+&gpi_dma0 {
+	status = "okay";
+};
+
+&gpi_dma1 {
+	qcom,gpi-ee-offset = <0x6000>;
+	status = "okay";
+};
+
+&qupv3_id_0 {
+	status = "okay";
+};
+
+&qupv3_id_1 {
+	status = "okay";
+};
+
+&cdsp {
+	firmware-name = "qcom/sm8250/xiaomi/lmi/cdsp.mdt";
+	/*
+	 * No "interconnects": qcom_q6v5_pas never parses it (it only takes
+	 * power-domains) and the property is not part of
+	 * qcom,sm8150-pas.yaml.  It only escaped dtbs_check because
+	 * qcom,pas-common.yaml sets additionalProperties: true, which makes
+	 * the outer unevaluatedProperties: false ineffective.  DDR/NoC
+	 * bandwidth for the CDSP comes from the RPMh CX rail and the SoC
+	 * interconnect hardware, not from DT.
+	 */
+	status = "okay";
+};
+
+/*
+ * NFC: NXP NQ/NCI controller on QUPv3 I2C1 (0x984000), slave address 0x28.
+ * Wiring comes from the stock DTBO fragment@74, which enables
+ * qupv3_se1_i2c at 1 MHz and describes the child as:
+ *   qcom,nq-irq = <&tlmm 111 0>   (IRQ)
+ *   qcom,nq-ven = <&tlmm 83 0>    (VEN)
+ *   qcom,nq-firm = <&tlmm 110 0>  (firmware download)
+ *   qcom,nq-clkreq = <&tlmm 7 0>  (clock request, unused by mainline)
+ * qcom,clk-freq-out was 1000000, hence clock-frequency below.  The pin
+ * states are the ones from the stock base DTB (pinctrl@f000000/nfc);
+ * the mainline nxp-nci driver binds through enable-gpios + IRQ and does
+ * not download firmware at probe time, so no blob is needed for CORE_INIT.
+ */
+&i2c1 {
+	/*
+	 * 400 kHz, not the 1 MHz the stock DTBO advertises: the NXP NQ
+	 * controller never ACKs its address at 1 MHz on this board, while
+	 * 400 kHz gives a clean CORE_RESET/CORE_INIT handshake.
+	 */
+	clock-frequency = <400000>;
+	status = "okay";
+
+	nfc@28 {
+		compatible = "nxp,nxp-nci-i2c";
+		reg = <0x28>;
+
+		interrupt-parent = <&tlmm>;
+		/*
+		 * EDGE_RISING is intentional: the NFCC data-ready line is
+		 * active high and a level-low trigger would never fire.  The
+		 * chip may drive gpio111 as open drain, which is why
+		 * nfc_int_active keeps the pull-up; the driver filters the
+		 * COLD-boot false edge.
+		 */
+		interrupts = <111 IRQ_TYPE_EDGE_RISING>;
+
+		enable-gpios = <&tlmm 83 GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&tlmm 110 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-0 = <&nfc_int_active &nfc_enable_active &nfc_clk_req_active>;
+		pinctrl-names = "default";
+	};
+};
+
+&i2c3 {
+	clock-frequency = <100000>;
+	status = "okay";
+
+	tfa9874: codec@34 {
+		compatible = "nxp,tfa9874";
+		reg = <0x34>;
+
+		reset-gpios = <&tlmm 114 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-0 = <&smartpa_enable_active>;
+		pinctrl-names = "default";
+
+		sound-name-prefix = "Speaker";
+		#sound-dai-cells = <0>;
+	};
+};
+
+&q6afedai {
+	dai@16 {
+		reg = <PRIMARY_MI2S_RX>;
+		qcom,sd-lines = <0>;
+	};
+};
+
+&q6asmdai {
+	dai@0 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+	};
+
+	dai@1 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+	};
+
+	dai@2 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA3>;
+	};
+};
+
+&sound {
+	compatible = "qcom,sm8250-sndcard";
+	qcom,tx3-channel-map;
+	pinctrl-0 = <&pri_mi2s_active>;
+	pinctrl-names = "default";
+	model = "Xiaomi lmi";
+	widgets = "Speaker", "Speaker";
+	/* Factory lmi audio routing: internal AMIC1 through WCD ADC1. */
+	audio-routing = "AMIC1", "MIC BIAS1",
+			"TX SWR_ADC0", "ADC1_OUTPUT",
+			"Speaker", "Speaker OUT";
+
+	mm1-dai-link {
+		link-name = "MultiMedia1";
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+		};
+	};
+
+	mm2-dai-link {
+		link-name = "MultiMedia2";
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+		};
+	};
+
+	mm3-dai-link {
+		link-name = "MultiMedia3";
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
+		};
+	};
+
+	speaker-dai-link {
+		link-name = "TFA9874 Playback";
+		cpu {
+			sound-dai = <&q6afedai PRIMARY_MI2S_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&tfa9874>;
+		};
+	};
+
+	wcd-playback-dai-link {
+		link-name = "WCD Playback";
+		cpu {
+			sound-dai = <&q6afedai RX_CODEC_DMA_RX_0>;
+		};
+
+		codec {
+			sound-dai = <&wcd938x 0>, <&swr1 0>, <&rxmacro 0>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+	};
+
+	wcd-capture-dai-link {
+		link-name = "WCD Capture";
+		cpu {
+			sound-dai = <&q6afedai TX_CODEC_DMA_TX_3>;
+		};
+
+		codec {
+			sound-dai = <&wcd938x 1>, <&swr2 0>, <&txmacro 0>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+	};
+
+	va-dai-link {
+		link-name = "VA Capture";
+		cpu {
+			sound-dai = <&q6afedai VA_CODEC_DMA_TX_0>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&vamacro 0>;
+		};
+	};
+};
+
+&i2c11 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	vibrator@5a {
+		compatible = "awinic,aw8697";
+		reg = <0x5a>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <134 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&tlmm 135 GPIO_ACTIVE_LOW>;
+
+		/*
+		 * Both pads depend on the bootloader mux; describe them
+		 * explicitly instead of inheriting whatever ABL left behind.
+		 * gpio134 is the open-drain IRQ output of the AW8697 (input,
+		 * pull-up), gpio135 is the active-low reset (idle deasserted,
+		 * i.e. driven high).
+		 */
+		pinctrl-0 = <&vibrator_irq_default>, <&vibrator_reset_default>;
+		pinctrl-names = "default";
+	};
+};
+
+&i2c13 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	touchscreen@38 {
+		compatible = "focaltech,ft3518";
+		reg = <0x38>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <39 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&tlmm 38 GPIO_ACTIVE_LOW>;
+
+		pinctrl-0 = <&tp_active>;
+		pinctrl-names = "default";
+
+		touchscreen-size-x = <1080>;
+		touchscreen-size-y = <2400>;
+
+		vcc-supply = <&vreg_l10c_3p0>;
+		iovcc-supply = <&vreg_l1c_1p8>;
+
+		/*
+		 * GPIO39 is the wake IRQ.  i2c-core promotes "wakeup-source"
+		 * to I2C_CLIENT_WAKE and calls device_init_wakeup(), which the
+		 * EDT driver needs to arm wake instead of powering the
+		 * controller down on suspend.  Precondition: the pad keeps its
+		 * pull-up (tp_active) and vcc/iovcc stay powered in suspend.
+		 */
+		wakeup-source;
+	};
+};
+
+&spi2 {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&qup_spi2_data_clk>, <&qup_spi2_cs_gpio>;
+	cs-gpios = <&tlmm 118 GPIO_ACTIVE_LOW>;
+
+	ir-spi@0 {
+		compatible = "ir-spi-led";
+		reg = <0>;
+		spi-max-frequency = <19200000>;
+		duty-cycle = /bits/ 8 <50>;
+	};
+};
+
+&pm8150b_typec {
+	vdd-pdphy-supply = <&vreg_l2a_3p1>;
+	status = "okay";
+
+	connector {
+		compatible = "usb-c-connector";
+		op-sink-microwatt = <18000000>;
+		power-role = "sink";
+		/*
+		 * The handset is OTG-capable in hardware, but mainline has no
+		 * SMB5 VBUS source path (the OTG branch of qcom_smbx.c is not
+		 * implemented) and no TCPM to drive the data role, so the port
+		 * is described as a device-only port.  Once the source path
+		 * lands this should become data-role = "dual" together with
+		 * source-pdos and dr_mode = "otg" on the DWC3 node.
+		 */
+		data-role = "device";
+		self-powered;
+
+		sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)
+			     PDO_VAR(5000, 12000, 3000)>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				pm8150b_hs_in: endpoint {
+					remote-endpoint = <&usb_1_dwc3_hs_out>;
+				};
+			};
+		};
+	};
+};
+
+&pm8150b_charger {
+	status = "okay";
+	monitored-battery = <&battery>;
+	/*
+	 * Battery CC limit is 3 A (see the battery node); without this the
+	 * driver keeps its conservative 1.95 A default.  The driver clamps
+	 * the value to the battery's constant-charge-current-max-microamp.
+	 */
+	qcom,fast-charge-current-max-microamp = <3000000>;
+};
+
+&pm8150b_fg {
+	status = "okay";
+	monitored-battery = <&battery>;
+	power-supplies = <&pm8150b_charger>;
+};
+
+&pm8150b_vbus {
+	regulator-min-microamp = <500000>;
+	regulator-max-microamp = <3000000>;
+	status = "okay";
+};
+
+&pm8150_rtc {
+	qcom,uefi-rtc-info;
+	status = "okay";
+};
+
+&pm8150_gpios {
+	vol_up_n: vol-up-n-state {
+		pins = "gpio6";
+		function = "normal";
+		power-source = <1>;
+		input-enable;
+		bias-pull-up;
+	};
+};
+
+&pon {
+	mode-bootloader = <0x2>;
+	mode-fastboot = <0x2>;
+	mode-recovery = <0x1>;
+};
+
+&pon_pwrkey {
+	status = "okay";
+};
+
+&pon_resin {
+	linux,code = <KEY_VOLUMEDOWN>;
+	status = "okay";
+};
+
 &uart6 {
 	status = "okay";
 
 	bluetooth {
 		compatible = "qcom,qca6390-bt";
+		/*
+		 * hci_qca itself never requests these rails on QCA6390
+		 * (qca_soc_data_qca6390 has num_vregs = 0 and
+		 * qca_init_regulators() only runs for WCN3950/3988/3990/
+		 * 3991/3998/6750/6855/7850); the real sequencing is done by
+		 * the qca6390-pmu node through pwrseq-qcom-wcn.  They stay
+		 * because qualcomm-bluetooth.yaml makes all six mandatory
+		 * for qcom,qca6390-bt and because they document which PMU
+		 * LDO feeds each Bluetooth rail.
+		 */
 		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
 		vddaon-supply = <&vreg_pmu_aon_0p59>;
 		vddbtcmx-supply = <&vreg_pmu_btcmx_0p85>;
 		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
 		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
 		vddrfa1p7-supply = <&vreg_pmu_rfa_1p7>;
+		/*
+		 * Factory Bluetooth BD address (WLAN MAC + 1, LSB-first) is dynamically
+		 * injected into this node by U-Boot's k30_macsync command.
+		 */
 	};
 };
 
@@ -863,22 +1056,21 @@
 	status = "okay";
 };
 
-&venus {
-	firmware-name = "qcom/sm8250/xiaomi/lmi/venus.mdt";
-	status = "okay";
-};
-
 &usb_1 {
 	qcom,select-utmi-as-pipe-clk;
 	status = "okay";
 };
 
 &usb_1_dwc3 {
-	dr_mode = "otg";
+	/*
+	 * OTG-capable controller, but no role switch driver and no VBUS
+	 * source path exist in mainline for this board, so keep it in fixed
+	 * device mode instead of registering a role switch nobody drives.
+	 */
+	dr_mode = "peripheral";
 	maximum-speed = "high-speed";
 	phys = <&usb_1_hsphy>;
 	phy-names = "usb2-phy";
-	usb-role-switch;
 };
 
 &usb_1_dwc3_hs_out {
@@ -896,13 +1088,20 @@
 	status = "okay";
 	gpio-reserved-ranges = <28 4>, <40 4>;
 
+	/*
+	 * gpio20/gpio21 are the WLAN/BT enable lines of qca6390-pmu;
+	 * pwrseq-qcom-wcn drives them through gpiod.  These states only
+	 * provide the power-on level, so the pad must not fight its own
+	 * output driver: a TLMM pull-up on a pin that is actively driven
+	 * low is contention (and quiescent current) with no benefit.
+	 */
 	bt_en_state: bt-default-state {
 		bt-en-pins {
 			pins = "gpio21";
 			function = "gpio";
 			drive-strength = <16>;
 			output-low;
-			bias-pull-up;
+			bias-disable;
 		};
 	};
 
@@ -912,24 +1111,15 @@
 			function = "gpio";
 			drive-strength = <16>;
 			output-low;
-			bias-pull-up;
+			bias-disable;
 		};
 	};
 
-	/* GPIO46: AMS667UU01 panel reset (active-low). */
 	sde_dsi_active: sde-dsi-active-state {
 		pins = "gpio46";
 		function = "gpio";
 		drive-strength = <8>;
 		bias-disable;
-		output-high;
-	};
-
-	sde_dsi_sleep: sde-dsi-sleep-state {
-		pins = "gpio46";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-pull-down;
 		output-high;
 	};
 
@@ -940,25 +1130,31 @@
 		bias-pull-down;
 	};
 
-	sde_te_sleep: sde-te-sleep-state {
-		pins = "gpio66";
-		function = "mdp_vsync";
-		drive-strength = <2>;
-		bias-pull-down;
-	};
-
 	tp_active: touchscreen-active-state {
+		/*
+		 * gpio72 is the hardware power-enable/pull-up for the touch panel
+		 * on lmi.  It must remain pulled up in tp_active, otherwise I2C13
+		 * transactions fail with DMA error -5 (EIO) and touch probe fails.
+		 */
 		pins = "gpio38", "gpio39", "gpio72";
 		function = "gpio";
 		drive-strength = <16>;
 		bias-pull-up;
 	};
 
-	tp_sleep: touchscreen-sleep-state {
-		pins = "gpio38", "gpio39";
+	vibrator_irq_default: vibrator-irq-default-state {
+		pins = "gpio134";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
+	};
+
+	vibrator_reset_default: vibrator-reset-default-state {
+		pins = "gpio135";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-high;
 	};
 
 	smartpa_enable_active: smartpa-enable-active-state {
@@ -969,11 +1165,42 @@
 		output-low;
 	};
 
-	smartpa_int_active: smartpa-int-active-state {
-		pins = "gpio100";
+	wcd938x_reset_default: wcd938x-reset-default-state {
+		pins = "gpio32";
+		function = "gpio";
+		drive-strength = <16>;
+		output-high;
+	};
+
+	/*
+	 * NFC pin states, copied from the stock lmi base DTB
+	 * (pinctrl@f000000/nfc) and DTBO fragment@2 (which redirects the
+	 * enable pins from gpio6 to gpio83).  gpio111 is the NFCC IRQ line
+	 * and gpio7 the NFCC clock request: both are inputs from the chip
+	 * and keep the stock pull-up.  gpio83/gpio110 are driven by the
+	 * SoC, so the stock pull-up is replaced by bias-disable for the
+	 * same reason as bt_en_state/wlan_en_state above.
+	 */
+	nfc_int_active: nfc-int-active-state {
+		pins = "gpio111";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
-		input-enable;
 	};
+
+	nfc_enable_active: nfc-enable-active-state {
+		pins = "gpio83", "gpio110";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+
+	nfc_clk_req_active: nfc-clk-req-active-state {
+		pins = "gpio7";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
 };
