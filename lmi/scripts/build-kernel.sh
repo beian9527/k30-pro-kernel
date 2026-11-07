@@ -401,8 +401,12 @@ config.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
 fi
 
-# Dynamically set LOCALVERSION to -lmi${CURRENT_ABI}
-LOCALVERSION_SUFFIX="-lmi${CURRENT_ABI}"
+# Dynamically set LOCALVERSION to match release suffix
+if [[ "$EXPECTED_KERNELRELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-.+)$ ]]; then
+	LOCALVERSION_SUFFIX="${BASH_REMATCH[1]}"
+else
+	LOCALVERSION_SUFFIX="-lmi${CURRENT_ABI}"
+fi
 sed -i -e "s|^CONFIG_LOCALVERSION=.*|CONFIG_LOCALVERSION=\"${LOCALVERSION_SUFFIX}\"|" "$OUT_DIR/.config"
 
 echo "== olddefconfig =="

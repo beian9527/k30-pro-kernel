@@ -95,7 +95,9 @@ _ABI_RE = re.compile(r"[1-9][0-9]*")
 _COMMIT_RE = re.compile(r"[0-9a-f]{12,40}")
 _HASH_RE = re.compile(r"[0-9a-f]{64}")
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
-_RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-lmi([1-9][0-9]*)")
+_RELEASE_RE = re.compile(
+    r"[0-9]+\.[0-9]+\.[0-9]+-(?:lmi([1-9][0-9]*)|(?:stable|lts)-lmi)"
+)
 _NOT_SET_RE = re.compile(r"#\s*(CONFIG_[A-Za-z0-9_]+) is not set\s*$")
 
 
@@ -313,9 +315,10 @@ def parse_ledger(path: str | Path) -> Ledger:
         if not release_match:
             raise LedgerError(
                 f"line {line_number}: invalid release '{release}' "
-                "(expected format: X.Y.Z-lmi<ABI>)"
+                "(expected format: X.Y.Z-lmi<ABI> or X.Y.Z-(stable|lts)-lmi)"
             )
-        if int(release_match.group(1)) != abi:
+        legacy_abi_str = release_match.group(1)
+        if legacy_abi_str is not None and int(legacy_abi_str) != abi:
             raise LedgerError(
                 f"line {line_number}: release '{release}' does not match ABI {abi}"
             )
