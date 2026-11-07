@@ -358,7 +358,7 @@ echo "== merge lmi config fragments =="
 if [ -f "$REPO_ROOT/arch/arm64/configs/sm8250-server.config" ] && [ -f "$REPO_ROOT/arch/arm64/configs/sm8250-xiaomi-lmi.config" ]; then
 	FRAGS=("$REPO_ROOT/arch/arm64/configs/sm8250-server.config" "$REPO_ROOT/arch/arm64/configs/sm8250-xiaomi-lmi.config" "${EXTRA_FRAGS[@]}")
 else
-	FRAGS=("$REPO_ROOT/lmi/configs/lmi.config" "${EXTRA_FRAGS[@]}")
+	FRAGS=("$REPO_ROOT/lmi/scripts/sm8250-server.config" "$REPO_ROOT/lmi/scripts/sm8250-xiaomi-lmi.config" "${EXTRA_FRAGS[@]}")
 fi
 bash "$REPO_ROOT/scripts/kconfig/merge_config.sh" -m -O "$OUT_DIR" \
 	"$OUT_DIR/.config" "${FRAGS[@]}"
