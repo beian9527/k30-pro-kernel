@@ -20,8 +20,8 @@ Rules enforced here:
 * KERNELRELEASE embeds the build identity: from ``ABI_IN_RELEASE_MIN_ABI``
   (61) on it is ``<upstream>-<ABI>-<line>-<dev>`` (``7.3.3-61-stable-lmi``,
   the Debian ``<version>-<abi>-<flavour>`` shape). Rows registered before the
-  cutover keep their historical names: ``<upstream>-lmi<ABI>``
-  (``6.18.59-lmi47``) or ``<upstream>-<line>-<dev>`` (``7.3.3-stable-lmi``);
+  cutover keep their historical names: ``<upstream>-lmi<ABI>`` or
+  ``<upstream>-stable-lmi``;
   a release that omits the ABI is rejected for ABI 61 and later;
 * GIT_COMMIT is 12-40 lowercase hex characters; the ``current`` row must
   carry the full 40 character commit;
@@ -108,11 +108,11 @@ _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 ABI_IN_RELEASE_MIN_ABI = 61
 
 #: ``<upstream>-<ABI>-<line>-<dev>``, e.g. ``7.3.3-61-stable-lmi``.
-_RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-([1-9][0-9]*)-(?:stable|lts)-lmi")
+_RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-([1-9][0-9]*)-stable-lmi")
 
 #: Pre-cutover names, accepted only for rows below ABI_IN_RELEASE_MIN_ABI.
 _LEGACY_RELEASE_RE = re.compile(
-    r"[0-9]+\.[0-9]+\.[0-9]+-(?:lmi([1-9][0-9]*)|(?:stable|lts)-lmi)"
+    r"[0-9]+\.[0-9]+\.[0-9]+-(?:lmi([1-9][0-9]*)|stable-lmi)"
 )
 _NOT_SET_RE = re.compile(r"#\s*(CONFIG_[A-Za-z0-9_]+) is not set\s*$")
 
@@ -339,14 +339,14 @@ def parse_ledger(path: str | Path) -> Ledger:
             if legacy_match is None:
                 raise LedgerError(
                     f"line {line_number}: invalid release '{release}' "
-                    "(expected X.Y.Z-<ABI>-(stable|lts)-lmi; pre-cutover rows may use "
-                    "X.Y.Z-lmi<ABI> or X.Y.Z-(stable|lts)-lmi)"
+                    "(expected X.Y.Z-<ABI>-stable-lmi; pre-cutover rows may use "
+                    "X.Y.Z-lmi<ABI> or X.Y.Z-stable-lmi)"
                 )
             if abi >= ABI_IN_RELEASE_MIN_ABI:
                 raise LedgerError(
                     f"line {line_number}: release '{release}' omits the ABI; ABI "
                     f"{ABI_IN_RELEASE_MIN_ABI} and later must be named "
-                    f"X.Y.Z-{abi}-(stable|lts)-lmi so each build owns its own "
+                    f"X.Y.Z-{abi}-stable-lmi so each build owns its own "
                     "/lib/modules directory and package version"
                 )
             legacy_abi_str = legacy_match.group(1)

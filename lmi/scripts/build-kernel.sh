@@ -169,7 +169,7 @@ if [ $BYPASS_LEDGER -eq 1 ] && [ -z "$LEDGER_FILE" ]; then
 	CURRENT_ABI="$TARGET_ABI"
 	# No ledger row to name the build: derive the upstream version from the tree
 	# itself so a debug build still gets a self-describing release name.
-	_BYPASS_UPSTREAM="$(make -s -C "$REPO_ROOT" kernelversion 2>/dev/null || echo 6.18.59)"
+	_BYPASS_UPSTREAM="$(make -s -C "$REPO_ROOT" kernelversion 2>/dev/null || echo 7.3.3)"
 	EXPECTED_KERNELRELEASE="${_BYPASS_UPSTREAM}-${CURRENT_ABI}-stable-lmi"
 	LEDGER_COMMIT=""
 	LEDGER_CONFIG_HASH=""

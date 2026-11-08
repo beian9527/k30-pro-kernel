@@ -172,7 +172,7 @@ if [ ! -s "${OUT_DIR}/include/config/kernel.release" ]; then
     exit 1
 fi
 KERNELRELEASE="$(<"${OUT_DIR}/include/config/kernel.release")"
-if [[ ! "$KERNELRELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+-(lmi[1-9][0-9]*|(stable|lts)-lmi)$ ]]; then
+if [[ ! "$KERNELRELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-([1-9][0-9]*-)?stable-lmi|-lmi[1-9][0-9]*)$ ]]; then
     echo "FATAL: invalid compiled KERNELRELEASE: ${KERNELRELEASE}" >&2
     exit 1
 fi
