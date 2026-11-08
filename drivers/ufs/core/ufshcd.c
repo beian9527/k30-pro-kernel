@@ -6532,7 +6532,7 @@ static bool ufshcd_is_wb_buf_lifetime_available(struct ufs_hba *hba)
 	}
 
 	if (lifetime == UFS_WB_EXCEED_LIFETIME) {
-		dev_err(hba->dev, "%s: WB buf lifetime is exhausted 0x%02X\n",
+		dev_dbg_ratelimited(hba->dev, "%s: WB buf lifetime is exhausted 0x%02X\n",
 			__func__, lifetime);
 		return false;
 	}

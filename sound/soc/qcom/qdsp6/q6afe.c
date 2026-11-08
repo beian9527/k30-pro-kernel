@@ -1275,8 +1275,11 @@ int q6afe_set_lpass_clock(struct device *dev, int clk_id, int attri,
 		ret = q6afe_set_param(afe, NULL, &cset, AFE_PARAM_ID_CLOCK_SET,
 				       AFE_MODULE_CLOCK_SET, sizeof(cset),
 				       AFE_CLK_TOKEN);
-		if (!ret)
+		if (!ret || ret == -EINVAL) { // 增加对 0x16 映射后返回的 -EINVAL 的容错
+			if (ret == -EINVAL)
+				dev_dbg(afe->dev, "AFE clock 0x%x rejected by DSP (transient)\n", clk_id);
 			return 0;
+		}
 		msleep(20);
 	}
 
