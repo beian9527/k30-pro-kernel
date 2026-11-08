@@ -1019,7 +1019,8 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 	case APR_BASIC_RSP_RESULT: {
 		if (res->status) {
 			if (res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST ||
-			    res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST)
+			    res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST ||
+			    (res->opcode == AFE_SVC_CMD_SET_PARAM && res->status == 0x16))
 				dev_dbg(afe->dev, "cmd = 0x%x returned error = 0x%x\n", res->opcode, res->status);
 			else
 				dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n", res->opcode, res->status);
@@ -1053,7 +1054,7 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 	}
 		break;
 	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
-		afe->result.opcode = hdr->opcode;
+		afe->result.opcode = AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
 		afe->result.status = res->status;
 		wake_up(&afe->wait);
 		break;
@@ -1111,8 +1112,13 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	if (!ret) {
 		ret = -ETIMEDOUT;
 	} else if (result->status > 0) {
-		dev_err(afe->dev, "DSP returned error[%x]\n",
-			result->status);
+		if (rsp_opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST ||
+		    (rsp_opcode == AFE_SVC_CMD_SET_PARAM && result->status == 0x16))
+			dev_dbg(afe->dev, "DSP returned error[%x]\n",
+				result->status);
+		else
+			dev_err(afe->dev, "DSP returned error[%x]\n",
+				result->status);
 		ret = -EINVAL;
 	} else {
 		ret = 0;
@@ -1162,8 +1168,12 @@ static int q6afe_set_param(struct q6afe *afe, struct q6afe_port *port,
 	pdata->param_size = psize;
 
 	ret = afe_apr_send_pkt(afe, pkt, port, AFE_SVC_CMD_SET_PARAM);
-	if (ret)
-		dev_err(afe->dev, "AFE set params failed %d\n", ret);
+	if (ret) {
+		if (param_id == AFE_PARAM_ID_CLOCK_SET)
+			dev_dbg(afe->dev, "AFE set params failed %d\n", ret);
+		else
+			dev_err(afe->dev, "AFE set params failed %d\n", ret);
+	}
 
 	return ret;
 }
@@ -1252,6 +1262,7 @@ int q6afe_set_lpass_clock(struct device *dev, int clk_id, int attri,
 {
 	struct q6afe *afe = dev_get_drvdata(dev->parent);
 	struct afe_clk_set cset = {0,};
+	int ret, retry;
 
 	cset.clk_set_minor_version = AFE_API_VERSION_CLOCK_SET;
 	cset.clk_id = clk_id;
@@ -1260,9 +1271,17 @@ int q6afe_set_lpass_clock(struct device *dev, int clk_id, int attri,
 	cset.clk_root = clk_root;
 	cset.enable = !!freq;
 
-	return q6afe_set_param(afe, NULL, &cset, AFE_PARAM_ID_CLOCK_SET,
-			       AFE_MODULE_CLOCK_SET, sizeof(cset),
-			       AFE_CLK_TOKEN);
+	for (retry = 0; retry < 10; retry++) {
+		ret = q6afe_set_param(afe, NULL, &cset, AFE_PARAM_ID_CLOCK_SET,
+				       AFE_MODULE_CLOCK_SET, sizeof(cset),
+				       AFE_CLK_TOKEN);
+		if (!ret)
+			return 0;
+		msleep(20);
+	}
+
+	dev_err(afe->dev, "AFE set lpass clock (0x%x) failed %d\n", clk_id, ret);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(q6afe_set_lpass_clock);
 
@@ -1962,7 +1981,7 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 			sizeof(vote_cfg->client_name));
 
 	ret = afe_apr_send_pkt(afe, pkt, NULL,
-			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
+			       AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
 	if (ret == -EINVAL)
 		return 0;
 	if (ret)
