@@ -845,20 +845,6 @@
 	};
 };
 
-&spi2 {
-	status = "okay";
-	pinctrl-names = "default";
-	pinctrl-0 = <&qup_spi2_data_clk>, <&qup_spi2_cs_gpio>;
-	cs-gpios = <&tlmm 118 GPIO_ACTIVE_LOW>;
-
-	ir-spi@0 {
-		compatible = "ir-spi-led";
-		reg = <0>;
-		spi-max-frequency = <19200000>;
-		duty-cycle = /bits/ 8 <50>;
-	};
-};
-
 &pm8150b_typec {
 	vdd-pdphy-supply = <&vreg_l2a_3p1>;
 	status = "okay";
