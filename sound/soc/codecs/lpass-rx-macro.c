@@ -3860,6 +3860,7 @@ static int rx_macro_probe(struct platform_device *pdev)
 
 	reg_config->reg_defaults = reg_defaults;
 	reg_config->num_reg_defaults = def_count;
+	regcache_sort_defaults(reg_defaults, def_count);
 
 	rx->regmap = devm_regmap_init_mmio(dev, base, reg_config);
 	if (IS_ERR(rx->regmap))

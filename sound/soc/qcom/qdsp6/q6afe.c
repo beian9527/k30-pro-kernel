@@ -1018,7 +1018,8 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 	switch (hdr->opcode) {
 	case APR_BASIC_RSP_RESULT: {
 		if (res->status) {
-			if (res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST)
+			if (res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST ||
+			    res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST)
 				dev_dbg(afe->dev, "cmd = 0x%x returned error = 0x%x\n", res->opcode, res->status);
 			else
 				dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n", res->opcode, res->status);
@@ -1037,6 +1038,10 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 				afe->result = *res;
 				wake_up(&afe->wait);
 			}
+			break;
+		case AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+			afe->result = *res;
+			wake_up(&afe->wait);
 			break;
 		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
 			/* Devote response handled */
@@ -1958,6 +1963,8 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 
 	ret = afe_apr_send_pkt(afe, pkt, NULL,
 			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
+	if (ret == -EINVAL)
+		return 0;
 	if (ret)
 		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
 

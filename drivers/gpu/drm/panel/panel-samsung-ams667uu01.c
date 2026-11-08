@@ -336,7 +336,7 @@ static void ams667uu01_esd_arm_work(struct work_struct *work)
 			schedule_work(&ctx->esd_recover_work);
 			goto out;
 		}
-		mod_delayed_work(system_wq, &ctx->esd_arm_work, delay);
+		mod_delayed_work(system_dfl_wq, &ctx->esd_arm_work, delay);
 		goto out;
 	}
 
@@ -353,7 +353,7 @@ static void ams667uu01_esd_schedule_arm(struct ams667uu01 *ctx)
 	if (!ctx->esd_gpio || !ams667uu01_esd_active(ctx) || ctx->esd_armed)
 		return;
 
-	mod_delayed_work(system_wq, &ctx->esd_arm_work, AMS667UU01_ESD_ARM_DELAY);
+	mod_delayed_work(system_dfl_wq, &ctx->esd_arm_work, AMS667UU01_ESD_ARM_DELAY);
 }
 
 static void ams667uu01_esd_recover(struct work_struct *work)
