@@ -17,7 +17,12 @@ Rules enforced here:
 
 * exactly seven ``|``-separated fields, surrounding whitespace ignored;
 * ABI is a positive integer, unique, and rows are strictly ascending;
-* KERNELRELEASE is ``<upstream>-lmi<ABI>``;
+* KERNELRELEASE embeds the build identity: from ``ABI_IN_RELEASE_MIN_ABI``
+  (61) on it is ``<upstream>-<ABI>-<line>-<dev>`` (``7.3.3-61-stable-lmi``,
+  the Debian ``<version>-<abi>-<flavour>`` shape). Rows registered before the
+  cutover keep their historical names: ``<upstream>-lmi<ABI>``
+  (``6.18.59-lmi47``) or ``<upstream>-<line>-<dev>`` (``7.3.3-stable-lmi``);
+  a release that omits the ABI is rejected for ABI 61 and later;
 * GIT_COMMIT is 12-40 lowercase hex characters; the ``current`` row must
   carry the full 40 character commit;
 * CONFIG_SHA256 is 64 lowercase hex characters;
@@ -95,7 +100,18 @@ _ABI_RE = re.compile(r"[1-9][0-9]*")
 _COMMIT_RE = re.compile(r"[0-9a-f]{12,40}")
 _HASH_RE = re.compile(r"[0-9a-f]{64}")
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
-_RELEASE_RE = re.compile(
+#: First ABI whose release name must embed the build identity.
+#: Up to ABI 60 the release was ``7.3.3-stable-lmi`` for every rebuild, so
+#: ``/lib/modules/<release>`` and the package version were overwritten in
+#: place; with MODVERSIONS off a rolled-back kernel then loaded modules from
+#: the newer build. From 61 on the ABI is part of the release string.
+ABI_IN_RELEASE_MIN_ABI = 61
+
+#: ``<upstream>-<ABI>-<line>-<dev>``, e.g. ``7.3.3-61-stable-lmi``.
+_RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-([1-9][0-9]*)-(?:stable|lts)-lmi")
+
+#: Pre-cutover names, accepted only for rows below ABI_IN_RELEASE_MIN_ABI.
+_LEGACY_RELEASE_RE = re.compile(
     r"[0-9]+\.[0-9]+\.[0-9]+-(?:lmi([1-9][0-9]*)|(?:stable|lts)-lmi)"
 )
 _NOT_SET_RE = re.compile(r"#\s*(CONFIG_[A-Za-z0-9_]+) is not set\s*$")
@@ -312,16 +328,32 @@ def parse_ledger(path: str | Path) -> Ledger:
         previous_abi = abi
 
         release_match = _RELEASE_RE.fullmatch(release)
-        if not release_match:
-            raise LedgerError(
-                f"line {line_number}: invalid release '{release}' "
-                "(expected format: X.Y.Z-lmi<ABI> or X.Y.Z-(stable|lts)-lmi)"
-            )
-        legacy_abi_str = release_match.group(1)
-        if legacy_abi_str is not None and int(legacy_abi_str) != abi:
-            raise LedgerError(
-                f"line {line_number}: release '{release}' does not match ABI {abi}"
-            )
+        if release_match is not None:
+            if int(release_match.group(1)) != abi:
+                raise LedgerError(
+                    f"line {line_number}: release '{release}' does not match ABI {abi} "
+                    f"(the ABI in the release name is {release_match.group(1)})"
+                )
+        else:
+            legacy_match = _LEGACY_RELEASE_RE.fullmatch(release)
+            if legacy_match is None:
+                raise LedgerError(
+                    f"line {line_number}: invalid release '{release}' "
+                    "(expected X.Y.Z-<ABI>-(stable|lts)-lmi; pre-cutover rows may use "
+                    "X.Y.Z-lmi<ABI> or X.Y.Z-(stable|lts)-lmi)"
+                )
+            if abi >= ABI_IN_RELEASE_MIN_ABI:
+                raise LedgerError(
+                    f"line {line_number}: release '{release}' omits the ABI; ABI "
+                    f"{ABI_IN_RELEASE_MIN_ABI} and later must be named "
+                    f"X.Y.Z-{abi}-(stable|lts)-lmi so each build owns its own "
+                    "/lib/modules directory and package version"
+                )
+            legacy_abi_str = legacy_match.group(1)
+            if legacy_abi_str is not None and int(legacy_abi_str) != abi:
+                raise LedgerError(
+                    f"line {line_number}: release '{release}' does not match ABI {abi}"
+                )
 
         if not _COMMIT_RE.fullmatch(commit):
             raise LedgerError(

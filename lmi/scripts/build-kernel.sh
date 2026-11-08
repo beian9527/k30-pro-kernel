@@ -28,9 +28,10 @@
 #   CROSS_COMPILE  toolchain prefix (default: aarch64-linux-gnu-)
 #   ARCH           forced to arm64
 #
-# The build dynamically links to kernel-abi.ledger, injecting LOCALVERSION="-lmi${ABI}",
-# asserting the resulting KERNELRELEASE matches the ledger, and verifying the git commit
-# and merged .config sha256.
+# The build dynamically links to kernel-abi.ledger: the ledger release is split into the
+# upstream version and the LOCALVERSION suffix (e.g. "-61-stable-lmi"), the resulting
+# KERNELRELEASE is asserted against the ledger, and the git commit and merged .config
+# sha256 are verified.
 
 set -euo pipefail
 
@@ -166,7 +167,10 @@ if [ $BYPASS_LEDGER -eq 1 ] && [ -z "$LEDGER_FILE" ]; then
 		exit 1
 	fi
 	CURRENT_ABI="$TARGET_ABI"
-	EXPECTED_KERNELRELEASE="6.18.59-lmi${CURRENT_ABI}"
+	# No ledger row to name the build: derive the upstream version from the tree
+	# itself so a debug build still gets a self-describing release name.
+	_BYPASS_UPSTREAM="$(make -s -C "$REPO_ROOT" kernelversion 2>/dev/null || echo 6.18.59)"
+	EXPECTED_KERNELRELEASE="${_BYPASS_UPSTREAM}-${CURRENT_ABI}-stable-lmi"
 	LEDGER_COMMIT=""
 	LEDGER_CONFIG_HASH=""
 	LEDGER_STATUS="bypassed"
@@ -405,7 +409,7 @@ fi
 if [[ "$EXPECTED_KERNELRELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-.+)$ ]]; then
 	LOCALVERSION_SUFFIX="${BASH_REMATCH[1]}"
 else
-	LOCALVERSION_SUFFIX="-lmi${CURRENT_ABI}"
+	LOCALVERSION_SUFFIX="-${CURRENT_ABI}-stable-lmi"
 fi
 sed -i -e "s|^CONFIG_LOCALVERSION=.*|CONFIG_LOCALVERSION=\"${LOCALVERSION_SUFFIX}\"|" "$OUT_DIR/.config"
 

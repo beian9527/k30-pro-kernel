@@ -287,6 +287,9 @@ else
     fi
 fi
 
+# The release string already carries the ABI (7.3.3-61-stable-lmi), so the
+# package name and its upstream version are unique per build; the Debian
+# revision stays 1 and a new ABI is a new package, never a re-upload.
 PKG_VERSION="1"
 PKG_NAME="linux-image-${KERNELRELEASE}"
 DEB_NAME="${PKG_NAME}_${KERNELRELEASE}-${PKG_VERSION}_arm64.deb"
@@ -480,7 +483,7 @@ mkdir -p "$DOC_DIR"
 RFC2822_DATE="$(date -u -R -d "@${SOURCE_DATE_EPOCH}")"
 {
     cat <<EOF
-linux-lmi (${KERNELRELEASE}-${PKG_VERSION}) unstable; urgency=medium
+${PKG_NAME} (${KERNELRELEASE}-${PKG_VERSION}) unstable; urgency=medium
 
   * Kernel ${KERNELRELEASE} packaged from ABI ${LEDGER_ABI:-unregistered}${LEDGER_COMMIT:+ (${LEDGER_COMMIT})}.
   * Configuration hash scheme: ${LEDGER_HASH_SCHEME:-unregistered}.
