@@ -435,7 +435,7 @@ Installed-Size: ${INSTALLED_SIZE}
 Section: kernel
 Priority: optional
 Provides: linux-image
-Depends: kmod, initramfs-tools, k30-device-support
+Depends: kmod, initramfs-tools, lmi-device-support
 Description: Linux kernel for Redmi K30 Pro (SM8250 / lmi)
  Standard mainline kernel binary (EFI stub), DTB, and module metadata
  for Xiaomi Redmi K30 Pro / POCO F2 Pro.

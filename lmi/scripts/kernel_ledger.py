@@ -4,7 +4,7 @@
 This module is the single source of truth for the ABI ledger format.  It is
 shared by (a) the kernel repo scripts ``build-kernel.sh``, ``package-deb.sh``
 and ``read-ci-ledger.py`` and (b) the integration repo scripts
-``packaging/k30-kernel/build.sh``, ``packaging/build-all.sh`` and
+``packaging/lmi-kernel/build.sh``, ``packaging/build-all.sh`` and
 ``scripts/check-baseline.py``.  Keeping one implementation means the release
 gate, the build gate and the packaging gate can never disagree about what a
 valid ledger row is.

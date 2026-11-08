@@ -437,11 +437,26 @@
 	};
 
 	/*
-	 * ABL/SDE carve-outs without a mainline consumer.  They are kept as
-	 * no-map reservations because "no consumer in Linux" does not prove
-	 * the firmware stopped touching them; freeing the ranges could let
-	 * the allocator hand out memory the display firmware still writes.
-	 * TD-25 tracks a decision once real-device/firmware evidence exists.
+	 * ABL/SDE carve-outs without a mainline consumer.  Keeping them is a
+	 * deliberate decision (TD-25), not an oversight:
+	 *
+	 *  - No consumer exists in this tree.  Nothing references the
+	 *    dfps_data_memory / disp_rdump_memory phandles, no node uses them
+	 *    as "memory-region" (the msm/mdss driver only reads memory-region
+	 *    for the Adreno zap-shader), and "removed-dma-pool" matches no
+	 *    driver or binding in the tree.
+	 *  - Upstream mainline keeps the identical dfps carve-out as a bare
+	 *    no-map reservation with no consumer on other SoCs (sm6115.dtsi,
+	 *    sm6125.dtsi, sm6350.dtsi, sm6375.dtsi, agatti.dtsi), so "unused
+	 *    in Linux" alone is not grounds to hand the range back.
+	 *  - Both ranges sit inside Linux's own bank0 (0x80000000 +
+	 *    0x39900000 ends at 0xb9900000).  Dropping the nodes would not be
+	 *    a no-op: it would return 17 MiB to the page allocator, which the
+	 *    display firmware may still write.
+	 *
+	 * Deletion is gated on real-device evidence: MemTotal delta >= 17 MiB,
+	 * clean panel bring-up plus suspend/resume, no /proc/iomem conflict,
+	 * and proof that ABL/display firmware no longer touches these ranges.
 	 */
 	dfps_data_memory: memory@9e300000 {
 		compatible = "removed-dma-pool";
@@ -551,9 +566,16 @@
 	 * plus the cont_splash_memory reserve.
 	 */
 	/*
-	 * Stop the bootloader scanout before attaching the DPU paging domain.
-	 * Known workaround (D-13): the resulting ~20 ms panel flash still needs
-	 * real-device validation and debt registration.
+	 * "resets" is inherited from upstream sm8250.dtsi and restated here so
+	 * the board dependency stays explicit: dispcc-sm8250 is the provider
+	 * (DISP_CC_MDSS_CORE_BCR, disp_cc_sm8250_resets[] index 0, reg 0x2000)
+	 * and msm_mdss_reset() asserts it, holds 20 ms, then deasserts, which
+	 * stops the bootloader scanout before the DPU paging domain is attached.
+	 * The reset is optional to the driver (reset_control_get_optional_exclusive())
+	 * but it is registered and consumed here.
+	 * Known workaround (D-13): the ~20 ms panel flash caused by that hold
+	 * is a display bring-up observation (real-device HIL), not a missing
+	 * reset registration.
 	 */
 	resets = <&dispcc DISP_CC_MDSS_CORE_BCR>;
 	status = "okay";
