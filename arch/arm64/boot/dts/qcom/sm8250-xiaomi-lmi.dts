@@ -1204,3 +1204,8 @@
 	};
 
 };
+
+&crypto {
+	/* QCE is not enabled in kernel config; disable to avoid fw_devlink sync_state timeout */
+	status = "disabled";
+};
