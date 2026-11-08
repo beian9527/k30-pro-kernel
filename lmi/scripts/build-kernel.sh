@@ -551,8 +551,8 @@ commit=$(git -C "$REPO_ROOT" rev-parse HEAD)
 kernelrelease=$KERNELRELEASE
 # The completion stamp records the normalized hash used by ABI 38+ ledger rows,
 # so package-deb.sh compares the same value the ledger records.
-config_sha256=$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-config "$OUT_DIR/.config" --abi "${KERNELRELEASE##*-lmi}")
-config_hash_abi=${KERNELRELEASE##*-lmi}
+config_sha256=$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-config "$OUT_DIR/.config" --abi "${CURRENT_ABI}")
+config_hash_abi=${CURRENT_ABI}
 config_hash_scheme=normalized
 payload_manifest_sha256=$(sha256sum "$OUT_DIR/.payload-manifest.json" | awk '{print $1}')
 built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
