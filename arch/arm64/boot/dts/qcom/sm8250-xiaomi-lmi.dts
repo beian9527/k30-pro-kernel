@@ -400,11 +400,6 @@
 	};
 };
 
-/* ABL-provided carve-outs, sizes measured on this handset. */
-&slpi_mem {
-	reg = <0x0 0x88c00000 0x0 0x02f00000>;
-};
-
 &adsp_mem {
 	reg = <0x0 0x8bb00000 0x0 0x02500000>;
 };
@@ -487,19 +482,6 @@
 &adsp {
 	status = "okay";
 	firmware-name = "qcom/sm8250/xiaomi/lmi/adsp.mdt";
-};
-
-&slpi {
-	status = "okay";
-	firmware-name = "qcom/sm8250/xiaomi/lmi/slpi.mdt";
-	/* Userspace must publish the SLPI registry before the first boot. */
-	qcom,no-auto-boot;
-	/*
-	 * Keep this node free of a fastrpc "memory-region": like upstream
-	 * sm8250.dtsi it declares no "qcom,vmids", and an SCM memory
-	 * assignment with an empty destination list is rejected with -EINVAL,
-	 * which fails the whole fastrpc probe (see fastrpc_rpmsg_probe()).
-	 */
 };
 
 &vamacro {
@@ -699,50 +681,6 @@
 	status = "okay";
 };
 
-/*
- * NFC: NXP NQ/NCI controller on QUPv3 I2C1 (0x984000), slave address 0x28.
- * Wiring comes from the stock DTBO fragment@74, which enables
- * qupv3_se1_i2c at 1 MHz and describes the child as:
- *   qcom,nq-irq = <&tlmm 111 0>   (IRQ)
- *   qcom,nq-ven = <&tlmm 83 0>    (VEN)
- *   qcom,nq-firm = <&tlmm 110 0>  (firmware download)
- *   qcom,nq-clkreq = <&tlmm 7 0>  (clock request, unused by mainline)
- * qcom,clk-freq-out was 1000000, hence clock-frequency below.  The pin
- * states are the ones from the stock base DTB (pinctrl@f000000/nfc);
- * the mainline nxp-nci driver binds through enable-gpios + IRQ and does
- * not download firmware at probe time, so no blob is needed for CORE_INIT.
- */
-&i2c1 {
-	/*
-	 * 400 kHz, not the 1 MHz the stock DTBO advertises: the NXP NQ
-	 * controller never ACKs its address at 1 MHz on this board, while
-	 * 400 kHz gives a clean CORE_RESET/CORE_INIT handshake.
-	 */
-	clock-frequency = <400000>;
-	status = "okay";
-
-	nfc@28 {
-		compatible = "nxp,nxp-nci-i2c";
-		reg = <0x28>;
-
-		interrupt-parent = <&tlmm>;
-		/*
-		 * EDGE_RISING is intentional: the NFCC data-ready line is
-		 * active high and a level-low trigger would never fire.  The
-		 * chip may drive gpio111 as open drain, which is why
-		 * nfc_int_active keeps the pull-up; the driver filters the
-		 * COLD-boot false edge.
-		 */
-		interrupts = <111 IRQ_TYPE_EDGE_RISING>;
-
-		enable-gpios = <&tlmm 83 GPIO_ACTIVE_HIGH>;
-		firmware-gpios = <&tlmm 110 GPIO_ACTIVE_HIGH>;
-
-		pinctrl-0 = <&nfc_int_active &nfc_enable_active &nfc_clk_req_active>;
-		pinctrl-names = "default";
-	};
-};
-
 &i2c3 {
 	clock-frequency = <100000>;
 	status = "okay";
@@ -873,29 +811,6 @@
 		codec {
 			sound-dai = <&vamacro 0>;
 		};
-	};
-};
-
-&i2c11 {
-	clock-frequency = <400000>;
-	status = "okay";
-
-	vibrator@5a {
-		compatible = "awinic,aw8697";
-		reg = <0x5a>;
-		interrupt-parent = <&tlmm>;
-		interrupts = <134 IRQ_TYPE_EDGE_FALLING>;
-		reset-gpios = <&tlmm 135 GPIO_ACTIVE_LOW>;
-
-		/*
-		 * Both pads depend on the bootloader mux; describe them
-		 * explicitly instead of inheriting whatever ABL left behind.
-		 * gpio134 is the open-drain IRQ output of the AW8697 (input,
-		 * pull-up), gpio135 is the active-low reset (idle deasserted,
-		 * i.e. driven high).
-		 */
-		pinctrl-0 = <&vibrator_irq_default>, <&vibrator_reset_default>;
-		pinctrl-names = "default";
 	};
 };
 
@@ -1164,21 +1079,6 @@
 		bias-pull-up;
 	};
 
-	vibrator_irq_default: vibrator-irq-default-state {
-		pins = "gpio134";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-pull-up;
-	};
-
-	vibrator_reset_default: vibrator-reset-default-state {
-		pins = "gpio135";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-disable;
-		output-high;
-	};
-
 	smartpa_enable_active: smartpa-enable-active-state {
 		pins = "gpio114";
 		function = "gpio";
@@ -1192,37 +1092,6 @@
 		function = "gpio";
 		drive-strength = <16>;
 		output-high;
-	};
-
-	/*
-	 * NFC pin states, copied from the stock lmi base DTB
-	 * (pinctrl@f000000/nfc) and DTBO fragment@2 (which redirects the
-	 * enable pins from gpio6 to gpio83).  gpio111 is the NFCC IRQ line
-	 * and gpio7 the NFCC clock request: both are inputs from the chip
-	 * and keep the stock pull-up.  gpio83/gpio110 are driven by the
-	 * SoC, so the stock pull-up is replaced by bias-disable for the
-	 * same reason as bt_en_state/wlan_en_state above.
-	 */
-	nfc_int_active: nfc-int-active-state {
-		pins = "gpio111";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-pull-up;
-	};
-
-	nfc_enable_active: nfc-enable-active-state {
-		pins = "gpio83", "gpio110";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-disable;
-		output-low;
-	};
-
-	nfc_clk_req_active: nfc-clk-req-active-state {
-		pins = "gpio7";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-pull-up;
 	};
 
 };
