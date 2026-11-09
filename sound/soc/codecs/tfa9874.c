@@ -277,10 +277,76 @@ static const struct reg_sequence tfa9874_init_0c74[] = {
 	{ 0x84, 0x0081 },
 };
 
+/* Only persistent controls belong in the suspend/resume cache. */
+static bool tfa9874_runtime_reg(unsigned int reg)
+{
+	switch (reg) {
+	case TFA9874_SYS_CTRL:
+	case TFA9874_SYS_CTRL1:
+	case TFA9874_AUDIO_CTR:
+	case TFA9874_TDM_CONFIG0:
+	case TFA9874_TDM_CONFIG1:
+	case TFA9874_TDM_CONFIG2:
+	case TFA9874_TDM_CONFIG3:
+	case TFA9874_TDM_CONFIG6:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool tfa9874_readable_reg(struct device *dev, unsigned int reg)
+{
+	return tfa9874_runtime_reg(reg) || reg == TFA9874_REVISION ||
+		reg == TFA9874_KEY2_READBACK;
+}
+
+static bool tfa9874_writeable_reg(struct device *dev, unsigned int reg)
+{
+	if (tfa9874_runtime_reg(reg))
+		return true;
+
+	switch (reg) {
+	case TFA9874_KEY1:
+	case TFA9874_KEY2_PROTECTED_MSB:
+	case TFA9874_KEY2:
+	/* Revision-specific initialization registers. */
+	case 0x51:
+	case 0x52:
+	case 0x53:
+	case 0x56:
+	case 0x58:
+	case 0x61:
+	case 0x66:
+	case 0x6f:
+	case 0x70:
+	case 0x73:
+	case 0x74:
+	case 0x75:
+	case 0x80:
+	case 0x83:
+	case 0x84:
+	case 0x85:
+	case 0x88:
+	case 0xc4:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool tfa9874_volatile_reg(struct device *dev, unsigned int reg)
+{
+	return !tfa9874_runtime_reg(reg);
+}
+
 static const struct regmap_config tfa9874_regmap = {
 	.reg_bits = 8,
 	.val_bits = 16,
 	.max_register = 0xff,
+	.readable_reg = tfa9874_readable_reg,
+	.writeable_reg = tfa9874_writeable_reg,
+	.volatile_reg = tfa9874_volatile_reg,
 	.cache_type = REGCACHE_RBTREE,
 };
 
@@ -403,8 +469,11 @@ static int tfa9874_resume(struct snd_soc_component *component)
 	tfa9874_hw_reset(tfa9874);
 	regcache_cache_only(tfa9874->regmap, false);
 
+	/* Unlock commands and trim values must not replace cached runtime state. */
+	regcache_cache_bypass(tfa9874->regmap, true);
 	ret = tfa9874_write_init_sequence(component->dev, tfa9874->regmap,
 					  tfa9874->revision);
+	regcache_cache_bypass(tfa9874->regmap, false);
 	if (ret) {
 		regcache_cache_only(tfa9874->regmap, true);
 		return ret;
