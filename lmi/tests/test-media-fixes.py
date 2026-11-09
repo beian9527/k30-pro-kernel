@@ -719,6 +719,9 @@ int main(void)
 
 def tfa_cache_contract():
     source = (ROOT / "sound/soc/codecs/tfa9874.c").read_text()
+    core_source = (ROOT / "drivers/base/regmap/regmap.c").read_text()
+    core = "\n".join(function(core_source, n) for n in
+                     ["regmap_writeable", "regmap_readable", "regmap_volatile"])
     defines = "\n".join(line for line in source.splitlines() if line.startswith("#define TFA9874_")) + "\n"
     declarations = re.search(r"struct tfa9874 \{.*?\n\};", source, re.S).group()
     declarations += "\n".join(re.search(r"static const struct reg_sequence " + name + r"\[\] = \{.*?\n\};", source, re.S).group()
@@ -727,9 +730,11 @@ def tfa_cache_contract():
                        ["tfa9874_runtime_reg", "tfa9874_readable_reg", "tfa9874_writeable_reg", "tfa9874_volatile_reg"])
     config = re.search(r"static const struct regmap_config tfa9874_regmap = \{.*?\n\};", source, re.S).group()
     funcs = "\n".join(function(source, n) for n in
-                      ["tfa9874_unlock_protected_regs", "tfa9874_write_init_sequence", "tfa9874_hw_reset",
+                      ["tfa9874_unlock_protected_regs", "tfa9874_do_init_sequence", "tfa9874_write_init_sequence", "tfa9874_hw_reset",
                        "tfa9874_suspend", "tfa9874_resume"])
     shim = COMMON + r'''
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define BIT(n) (1U << (n))
 #define GENMASK(high, low) (((1U << ((high) + 1)) - 1) & ~((1U << (low)) - 1))
 #define REGCACHE_RBTREE 1
@@ -747,10 +752,20 @@ struct regmap_config {
     bool (*volatile_reg)(struct device *, unsigned int);
 };
 struct regmap {
+    struct device *dev;
+    bool max_register_is_set; unsigned int max_register;
+    void *reg_read, *rd_table, *wr_table, *volatile_table, *cache_ops;
+    struct { void *format_write; } format;
+    bool (*readable_reg)(struct device *, unsigned int);
+    bool (*writeable_reg)(struct device *, unsigned int);
+    bool (*volatile_reg)(struct device *, unsigned int);
     unsigned int hw[256], cache[256]; bool valid[256];
     bool bypass, cache_only, dirty, syncing;
     unsigned int revision;
 };
+static bool regmap_check_range_table(struct regmap *map, unsigned int reg, const void *table)
+{ assert(!"range table unexpectedly used"); return false; }
+static void *dev_get_drvdata(struct device *dev) { return dev->data; }
 static struct regmap *active_map;
 static int operations, fail_at, bad_sync_writes, nonce;
 static int regmap_write(struct regmap *map, unsigned int reg, unsigned int value);
@@ -768,8 +783,8 @@ static void *snd_soc_component_get_drvdata(struct snd_soc_component *c) { return
 static bool bus_fault(void) { return ++operations == fail_at; }
 static int regmap_write(struct regmap *map, unsigned int reg, unsigned int value)
 {
-    if (!tfa9874_regmap.writeable_reg(NULL, reg)) return -EACCES;
-    if (!map->bypass && !tfa9874_regmap.volatile_reg(NULL, reg)) {
+    if (!regmap_writeable(map, reg)) return -EACCES;
+    if (!map->bypass && !regmap_volatile(map, reg)) {
         map->cache[reg] = value; map->valid[reg] = true;
     }
     if (map->cache_only) return 0;
@@ -780,14 +795,14 @@ static int regmap_write(struct regmap *map, unsigned int reg, unsigned int value
 }
 static int regmap_read(struct regmap *map, unsigned int reg, unsigned int *value)
 {
-    if (!tfa9874_regmap.readable_reg(NULL, reg)) return -EACCES;
-    if (!map->bypass && !tfa9874_regmap.volatile_reg(NULL, reg) && map->valid[reg]) {
+    if (!regmap_readable(map, reg)) return -EACCES;
+    if (!map->bypass && !regmap_volatile(map, reg) && map->valid[reg]) {
         *value = map->cache[reg]; return 0;
     }
     if (map->cache_only) return -EBUSY;
     if (bus_fault()) return -EIO;
     *value = map->hw[reg];
-    if (!map->bypass && !tfa9874_regmap.volatile_reg(NULL, reg)) {
+    if (!map->bypass && !regmap_volatile(map, reg)) {
         map->cache[reg] = *value; map->valid[reg] = true;
     }
     return 0;
@@ -811,8 +826,8 @@ static int regcache_sync(struct regmap *map)
     if (!map->dirty) return 0;
     map->syncing = true;
     for (unsigned int reg = 0; reg < 256; reg++) {
-        if (!map->valid[reg] || tfa9874_regmap.volatile_reg(NULL, reg) ||
-            !tfa9874_regmap.writeable_reg(NULL, reg)) continue;
+        if (!map->valid[reg] || regmap_volatile(map, reg) ||
+            !regmap_writeable(map, reg)) continue;
         if (regmap_write(map, reg, map->cache[reg])) { map->syncing = false; return -EIO; }
     }
     map->syncing = map->dirty = false;
@@ -837,6 +852,11 @@ static int one_resume(unsigned int revision, int failure)
     struct tfa9874 tfa = { .regmap = &map, .reset_gpiod = &gpio, .revision = revision };
     struct device dev = { .data = &tfa };
     struct snd_soc_component component = { .dev = &dev };
+    map.dev = &dev; map.max_register_is_set = true; map.max_register = 255;
+    map.reg_read = map.cache_ops = (void *)1;
+    map.readable_reg = tfa9874_regmap.readable_reg;
+    map.writeable_reg = tfa9874_regmap.writeable_reg;
+    map.volatile_reg = tfa9874_regmap.volatile_reg;
     active_map = &map; operations = fail_at = bad_sync_writes = 0;
     tfa9874_hw_reset(&tfa);
     regcache_cache_bypass(&map, true);
@@ -850,10 +870,14 @@ static int one_resume(unsigned int revision, int failure)
         (void)regmap_read(&map, reg, &value);
         if (map.valid[reg] && !tfa9874_runtime_reg(reg)) return 1;
     }
+    /* Commands/trims stay inaccessible once their bypassed transaction ends. */
+    for (unsigned int reg = 0; reg < 256; reg++)
+        if (!tfa9874_runtime_reg(reg) && regmap_write(&map, reg, 0xa5a5) != -EACCES)
+            return 9;
     assert(!tfa9874_suspend(&component));
     operations = 0; fail_at = failure;
     int ret = tfa9874_resume(&component);
-    if (map.bypass) return 2;
+    if (map.bypass || tfa.initializing) return 2;
     if (ret) {
         if (!map.cache_only || ret != -EIO) return 3;
         return 0;
@@ -880,15 +904,15 @@ int main(void)
     return 0;
 }
 '''
-    body = shim + defines + declarations + policy + config + bus + funcs + main
+    body = shim + defines + declarations + policy + config + core + bus + funcs + main
     run_c("TFA runtime-only cache and bypassed init across all revisions/bus failures", body)
-    mutant = funcs.replace("\tregcache_cache_bypass(tfa9874->regmap, true);\n", "")
-    run_c("TFA init overwrites saved runtime controls", shim + defines + declarations + policy + config + bus + mutant + main, negative=True)
+    mutant = funcs.replace("\tregcache_cache_bypass(regmap, true);\n", "")
+    run_c("TFA init overwrites saved runtime controls", shim + defines + declarations + policy + config + core + bus + mutant + main, negative=True)
     mutant = config.replace(".readable_reg = tfa9874_readable_reg,", ".readable_reg = allow_all,")
     mutant = mutant.replace(".writeable_reg = tfa9874_writeable_reg,", ".writeable_reg = allow_all,")
     mutant = mutant.replace(".volatile_reg = tfa9874_volatile_reg,", ".volatile_reg = none_volatile,")
     permissive = '\nstatic bool allow_all(struct device *d, unsigned int r) { return true; }\nstatic bool none_volatile(struct device *d, unsigned int r) { return false; }\n'
-    run_c("TFA old unbounded cache seeds command/readback state", shim + defines + declarations + policy + permissive + mutant + bus + funcs + main, negative=True)
+    run_c("TFA old unbounded cache seeds command/readback state", shim + defines + declarations + policy + permissive + mutant + core + bus + funcs + main, negative=True)
 
 
 def tfa_teardown_order():

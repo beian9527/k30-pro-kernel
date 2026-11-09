@@ -52,6 +52,7 @@ struct tfa9874 {
 	struct regmap *regmap;
 	struct gpio_desc *reset_gpiod;
 	unsigned int revision;
+	bool initializing;
 };
 
 /* The lmi machine driver only ever runs this link at 48 kHz. */
@@ -303,8 +304,13 @@ static bool tfa9874_readable_reg(struct device *dev, unsigned int reg)
 
 static bool tfa9874_writeable_reg(struct device *dev, unsigned int reg)
 {
+	struct tfa9874 *tfa9874 = dev_get_drvdata(dev);
+
 	if (tfa9874_runtime_reg(reg))
 		return true;
+	/* Write-only initialization words must never enter the runtime cache. */
+	if (!READ_ONCE(tfa9874->initializing))
+		return false;
 
 	switch (reg) {
 	case TFA9874_KEY1:
@@ -379,8 +385,8 @@ static int tfa9874_unlock_protected_regs(struct regmap *regmap)
 	return regmap_write(regmap, TFA9874_KEY1, 0x0000);
 }
 
-static int tfa9874_write_init_sequence(struct device *dev, struct regmap *regmap,
-				       unsigned int revision)
+static int tfa9874_do_init_sequence(struct device *dev, struct regmap *regmap,
+				  unsigned int revision)
 {
 	const struct reg_sequence *sequence;
 	unsigned int sequence_len;
@@ -436,6 +442,22 @@ static int tfa9874_write_init_sequence(struct device *dev, struct regmap *regmap
 				  TFA9874_TDM_CONFIG6_TDMSPKS_MSK, 0);
 }
 
+static int tfa9874_write_init_sequence(struct device *dev, struct regmap *regmap,
+				       unsigned int revision)
+{
+	struct tfa9874 *tfa9874 = dev_get_drvdata(dev);
+	int ret;
+
+	/* Unreadable registers are nonvolatile to regmap, so bypass is required. */
+	regcache_cache_bypass(regmap, true);
+	WRITE_ONCE(tfa9874->initializing, true);
+	ret = tfa9874_do_init_sequence(dev, regmap, revision);
+	WRITE_ONCE(tfa9874->initializing, false);
+	regcache_cache_bypass(regmap, false);
+
+	return ret;
+}
+
 static void tfa9874_hw_reset(struct tfa9874 *tfa9874)
 {
 	if (!tfa9874->reset_gpiod)
@@ -469,11 +491,8 @@ static int tfa9874_resume(struct snd_soc_component *component)
 	tfa9874_hw_reset(tfa9874);
 	regcache_cache_only(tfa9874->regmap, false);
 
-	/* Unlock commands and trim values must not replace cached runtime state. */
-	regcache_cache_bypass(tfa9874->regmap, true);
 	ret = tfa9874_write_init_sequence(component->dev, tfa9874->regmap,
 					  tfa9874->revision);
-	regcache_cache_bypass(tfa9874->regmap, false);
 	if (ret) {
 		regcache_cache_only(tfa9874->regmap, true);
 		return ret;
