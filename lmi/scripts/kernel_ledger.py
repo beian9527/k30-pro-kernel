@@ -63,14 +63,14 @@ Backwards-compatible policy:
 
 Use ``hash-config`` to compute the value to register for a new ABI::
 
-    python3 lmi/scripts/kernel_ledger.py hash-config out/.config
+    python3 lmi/scripts/kernel_ledger.py hash-config out/.config --abi 69
 
 CLI (kept intentionally small so shell callers stay simple)::
 
     kernel_ledger.py show    --ledger P [--abi N] [--allow-superseded] [--latest]
                              [--format shell|json|value] [--field NAME]
     kernel_ledger.py check   --ledger P
-    kernel_ledger.py hash-config PATH [--raw] [--abi N]
+    kernel_ledger.py hash-config PATH --abi N [--raw]
     kernel_ledger.py hash-scheme [--abi N]
     kernel_ledger.py releases  --ledger P
     kernel_ledger.py verify-config --ledger P --config PATH [--abi N]
@@ -257,20 +257,20 @@ class ConfigVerification:
                     f"         this toolchain produced {self.raw_sha256} instead. Configuration "
                     "content cannot be verified.",
                     "         Accepted for dry-run only; register the next ABI with "
-                    "'kernel_ledger.py hash-config' (ABI-01).",
+                    "'kernel_ledger.py hash-config --abi <target-ABI> --abi <target-ABI>' (ABI-01).",
                 ]
             if self.scheme == "raw":
                 return [
                     f"  [OK] .config SHA256 verified (legacy raw scheme): {self.raw_sha256}",
                     f"  (Notice: ABI {self.entry.abi} predates normalized hashing; "
-                    f"ABI {NORMALIZED_HASH_MIN_ABI}+ rows must record 'kernel_ledger.py hash-config' output)",
+                    f"ABI {NORMALIZED_HASH_MIN_ABI}+ rows must record 'kernel_ledger.py hash-config --abi <target-ABI> --abi <target-ABI>' output)",
                 ]
             return [
                 f"  [OK] .config SHA256 verified (legacy row, normalized content match): "
                 f"{self.normalized_sha256}",
                 f"  (Notice: ABI {self.entry.abi} was registered with the legacy raw hash; the "
                 "only difference is build-toolchain identity. Register the next ABI with "
-                "'kernel_ledger.py hash-config'.)",
+                "'kernel_ledger.py hash-config --abi <target-ABI> --abi <target-ABI>'.)",
             ]
         lines = [
             f"ERROR: .config SHA256 mismatch against kernel-abi.ledger "
@@ -293,7 +293,7 @@ class ConfigVerification:
                 "hash is compiler-version dependent."
             )
         lines.append(
-            "       Register a new ABI with 'kernel_ledger.py hash-config "
+            "       Register a new ABI with 'kernel_ledger.py hash-config --abi <target-ABI> "
             f"{config_path}' or pass --force-ledger-bypass for local debugging."
         )
         return lines
@@ -621,7 +621,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     hash_config = subparsers.add_parser("hash-config", help="print the ledger config hash")
     hash_config.add_argument("config")
-    hash_config.add_argument("--abi", type=int, default=40, help="hash policy ABI (default: 40; 38/39 preserve historical normalization)")
+    hash_config.add_argument("--abi", type=int, required=True, help="target ABI (required; historical ABIs retain their original normalization)")
     hash_config.add_argument("--raw", action="store_true", help="legacy raw hash")
     hash_config.set_defaults(func=_cmd_hash_config)
 
