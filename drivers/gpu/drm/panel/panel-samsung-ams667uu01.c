@@ -84,7 +84,6 @@ struct ams667uu01 {
 	struct gpio_desc *esd_gpio;
 	int esd_irq;
 	bool esd_armed;
-	bool esd_forced;	/* test hook bypasses the line check */
 	unsigned int esd_recoveries;
 	unsigned int esd_arm_retries;
 	struct work_struct esd_recover_work;
@@ -366,8 +365,7 @@ static void ams667uu01_esd_recover(struct work_struct *work)
 	if (!ams667uu01_esd_active(ctx))
 		goto out;
 
-	fault = ctx->esd_forced ? 1 : gpiod_get_value_cansleep(ctx->esd_gpio);
-	ctx->esd_forced = false;
+	fault = gpiod_get_value_cansleep(ctx->esd_gpio);
 	ams667uu01_esd_disarm(ctx);
 	if (fault <= 0) {
 		dev_dbg(&ctx->dsi->dev,
@@ -531,7 +529,6 @@ static int ams667uu01_disable(struct drm_panel *panel)
 
 	mutex_lock(&ctx->lock);
 	ctx->enabled = false;
-	ctx->esd_forced = false;
 	ctx->esd_arm_retries = 0;
 	ams667uu01_esd_disarm(ctx);
 	ams667uu01_esd_wait_locked(ctx);
@@ -546,7 +543,6 @@ static int ams667uu01_unprepare(struct drm_panel *panel)
 
 	mutex_lock(&ctx->lock);
 	ctx->enabled = false;
-	ctx->esd_forced = false;
 	ctx->esd_arm_retries = 0;
 	ams667uu01_esd_disarm(ctx);
 	ams667uu01_esd_wait_locked(ctx);
