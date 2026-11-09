@@ -83,6 +83,9 @@ properties:
     items:
       - const: pci
 
+  vdda-supply:
+    description: Analog supply for the PCIe controller.
+
 required:
   - power-domains
   - resets
