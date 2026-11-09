@@ -488,6 +488,24 @@ static int tfa9874_resume(struct snd_soc_component *component)
 	return ret;
 }
 
+static void tfa9874_power_down(void *data)
+{
+	struct tfa9874 *tfa9874 = data;
+	int ret;
+
+	/* The component has unregistered and can no longer issue DAPM writes. */
+	regcache_cache_only(tfa9874->regmap, false);
+	regcache_cache_bypass(tfa9874->regmap, true);
+	ret = regmap_write(tfa9874->regmap, TFA9874_SYS_CTRL,
+			   BIT(TFA9874_SYS_CTRL_PWDN));
+	regcache_cache_bypass(tfa9874->regmap, false);
+	if (ret)
+		dev_warn(regmap_get_device(tfa9874->regmap),
+			 "failed to power down amplifier: %d\n", ret);
+	if (tfa9874->reset_gpiod)
+		gpiod_set_value_cansleep(tfa9874->reset_gpiod, 1);
+}
+
 static int tfa9874_i2c_probe(struct i2c_client *i2c)
 {
 	struct device *dev = &i2c->dev;
@@ -510,6 +528,10 @@ static int tfa9874_i2c_probe(struct i2c_client *i2c)
 	tfa9874->regmap = devm_regmap_init_i2c(i2c, &tfa9874_regmap);
 	if (IS_ERR(tfa9874->regmap))
 		return PTR_ERR(tfa9874->regmap);
+	/* LIFO cleanup: unregister ASoC, power down, then release the regmap. */
+	ret = devm_add_action_or_reset(dev, tfa9874_power_down, tfa9874);
+	if (ret)
+		return ret;
 
 	tfa9874_hw_reset(tfa9874);
 
@@ -567,25 +589,12 @@ static const struct of_device_id tfa9874_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, tfa9874_of_match);
 
-static void tfa9874_i2c_remove(struct i2c_client *i2c)
-{
-	struct tfa9874 *tfa9874 = dev_get_drvdata(&i2c->dev);
-
-	/*
-	 * The component is gone, so put the amplifier back into power-down
-	 * instead of leaving it driving the speaker with stale settings.
-	 */
-	regmap_write(tfa9874->regmap, TFA9874_SYS_CTRL,
-		     BIT(TFA9874_SYS_CTRL_PWDN));
-}
-
 static struct i2c_driver tfa9874_i2c_driver = {
 	.driver = {
 		.name = "tfa9874",
 		.of_match_table = tfa9874_of_match,
 	},
 	.probe = tfa9874_i2c_probe,
-	.remove = tfa9874_i2c_remove,
 	.id_table = tfa9874_i2c_id,
 };
 module_i2c_driver(tfa9874_i2c_driver);

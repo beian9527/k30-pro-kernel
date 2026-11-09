@@ -891,6 +891,125 @@ int main(void)
     run_c("TFA old unbounded cache seeds command/readback state", shim + defines + declarations + policy + permissive + mutant + bus + funcs + main, negative=True)
 
 
+def tfa_teardown_order():
+    source = (ROOT / "sound/soc/codecs/tfa9874.c").read_text()
+    devres = (ROOT / "sound/soc/soc-devres.c").read_text()
+    declarations = re.search(r"struct tfa9874 \{.*?\n\};", source, re.S).group()
+    funcs = "\n".join(function(source, n) for n in
+                      ["tfa9874_hw_reset", "tfa9874_power_down", "tfa9874_i2c_probe"])
+    funcs = "\n".join(function(devres, n) for n in
+                      ["devm_component_release", "devm_snd_soc_register_component"]) + funcs
+    shim = COMMON + r'''
+#define BIT(n) (1U << (n))
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define GFP_KERNEL 0
+#define GPIOD_OUT_LOW 0
+#define dev_err(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define usleep_range(...) ((void)0)
+#define TFA9874_SYS_CTRL 0
+#define TFA9874_SYS_CTRL_PWDN 0
+#define TFA9874_SYS_CTRL_I2CR 1
+#define TFA9874_REVISION 3
+#define TFA9874_REVISION_REV_MSK 0xff
+#define TFA9874_REVISION_ID 0x74
+struct device { void *data; };
+struct i2c_client { struct device dev; };
+struct gpio_desc { bool asserted; };
+struct regmap { struct device *dev; bool live, cache_only, bypass; };
+struct snd_soc_component_driver { int dummy; };
+struct snd_soc_dai_driver { int dummy; };
+static const struct snd_soc_component_driver tfa9874_component = {0};
+static struct snd_soc_dai_driver tfa9874_dai;
+static const int tfa9874_regmap;
+struct action { void (*simple)(void *); void (*native)(struct device *, void *); void *data; };
+struct resource { void (*release)(struct device *, void *); };
+static struct action actions[8];
+static struct regmap map;
+static struct gpio_desc gpio;
+static int count, mode, powerdowns;
+static bool component_bound;
+static void dev_set_drvdata(struct device *dev, void *data) { dev->data = data; }
+static void *devm_kzalloc(struct device *dev, size_t size, int flags) { return calloc(1, size); }
+static void *devm_gpiod_get_optional(struct device *dev, const char *id, int flags)
+{ gpio.asserted = false; return mode == 10 ? NULL : &gpio; }
+static int dev_err_probe(struct device *dev, int ret, const char *message) { return ret; }
+static void release_regmap(void *data)
+{ assert(map.live && !component_bound && powerdowns == 1 && !map.bypass); map.live = false; }
+static void *devm_regmap_init_i2c(struct i2c_client *i2c, const void *config)
+{
+    map = (struct regmap){ .dev = &i2c->dev, .live = true };
+    actions[count++] = (struct action){ .simple = release_regmap };
+    return &map;
+}
+static int devm_add_action_or_reset(struct device *dev, void (*fn)(void *), void *data)
+{
+    if (mode == 3) { fn(data); return -ENOMEM; }
+    actions[count++] = (struct action){ .simple = fn, .data = data }; return 0;
+}
+static void *devres_alloc(void (*fn)(struct device *, void *), size_t size, int flags)
+{
+    if (mode == 9) return NULL;
+    struct resource *r = calloc(1, sizeof(*r) + size); assert(r); r->release = fn; return r + 1;
+}
+static void devres_add(struct device *dev, void *data)
+{
+    struct resource *r = (struct resource *)data - 1;
+    actions[count++] = (struct action){ .native = r->release, .data = data };
+}
+static void devres_free(void *data) { free((struct resource *)data - 1); }
+static int snd_soc_register_component(struct device *dev, const struct snd_soc_component_driver *c,
+                                      struct snd_soc_dai_driver *d, int n)
+{ assert(map.live); if (mode == 2) return -EIO; component_bound = true; return 0; }
+static void snd_soc_unregister_component_by_driver(struct device *dev, const struct snd_soc_component_driver *c)
+{ assert(component_bound && map.live && !powerdowns); component_bound = false; }
+static void regcache_cache_only(struct regmap *m, bool value) { m->cache_only = value; }
+static void regcache_cache_bypass(struct regmap *m, bool value) { m->bypass = value; }
+static struct device *regmap_get_device(struct regmap *m) { return m->dev; }
+static int regmap_read(struct regmap *m, unsigned int reg, unsigned int *value)
+{ assert(m->live); if (mode == 4) return -EIO; *value = mode == 5 ? 0 : 0xa74; return 0; }
+static int regmap_write(struct regmap *m, unsigned int reg, unsigned int value)
+{
+    assert(m->live && !component_bound && !m->cache_only && m->bypass);
+    if (value == BIT(TFA9874_SYS_CTRL_PWDN)) { powerdowns++; return mode == 8 ? -EIO : 0; }
+    return mode == 7 ? -EIO : 0;
+}
+static int tfa9874_write_init_sequence(struct device *dev, struct regmap *m, unsigned int revision)
+{ return mode == 6 ? -EIO : 0; }
+static void gpiod_set_value_cansleep(struct gpio_desc *g, int value) { assert(g); g->asserted = value; }
+static void unwind(struct device *dev)
+{
+    while (count) {
+        struct action a = actions[--count];
+        if (a.simple) a.simple(a.data);
+        else { a.native(dev, a.data); devres_free(a.data); }
+    }
+}
+'''
+    main = r'''
+int main(void)
+{
+    int errors[] = { 0, 0, -EIO, -ENOMEM, -EIO, -ENODEV, -EIO, -EIO, 0, -ENOMEM, 0 };
+    for (mode = 0; mode < (int)ARRAY_SIZE(errors); mode++) {
+        struct i2c_client i2c = {0};
+        count = powerdowns = 0; component_bound = false;
+        int ret = tfa9874_i2c_probe(&i2c);
+        if (ret != errors[mode]) return 1;
+        if (mode == 1) map.cache_only = true; /* remove a suspended amplifier */
+        unwind(&i2c.dev);
+        if (map.live || component_bound || powerdowns != 1) return 2;
+        if (mode != 10 && !gpio.asserted) return 3;
+        free(i2c.dev.data);
+    }
+    return 0;
+}
+'''
+    run_c("TFA ASoC unregister precedes final bus powerdown on remove/probe failures", shim + declarations + funcs + main)
+    mutant = main.replace("        unwind(&i2c.dev);", "        if (!ret) tfa9874_power_down(i2c.dev.data);\n        unwind(&i2c.dev);")
+    run_c("TFA old remove powers down a still-registered component", shim + declarations + funcs + mutant, negative=True)
+
+
 if __name__ == "__main__":
     gpu_cleanup()
     gpu_regulators()
@@ -900,3 +1019,4 @@ if __name__ == "__main__":
     va_clock_lifecycle()
     va_teardown_order()
     tfa_cache_contract()
+    tfa_teardown_order()
