@@ -82,6 +82,15 @@ modules.order
 /modules.nsdeps
 
 #
+# Out-of-tree build output (lmi/scripts/build-kernel.sh -O out, the default).
+# build-kernel.sh asserts this path is ignored before compiling, so a missing
+# rule would abort the build instead of silently dirtying the tree.  The
+# per-ABI directories (out-abi66, ...) keep several builds around at once.
+#
+/out/
+/out-*/
+
+#
 # RPM spec file (make rpm-pkg)
 #
 /rpmbuild/

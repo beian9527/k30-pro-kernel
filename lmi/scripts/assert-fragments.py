@@ -24,11 +24,11 @@ def read_config(path):
     
     try:
         content = Path(path).read_text(encoding='utf-8')
-    except IOError as e:
+    except (OSError, UnicodeDecodeError) as e:
         raise OSError(f"failed to read .config file {path}: {e}")
     
     values = {}
-    for line_num, line in enumerate(content.splitlines(), 1):
+    for line in content.splitlines():
         match = re.fullmatch(r"(CONFIG_\w+)=(.*)", line)
         if match:
             values[match[1]] = match[2]
@@ -39,9 +39,15 @@ def read_config(path):
     return values
 
 
-# Kconfig keywords start in column 0; allowing leading whitespace also matched
-# indented help text such as "  config FOO" inside a help block.
-_KCONFIG_SYMBOL_RE = re.compile(r"^(?:menu)?config\s+([A-Za-z0-9_]+)\b")
+# Kconfig keywords may be indented: every `config` entry nested in a `choice`
+# block (e.g. security/Kconfig's DEFAULT_SECURITY_*) or in an `if` block is
+# indented with a tab, and a few trees indent with a space.  Anchoring at
+# column 0 therefore reported real symbols as "not declared".  Allowing
+# leading whitespace also picks up a handful of help-text words ("config
+# option from ..."), which is harmless: those names are not real symbols, so
+# they can only suppress an unknown-symbol diagnostic for a name nobody uses.
+# `--self-test` pins both behaviours.
+_KCONFIG_SYMBOL_RE = re.compile(r"^\s*(?:menu)?config\s+([A-Za-z0-9_]+)\b")
 
 # Fixtures under scripts/kconfig/tests are not part of the build's symbol
 # namespace and contain deliberately bogus declarations.
@@ -102,17 +108,76 @@ def mismatches(config, fragments, localversion, firmware_dir=None, kconfig_root=
     return failures
 
 
+def self_test(kconfig_root=None):
+    """Pin the Kconfig scanner against the regressions this script has had.
+
+    Covers the CFG-01 bug: `config` entries nested in `choice`/`if` blocks are
+    indented, so a column-0 anchor silently dropped them and any fragment
+    requesting such a symbol was reported as "no Kconfig entry declares this
+    symbol".  With --kconfig-root the real security/Kconfig declarations are
+    checked too.
+    """
+    cases = (
+        ("config FOO", "FOO"),
+        ("menuconfig BAR", "BAR"),
+        ("\tconfig DEFAULT_SECURITY_SELINUX", "DEFAULT_SECURITY_SELINUX"),
+        ("\tmenuconfig CHOICE_MENU", "CHOICE_MENU"),
+        (" config SPACE_INDENTED", "SPACE_INDENTED"),
+    )
+    for line, expected in cases:
+        match = _KCONFIG_SYMBOL_RE.match(line)
+        if match is None or match.group(1) != expected:
+            raise SystemExit(f"FATAL: self-test: {line!r} should declare {expected!r}")
+    for line in ("config", "configurable", "  config ", "help text about config FOO"):
+        if _KCONFIG_SYMBOL_RE.match(line) is not None:
+            raise SystemExit(f"FATAL: self-test: {line!r} must not declare a symbol")
+
+    if kconfig_root is None:
+        return
+    security = Path(kconfig_root) / "security" / "Kconfig"
+    if not security.is_file():
+        return
+    declared = declared_symbols(kconfig_root)
+    wanted = {
+        "CONFIG_" + match.group(1)
+        for match in re.finditer(r"(?m)^\s*config\s+(DEFAULT_SECURITY_\w+)",
+                                 security.read_text(encoding="utf-8", errors="replace"))
+    }
+    if not wanted:
+        raise SystemExit("FATAL: self-test: security/Kconfig declares no DEFAULT_SECURITY_* symbol")
+    missing = sorted(wanted - declared)
+    if missing:
+        raise SystemExit(
+            "FATAL: self-test: choice-nested symbols reported as undeclared: "
+            + ", ".join(missing)
+        )
+    print(f"  [OK] self-test: {len(wanted)} DEFAULT_SECURITY_* choice symbols declared")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("config")
-    parser.add_argument("fragments", nargs="+")
-    parser.add_argument("--localversion", required=True)
+    parser.add_argument("config", nargs="?")
+    parser.add_argument("fragments", nargs="*")
+    parser.add_argument("--localversion")
     parser.add_argument("--firmware-dir")
     parser.add_argument(
         "--kconfig-root",
         help="Kernel source tree; enables unknown-symbol detection for '=n' requests",
     )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run the scanner's own regression checks and exit",
+    )
     args = parser.parse_args()
+    if args.self_test:
+        self_test(args.kconfig_root)
+        print("  [OK] assert-fragments self-test passed")
+        raise SystemExit(0)
+    if not args.config or not args.fragments:
+        parser.error("config and at least one fragment are required")
+    if args.localversion is None:
+        parser.error("--localversion is required")
     try:
         failures = mismatches(
             args.config,

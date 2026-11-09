@@ -7,12 +7,20 @@ from pathlib import Path
 import sys
 
 
+REQUIRED_INPUTS = {'.config', 'System.map', 'include/config/kernel.release',
+                   'include/generated/utsrelease.h', 'arch/arm64/boot/vmlinuz.efi',
+                   'arch/arm64/boot/dts/qcom/sm8250-xiaomi-lmi.dtb',
+                   'modules.order', 'modules.builtin'}
+
+#: Emitted only when built-in code carries module metadata; package-deb.sh
+#: applies the same "validate when present" rule.
+OPTIONAL_INPUTS = {'modules.builtin.modinfo'}
+
+
 def snapshot(root, release):
     root = Path(root)
-    names = {'.config', 'System.map', 'include/config/kernel.release',
-             'include/generated/utsrelease.h', 'arch/arm64/boot/vmlinuz.efi',
-             'arch/arm64/boot/dts/qcom/sm8250-xiaomi-lmi.dtb',
-             'modules.order', 'modules.builtin', 'modules.builtin.modinfo'}
+    names = set(REQUIRED_INPUTS)
+    names.update(name for name in OPTIONAL_INPUTS if (root / name).exists())
     # cp dereferences core inputs. Reject symlink leaves and ancestor paths,
     # rather than recording a link whose external target could change unseen.
     for name in names:

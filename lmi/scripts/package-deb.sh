@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # package-deb.sh — Package built lmi kernel into a standard Debian/Ubuntu .deb
 #
-# Generates: linux-image-<version>-lmi<ABI>_<version>-lmi<ABI>-<build>_arm64.deb
+# Generates: linux-image-<release>_<release>-<build>_arm64.deb
+#            (e.g. linux-image-7.3.3-66-stable-lmi_7.3.3-66-stable-lmi-1_arm64.deb)
 # Follows Debian/Ubuntu kernel packaging layout (references/ubuntu.md §2 & §3):
 #   /boot/vmlinuz-<release>
 #   /boot/config-<release>
@@ -173,6 +174,15 @@ fi
 # them.  Without it a failed or interrupted build can leave an old vmlinuz next
 # to a freshly regenerated .config, and the ledger checks below would still pass.
 BUILD_STAMP="${OUT_DIR}/.build-complete"
+# Initialised up front: the stamp is optional under --force-ledger-bypass, and
+# `set -u` must not turn a missing stamp into an unbound-variable crash.
+STAMP_RELEASE=""
+STAMP_COMMIT=""
+STAMP_CONFIG=""
+STAMP_SCHEME=""
+STAMP_HASH_ABI=""
+CUR_COMMIT_STAMP=""
+CUR_CONFIG_STAMP=""
 if [ ! -s "$BUILD_STAMP" ]; then
     if [ $BYPASS_LEDGER -eq 1 ]; then
         echo "WARNING: missing build completion stamp; packaging unverified artifacts" >&2
@@ -186,16 +196,19 @@ else
     STAMP_CONFIG="$(awk -F= '$1 == "config_sha256" { print $2 }' "$BUILD_STAMP")"
     CUR_COMMIT_STAMP="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
     STAMP_SCHEME="$(awk -F= '$1 == "config_hash_scheme" { print $2 }' "$BUILD_STAMP")"
-    if [ "$STAMP_SCHEME" != "normalized" ]; then
-        echo "FATAL: build stamp has no normalized config hash (scheme='${STAMP_SCHEME:-<missing>}')" >&2
-        echo "       Rebuild with the current build-kernel.sh; raw-hash stamps are obsolete." >&2
-        exit 1
-    fi
     STAMP_HASH_ABI="$(awk -F= '$1 == "config_hash_abi" { print $2 }' "$BUILD_STAMP")"
     if [ -z "$STAMP_HASH_ABI" ]; then
         # 7.3.3-66-stable-lmi -> 66; the release always carries the ABI.
         STAMP_HASH_ABI="${KERNELRELEASE#*-}"
         STAMP_HASH_ABI="${STAMP_HASH_ABI%%-*}"
+    fi
+    # The expected token comes from the ledger module, never from a literal, so
+    # the build and the packager cannot drift apart (BLD-06).
+    REQUIRED_STAMP_SCHEME="$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-scheme --abi "$STAMP_HASH_ABI")"
+    if [ "$STAMP_SCHEME" != "$REQUIRED_STAMP_SCHEME" ]; then
+        echo "FATAL: build stamp has no ${REQUIRED_STAMP_SCHEME} config hash (scheme='${STAMP_SCHEME:-<missing>}')" >&2
+        echo "       Rebuild with the current build-kernel.sh; raw-hash stamps are obsolete." >&2
+        exit 1
     fi
     CUR_CONFIG_STAMP="$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-config "${OUT_DIR}/.config" --abi "$STAMP_HASH_ABI")"
     if [ "$STAMP_RELEASE" != "$KERNELRELEASE" ] ||
@@ -393,22 +406,35 @@ for path in modules.rglob('*'):
         if os.path.isabs(target) or not path.resolve().is_relative_to(root):
             raise SystemExit(f'FATAL: module symlink escapes runtime package: {path.relative_to(root)}')
 PY
-for metadata in modules.builtin modules.builtin.modinfo modules.order; do
+# modules.builtin and modules.order are unconditional kbuild outputs; both are
+# required.  modules.builtin.modinfo only exists when built-in code carries
+# module metadata, so it is validated when present instead of demanded
+# unconditionally (payload_manifest.py applies the same rule).
+for metadata in modules.builtin modules.order; do
     [ -f "${OUT_DIR}/$metadata" ] || { echo "FATAL: missing module metadata: $metadata" >&2; exit 1; }
-    if [ "$metadata" = modules.order ]; then
-        # Runtime paths differ from the build-tree object paths in modules.order.
-        sed -e 's/\.o$/.ko/' -e 's|^|kernel/|' "${OUT_DIR}/$metadata" > "${PKG_DIR}/lib/modules/${KERNELRELEASE}/$metadata"
-    else
-        cp "${OUT_DIR}/$metadata" "${PKG_DIR}/lib/modules/${KERNELRELEASE}/"
-    fi
 done
+# Runtime paths differ from the build-tree object paths in modules.order.
+sed -e 's/\.o$/.ko/' -e 's|^|kernel/|' "${OUT_DIR}/modules.order" > "${PKG_DIR}/lib/modules/${KERNELRELEASE}/modules.order"
+cp "${OUT_DIR}/modules.builtin" "${PKG_DIR}/lib/modules/${KERNELRELEASE}/"
+if [ -f "${OUT_DIR}/modules.builtin.modinfo" ]; then
+    cp "${OUT_DIR}/modules.builtin.modinfo" "${PKG_DIR}/lib/modules/${KERNELRELEASE}/"
+fi
 
 if [ -s "${OUT_DIR}/modules.order" ]; then
     DEPMOD="$(command -v depmod || true)"
-    for candidate in /usr/sbin/depmod /sbin/depmod; do
-        [ -n "$DEPMOD" ] || { [ ! -x "$candidate" ] || DEPMOD="$candidate"; }
-    done
-    [ -n "$DEPMOD" ] || { echo "FATAL: depmod required for modular kernel" >&2; exit 1; }
+    if [ -z "$DEPMOD" ]; then
+        # Non-login shells (and root-less CI) often lack /usr/sbin in PATH.
+        for candidate in /usr/sbin/depmod /sbin/depmod; do
+            if [ -x "$candidate" ]; then
+                DEPMOD="$candidate"
+                break
+            fi
+        done
+    fi
+    if [ -z "$DEPMOD" ]; then
+        echo "FATAL: depmod required for modular kernel" >&2
+        exit 1
+    fi
     "$DEPMOD" -b "${PKG_DIR}" -F "${PKG_DIR}/boot/System.map-${KERNELRELEASE}" "${KERNELRELEASE}"
 fi
 
@@ -430,15 +456,16 @@ INSTALLED_SIZE=0
 # upgrade is an atomic replacement instead of an accumulation.
 CONFLICT_LIST=""
 if [ -f "${LEDGER_FILE:-/nonexistent}" ]; then
-    while IFS='|' read -r abi release _rest; do
-        abi="$(echo "$abi" | tr -d '[:space:]')"
-        release="$(echo "$release" | tr -d '[:space:]')"
-        [[ "$abi" =~ ^[0-9]+$ ]] || continue
-        [ "$abi" = "${LEDGER_ABI:-}" ] && continue
-        CONFLICT_LIST="${CONFLICT_LIST}linux-image-${release}\n"
-    done < "$LEDGER_FILE"
+    CONFLICT_LIST="$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" releases --ledger "$LEDGER_FILE")" || {
+        echo "FATAL: cannot read the registered ABI list from ${LEDGER_FILE}" >&2
+        exit 1
+    }
 fi
-CONFLICTS="$(printf '%b' "$CONFLICT_LIST" | sort -u | paste -sd, -)"
+CONFLICTS=""
+if [ -n "$CONFLICT_LIST" ]; then
+    # -x: this build's own release must never conflict with itself.
+    CONFLICTS="$(printf '%s\n' "$CONFLICT_LIST" | grep -vx -- "$KERNELRELEASE" | sed 's/^/linux-image-/' | sort -u | paste -sd, - || true)"
+fi
 
 cat > "${PKG_DIR}/DEBIAN/control" <<EOF
 Package: ${PKG_NAME}
@@ -528,8 +555,16 @@ find "${PKG_DIR}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 mkdir -p "${OUT_DIR}"
 dpkg-deb -Zxz --build --root-owner-group "${PKG_DIR}" "${PKG_WORK_DIR}/${DEB_NAME}"
 lmi_check_source_state "$REPO_ROOT" "$BYPASS_LEDGER" "$INITIAL_SOURCE_COMMIT"
-if [ -s "$BUILD_STAMP" ] && [ "$STAMP_RELEASE" = "$KERNELRELEASE" ] && [ "$STAMP_CONFIG" = "$CUR_CONFIG_STAMP" ]; then
-    python3 "$REPO_ROOT/lmi/scripts/payload_manifest.py" verify "$OUT_DIR" "$KERNELRELEASE"
+if [ -s "$BUILD_STAMP" ]; then
+    if [ "$STAMP_RELEASE" = "$KERNELRELEASE" ] && [ "$STAMP_CONFIG" = "$CUR_CONFIG_STAMP" ]; then
+        python3 "$REPO_ROOT/lmi/scripts/payload_manifest.py" verify "$OUT_DIR" "$KERNELRELEASE"
+    else
+        # Only reachable with --force-ledger-bypass: the stamp check above
+        # already fails closed on a mismatch.
+        echo "NOTE: build stamp does not describe this package; payload manifest verification skipped" >&2
+    fi
+else
+    echo "NOTE: no build completion stamp; payload manifest verification skipped" >&2
 fi
 mv "${PKG_WORK_DIR}/${DEB_NAME}" "${OUT_DIR}/${DEB_NAME}"
 

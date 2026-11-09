@@ -14,7 +14,7 @@
 #                            CONFIG_EXTRA_FIRMWARE (the registered config embeds
 #                            no firmware, so this is a debug/custom-build knob)
 #   -c <frag>                extra config fragment(s) merged on top of
-#                            lmi/configs/lmi.config; may be given multiple times
+#                            lmi/scripts/*.config; may be given multiple times
 #   -j <n>                   parallel jobs                 (default: nproc)
 #   -a, --abi <n>            target ABI from ledger        (default: current)
 #   --ledger <path>          override kernel-abi.ledger path
@@ -158,8 +158,15 @@ LEDGER_CLI=(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py")
 # canonical parser (lmi/scripts/kernel_ledger.py).  That parser owns field
 # validation, ABI ordering, commit shape and the "exactly one current row"
 # rule, so build, packaging and CI can never disagree about ledger validity.
-if [ $BYPASS_LEDGER -eq 1 ] && [ -z "$LEDGER_FILE" ]; then
-	echo "== WARNING: Bypassing kernel-abi.ledger (ledger file not found) =="
+# A missing ledger is the only reason to fall back to the bypass path: an
+# explicit --ledger that does not exist is *also* a missing ledger, so
+# --force-ledger-bypass must still win there instead of failing the run.
+if [ $BYPASS_LEDGER -eq 1 ] && { [ -z "$LEDGER_FILE" ] || [ ! -f "$LEDGER_FILE" ]; }; then
+	if [ -n "$LEDGER_FILE" ]; then
+		echo "== WARNING: Bypassing kernel-abi.ledger (${LEDGER_FILE} not found) =="
+	else
+		echo "== WARNING: Bypassing kernel-abi.ledger (ledger file not found) =="
+	fi
 	if [ -z "$TARGET_ABI" ]; then
 		echo "FATAL: --force-ledger-bypass without a ledger requires an explicit --abi <n>" >&2
 		echo "       There is no current row to inherit the ABI from; a silent default" >&2
@@ -325,6 +332,21 @@ echo "  toolchain: $CROSS_COMPILE (ccache: $USE_CCACHE)"
 
 mkdir -p "$OUT_DIR"
 
+# Fail closed on an output directory inside the source tree that Git does not
+# ignore: a build drops tens of thousands of untracked objects there, and
+# source-state.sh would then reject the tree as dirty for a build that changed
+# no source file.  Directories outside the repository cannot pollute it (docs
+# document -O /tmp/... for out-of-tree builds), so they are exempt.
+if [ "${OUT_DIR#"$REPO_ROOT"/}" != "$OUT_DIR" ]; then
+	git -C "$REPO_ROOT" check-ignore -q -- "$OUT_DIR" || {
+		echo "FATAL: OUT_DIR $OUT_DIR is not git-ignored" >&2
+		echo "       A build would leave untracked objects in the source tree and" >&2
+		echo "       source-state.sh would reject it as dirty.  Add the path to" >&2
+		echo "       .gitignore (or build outside the repository with -O)." >&2
+		exit 1
+	}
+fi
+
 # One build per output directory.  Without this, two concurrent invocations
 # can interleave .config generation and object compilation, and a failed
 # build can leave a mix of old and new artifacts behind.
@@ -345,8 +367,6 @@ if [ -f "$OUT_DIR/.build-arch" ]; then
 	fi
 fi
 echo "$ARCH" > "$OUT_DIR/.build-arch"
-# A previous successful stamp must not survive into this attempt.
-rm -f "$OUT_DIR/.build-complete"
 
 echo "== defconfig =="
 make O="$OUT_DIR" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" defconfig
@@ -484,6 +504,11 @@ if [ $DRY_RUN -eq 1 ]; then
 	exit 0
 fi
 
+# A previous successful stamp must not survive into this attempt.  It is
+# removed only here, after the dry-run exit above, so --dry-run never destroys
+# the stamp of a good build (packaging would then reject the artifacts).
+rm -f "$OUT_DIR/.build-complete"
+
 echo "== building =="
 # LOCALVERSION= is not optional - see the comment at the top.
 make O="$OUT_DIR" "${MAKE_ARGS[@]}" LOCALVERSION=
@@ -549,7 +574,7 @@ kernelrelease=$KERNELRELEASE
 # so package-deb.sh compares the same value the ledger records.
 config_sha256=$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-config "$OUT_DIR/.config" --abi "${CURRENT_ABI}")
 config_hash_abi=${CURRENT_ABI}
-config_hash_scheme=normalized
+config_hash_scheme=$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-scheme --abi "${CURRENT_ABI}")
 payload_manifest_sha256=$(sha256sum "$OUT_DIR/.payload-manifest.json" | awk '{print $1}')
 built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF

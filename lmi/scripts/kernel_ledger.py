@@ -2,8 +2,8 @@
 """Canonical parser/validator for ``configs/kernel-abi.ledger``.
 
 This module is the single source of truth for the ABI ledger format.  It is
-shared by (a) the kernel repo scripts ``build-kernel.sh``, ``package-deb.sh``
-and ``read-ci-ledger.py`` and (b) the integration repo scripts
+shared by (a) the kernel repo scripts ``build-kernel.sh`` and
+``package-deb.sh`` and (b) the integration repo scripts
 ``packaging/lmi-kernel/build.sh``, ``packaging/build-all.sh`` and
 ``scripts/check-baseline.py``.  Keeping one implementation means the release
 gate, the build gate and the packaging gate can never disagree about what a
@@ -43,6 +43,16 @@ ABI 40 additionally drops ``CONFIG_PAHOLE_HAS_*`` only when
 ``CONFIG_DEBUG_INFO_BTF`` is disabled. ABI 38/39 retain their original policy;
 pass ``hash-config --abi 39`` to reproduce their historical hashes.
 
+ABI ``TOOLCHAIN_PREFIX_MIN_ABI`` (67) and later also drop the whole family of
+compiler/assembler/linker *probe* symbols (``CONFIG_CC_IS_*``, ``CONFIG_CC_CAN_*``,
+``CONFIG_CC_HAS_*``, ``CONFIG_AS_IS_*``, ``CONFIG_AS_HAS_*``, ``CONFIG_LD_IS_*``,
+``CONFIG_LD_CAN_*``, ``CONFIG_RUSTC_*``, ``CONFIG_CLANG_*``, ``CONFIG_LLD_*``,
+``CONFIG_BFD_*``, ``CONFIG_GCC<major>*``).  They are produced by Kconfig
+capability tests against the build host, so the same configuration produced a
+different hash on a runner with a newer binutils (the same class of false
+"unregistered configuration" failure as the explicit toolchain keys).  Earlier
+rows keep their original key list so their recorded hashes stay reproducible.
+
 Rows registered before ABI 38 were hashed the old way (raw ``.config``).
 Backwards-compatible policy:
 
@@ -60,7 +70,9 @@ CLI (kept intentionally small so shell callers stay simple)::
     kernel_ledger.py show    --ledger P [--abi N] [--allow-superseded] [--latest]
                              [--format shell|json|value] [--field NAME]
     kernel_ledger.py check   --ledger P
-    kernel_ledger.py hash-config PATH [--raw]
+    kernel_ledger.py hash-config PATH [--raw] [--abi N]
+    kernel_ledger.py hash-scheme [--abi N]
+    kernel_ledger.py releases  --ledger P
     kernel_ledger.py verify-config --ledger P --config PATH [--abi N]
                              [--allow-superseded] [--bypass] [--quiet]
 """
@@ -79,6 +91,11 @@ from pathlib import Path
 #: Ledger rows below this ABI were registered with the legacy raw-.config hash.
 NORMALIZED_HASH_MIN_ABI = 38
 
+#: Scheme token recorded in ``.build-complete`` as ``config_hash_scheme=`` and
+#: required by ``package-deb.sh``.  Shell callers must not hardcode it; ask
+#: ``kernel_ledger.py hash-scheme --abi N`` instead.
+LEDGER_CONFIG_HASH_SCHEME = "normalized"
+
 #: .config lines that describe the build toolchain instead of the configuration.
 TOOLCHAIN_CONFIG_KEYS = frozenset(
     {
@@ -94,6 +111,33 @@ TOOLCHAIN_CONFIG_KEYS = frozenset(
     }
 )
 
+#: Kconfig *capability probe* symbols: they answer "can this toolchain do X?" and
+#: change whenever the build host is upgraded.  Applied from
+#: ``TOOLCHAIN_PREFIX_MIN_ABI`` on; see the module docstring.
+TOOLCHAIN_CONFIG_PREFIXES = (
+    "CONFIG_CC_IS_",
+    "CONFIG_CC_CAN_",
+    "CONFIG_CC_HAS_",
+    "CONFIG_AS_IS_",
+    "CONFIG_AS_HAS_",
+    "CONFIG_LD_IS_",
+    "CONFIG_LD_CAN_",
+    "CONFIG_RUSTC_",
+    "CONFIG_CLANG_",
+    "CONFIG_LLD_",
+    "CONFIG_BFD_",
+    "CONFIG_NON_CONST_ULEB128",
+)
+
+#: ``CONFIG_GCC<major>...`` capability probes (``CONFIG_GCC10_NO_ARRAY_BOUNDS``).
+#: Deliberately not the bare ``CONFIG_GCC_`` prefix: ``CONFIG_GCC_PLUGIN_*``
+#: selects real hardening plugins and must stay part of the hash.
+TOOLCHAIN_CONFIG_PATTERNS = (re.compile(r"CONFIG_GCC[0-9][A-Za-z0-9_]*"),)
+
+#: ABI from which the capability-probe blacklist applies.  Rows below it keep
+#: the original explicit key list so their recorded hashes stay reproducible.
+TOOLCHAIN_PREFIX_MIN_ABI = 67
+
 STATUSES = frozenset({"current", "superseded"})
 
 _ABI_RE = re.compile(r"[1-9][0-9]*")
@@ -107,13 +151,14 @@ _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 #: the newer build. From 61 on the ABI is part of the release string.
 ABI_IN_RELEASE_MIN_ABI = 61
 
-#: ``<upstream>-<ABI>-<line>-<dev>``, e.g. ``7.3.3-61-stable-lmi``.
-_RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-([1-9][0-9]*)-stable-lmi")
-
-#: Pre-cutover names, accepted only for rows below ABI_IN_RELEASE_MIN_ABI.
-_LEGACY_RELEASE_RE = re.compile(
-    r"[0-9]+\.[0-9]+\.[0-9]+-(?:lmi([1-9][0-9]*)|stable-lmi)"
+#: Canonical KERNELRELEASE shape.  Byte-for-byte equivalent to ``LMI_RELEASE_RE``
+#: in ``lmi/scripts/source-state.sh`` (the shell authority); keep both in sync:
+#:   <upstream>-<ABI>-stable-lmi | <upstream>-stable-lmi | <upstream>-lmi<ABI>
+RELEASE_PATTERN = (
+    r"[0-9]+\.[0-9]+\.[0-9]+"
+    r"(?:-(?P<abi>[1-9][0-9]*)-stable-lmi|-stable-lmi|-lmi(?P<legacy_abi>[1-9][0-9]*))"
 )
+_RELEASE_RE = re.compile(RELEASE_PATTERN)
 _NOT_SET_RE = re.compile(r"#\s*(CONFIG_[A-Za-z0-9_]+) is not set\s*$")
 
 
@@ -134,7 +179,7 @@ class LedgerEntry:
 
     @property
     def hash_scheme(self) -> str:
-        return "normalized" if self.abi >= NORMALIZED_HASH_MIN_ABI else "raw"
+        return hash_scheme_for_abi(self.abi)
 
     def as_dict(self) -> dict:
         return {
@@ -254,20 +299,34 @@ class ConfigVerification:
         return lines
 
 
+def hash_scheme_for_abi(abi: int) -> str:
+    """Return the ``config_hash_scheme`` token recorded for *abi*."""
+    return LEDGER_CONFIG_HASH_SCHEME if abi >= NORMALIZED_HASH_MIN_ABI else "raw"
+
+
+def is_toolchain_probe(key: str, *, abi: int) -> bool:
+    """True when *key* only describes the build toolchain, not the payload."""
+    if key in TOOLCHAIN_CONFIG_KEYS:
+        return True
+    if abi < TOOLCHAIN_PREFIX_MIN_ABI:
+        return False
+    if key.startswith(TOOLCHAIN_CONFIG_PREFIXES):
+        return True
+    return any(pattern.fullmatch(key) for pattern in TOOLCHAIN_CONFIG_PATTERNS)
+
+
 def normalize_config_text(text: str, *, abi: int = 40) -> str:
     """Drop build-toolchain identity lines from a merged .config text."""
     # Capability symbols are irrelevant only when no BTF is emitted. Keep them
     # in BTF-enabled builds: tool capabilities can then alter the actual payload.
-    ignored = set(TOOLCHAIN_CONFIG_KEYS)
+    ignored: set[str] = set()
     if abi >= 40 and 'CONFIG_DEBUG_INFO_BTF=y' not in text.splitlines():
         ignored.update(re.findall(r'\bCONFIG_PAHOLE_HAS_[A-Za-z0-9_]+', text))
     kept: list[str] = []
     for line in text.splitlines():
-        key = line.split("=", 1)[0].strip()
-        if key in ignored:
-            continue
         not_set = _NOT_SET_RE.match(line)
-        if not_set and not_set.group(1) in ignored:
+        key = not_set.group(1) if not_set else line.split("=", 1)[0].strip()
+        if key in ignored or is_toolchain_probe(key, abi=abi):
             continue
         kept.append(line)
     return "\n".join(kept) + ("\n" if kept else "")
@@ -290,7 +349,7 @@ def parse_ledger(path: str | Path) -> Ledger:
 
     Raises ``OSError`` when the file cannot be read and ``LedgerError`` when a
     row violates the contract.  Callers that only need to select a row should
-    use :func:`select_entry` / :func:`select_current`.
+    use :meth:`Ledger.lookup`.
     """
     ledger_path = Path(path)
     content = ledger_path.read_text(encoding="utf-8")
@@ -328,20 +387,20 @@ def parse_ledger(path: str | Path) -> Ledger:
         previous_abi = abi
 
         release_match = _RELEASE_RE.fullmatch(release)
-        if release_match is not None:
-            if int(release_match.group(1)) != abi:
+        if release_match is None:
+            raise LedgerError(
+                f"line {line_number}: invalid release '{release}' "
+                "(expected X.Y.Z-<ABI>-stable-lmi; pre-cutover rows may use "
+                "X.Y.Z-lmi<ABI> or X.Y.Z-stable-lmi)"
+            )
+        abi_in_name = release_match.group("abi")
+        if abi_in_name is not None:
+            if int(abi_in_name) != abi:
                 raise LedgerError(
                     f"line {line_number}: release '{release}' does not match ABI {abi} "
-                    f"(the ABI in the release name is {release_match.group(1)})"
+                    f"(the ABI in the release name is {abi_in_name})"
                 )
         else:
-            legacy_match = _LEGACY_RELEASE_RE.fullmatch(release)
-            if legacy_match is None:
-                raise LedgerError(
-                    f"line {line_number}: invalid release '{release}' "
-                    "(expected X.Y.Z-<ABI>-stable-lmi; pre-cutover rows may use "
-                    "X.Y.Z-lmi<ABI> or X.Y.Z-stable-lmi)"
-                )
             if abi >= ABI_IN_RELEASE_MIN_ABI:
                 raise LedgerError(
                     f"line {line_number}: release '{release}' omits the ABI; ABI "
@@ -349,8 +408,8 @@ def parse_ledger(path: str | Path) -> Ledger:
                     f"X.Y.Z-{abi}-stable-lmi so each build owns its own "
                     "/lib/modules directory and package version"
                 )
-            legacy_abi_str = legacy_match.group(1)
-            if legacy_abi_str is not None and int(legacy_abi_str) != abi:
+            legacy_abi = release_match.group("legacy_abi")
+            if legacy_abi is not None and int(legacy_abi) != abi:
                 raise LedgerError(
                     f"line {line_number}: release '{release}' does not match ABI {abi}"
                 )
@@ -403,30 +462,6 @@ def parse_ledger(path: str | Path) -> Ledger:
             f"(found {len(current)})"
         )
     return Ledger(path=ledger_path, entries=tuple(entries))
-
-
-def select_current(path: str | Path, kernel_commit: str) -> LedgerEntry:
-    """Return the unique current row and require it to describe *kernel_commit*.
-
-    Short and full commit IDs are compared by prefix so the ledger can be
-    checked out independently from the kernel tree.
-    """
-    if not re.fullmatch(r"[0-9a-f]{12,40}", kernel_commit):
-        raise LedgerError(f"kernel commit must be 12-40 hex characters: {kernel_commit}")
-    entry = parse_ledger(path).current
-    commit = entry.commit
-    if not (
-        commit == kernel_commit
-        or (len(kernel_commit) < len(commit) and commit.startswith(kernel_commit))
-        or (len(commit) < len(kernel_commit) and kernel_commit.startswith(commit))
-    ):
-        raise LedgerError(
-            "current ABI commit mismatch:\n"
-            f"  ledger commit: {commit}\n"
-            f"  kernel commit: {kernel_commit}\n"
-            "  (current ABI does not match the checked-out kernel)"
-        )
-    return entry
 
 
 def verify_config(
@@ -507,6 +542,23 @@ def _cmd_hash_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_hash_scheme(args: argparse.Namespace) -> int:
+    print(hash_scheme_for_abi(args.abi))
+    return 0
+
+
+def _cmd_releases(args: argparse.Namespace) -> int:
+    """Print every registered KERNELRELEASE, one per line.
+
+    Packaging derives the cross-ABI ``Conflicts`` list from this instead of
+    re-splitting the ledger by hand, so a malformed row can never turn into a
+    bogus package name.
+    """
+    for entry in parse_ledger(args.ledger).entries:
+        print(entry.release)
+    return 0
+
+
 def _cmd_verify_config(args: argparse.Namespace) -> int:
     ledger = parse_ledger(args.ledger)
     entry = ledger.lookup(args.abi, allow_superseded=args.allow_superseded)
@@ -572,6 +624,23 @@ def build_parser() -> argparse.ArgumentParser:
     hash_config.add_argument("--abi", type=int, default=40, help="hash policy ABI (default: 40; 38/39 preserve historical normalization)")
     hash_config.add_argument("--raw", action="store_true", help="legacy raw hash")
     hash_config.set_defaults(func=_cmd_hash_config)
+
+    hash_scheme = subparsers.add_parser(
+        "hash-scheme", help="print the config_hash_scheme token for an ABI"
+    )
+    hash_scheme.add_argument(
+        "--abi",
+        type=int,
+        default=TOOLCHAIN_PREFIX_MIN_ABI,
+        help=f"target ABI (default: {TOOLCHAIN_PREFIX_MIN_ABI})",
+    )
+    hash_scheme.set_defaults(func=_cmd_hash_scheme)
+
+    releases = subparsers.add_parser(
+        "releases", help="print every registered KERNELRELEASE (one per line)"
+    )
+    releases.add_argument("--ledger", required=True)
+    releases.set_defaults(func=_cmd_releases)
 
     verify = subparsers.add_parser("verify-config", help="verify a merged .config")
     verify.add_argument("--ledger", required=True)

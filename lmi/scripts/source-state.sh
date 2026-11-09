@@ -18,20 +18,24 @@ lmi_check_source_state() {
 	local status
 
 	LMI_SOURCE_COMMIT=""
+	# `set -e` in the caller aborts on the failing lmi_source_state_error before
+	# any trailing `return "$?"` could run, so the status is propagated
+	# explicitly here: `|| return 1` fails closed, and the `return 0` that
+	# follows preserves the bypass (warn-and-stop) path.
 	if ! LMI_SOURCE_COMMIT="$(git -C "$repo" rev-parse --verify HEAD 2>/dev/null)"; then
-		lmi_source_state_error "$bypass" "cannot read kernel source HEAD"
-		return "$?"
+		lmi_source_state_error "$bypass" "cannot read kernel source HEAD" || return 1
+		return 0
 	fi
 	if [ -n "$expected_commit" ] && [ "$LMI_SOURCE_COMMIT" != "$expected_commit" ]; then
-		lmi_source_state_error "$bypass" "kernel source HEAD changed during the operation" || return "$?"
+		lmi_source_state_error "$bypass" "kernel source HEAD changed during the operation" || return 1
 	fi
 	if ! status="$(git -C "$repo" status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"; then
-		lmi_source_state_error "$bypass" "cannot inspect kernel source working tree"
-		return "$?"
+		lmi_source_state_error "$bypass" "cannot inspect kernel source working tree" || return 1
+		return 0
 	fi
 	if [ -n "$status" ]; then
 		lmi_source_state_error "$bypass" \
-			"kernel source tree is dirty (tracked, staged, or untracked files); commit changes or use --force-ledger-bypass for debugging" || return "$?"
+			"kernel source tree is dirty (tracked, staged, or untracked files); commit changes or use --force-ledger-bypass for debugging" || return 1
 	fi
 }
 
