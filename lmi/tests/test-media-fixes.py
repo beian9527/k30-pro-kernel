@@ -394,8 +394,161 @@ int main(void)
     run_c("AFE unsupported status success exemption", shim + mutant + main, negative=True)
 
 
+def afe_vote_protocol():
+    source = (ROOT / "sound/soc/qcom/qdsp6/q6afe.c").read_text()
+    structs = "\n".join(re.search(r"struct " + name + r" \{.*?\} __packed;", source, re.S).group()
+                        for name in ["afe_cmd_remote_lpass_core_hw_vote_request",
+                                     "afe_cmd_rsp_remote_lpass_core_hw_vote_request"])
+    callback = function(source, "q6afe_callback")
+    helper = function(source, "afe_apr_send_pkt")
+    vote = function(source, "q6afe_vote_lpass_core_hw")
+    shim = COMMON + r'''
+#include <sys/mman.h>
+#include <unistd.h>
+typedef uint32_t u32;
+#define __packed __attribute__((packed))
+#define dev_err(...) ((void)0)
+#define dev_dbg(...) ((void)0)
+#define GFP_KERNEL 0
+#define TIMEOUT_MS 3000
+#define AFE_CLK_TOKEN 1024
+#define APR_BASIC_RSP_RESULT 0x110e8
+#define AFE_PORT_CMD_SET_PARAM_V2 0x100ef
+#define AFE_PORT_CMD_DEVICE_STOP 0x100e6
+#define AFE_PORT_CMD_DEVICE_START 0x100e5
+#define AFE_SVC_CMD_SET_PARAM 0x100f3
+#define AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST 0x100f4
+#define AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST 0x100f5
+#define AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST 0x100f6
+#define APR_MSG_TYPE_SEQ_CMD 0
+#define APR_PKT_VER 0
+#define APR_HDR_LEN(n) (n)
+#define APR_HDR_FIELD(type, len, ver) (len)
+#define msecs_to_jiffies(n) (n)
+#define wait_event_timeout(wait, condition, timeout) ((void)&(wait), (void)(timeout), (condition) ? 1 : 0)
+static void free_local(void *ptr) { free(*(void **)ptr); }
+#define __free(fn) __attribute__((cleanup(free_local)))
+typedef int wait_queue_head_t;
+struct mutex { bool held; };
+struct aprv2_ibasic_rsp_result_t { u32 opcode, status; };
+struct device { struct device *parent; void *data; };
+struct apr_device { struct device dev; };
+struct apr_hdr { u32 hdr_field, pkt_size, src_port, dest_port, token, opcode; };
+struct apr_pkt { struct apr_hdr hdr; };
+struct apr_resp_pkt { struct apr_hdr hdr; const void *payload; unsigned int payload_size; };
+#define APR_HDR_SIZE sizeof(struct apr_hdr)
+struct q6afe {
+    struct apr_device *apr;
+    struct device *dev;
+    struct mutex lock;
+    struct aprv2_ibasic_rsp_result_t result;
+    u32 vote_handle;
+    wait_queue_head_t wait;
+};
+struct q6afe_port { struct aprv2_ibasic_rsp_result_t result; wait_queue_head_t wait; int refcount; };
+static int wakes, mode, sends, callback_ret, allocation_error;
+static unsigned char *guard_payload;
+static void *dev_get_drvdata(struct device *dev) { return dev->data; }
+static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
+static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+static void wake_up(wait_queue_head_t *wait) { wakes++; }
+static struct q6afe_port *q6afe_find_port(struct q6afe *afe, unsigned int token) { return NULL; }
+static void q6afe_port_free(void *ref) { }
+static void kref_put(int *ref, void (*fn)(void *)) { }
+static void *kzalloc(size_t size, int flags) { return allocation_error ? NULL : calloc(1, size); }
+static int strscpy(char *dst, const char *src, size_t len)
+{ size_t n = strlen(src); snprintf(dst, len, "%s", src); return n < len ? (int)n : -E2BIG; }
+static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt);
+'''
+    send = r'''
+static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
+{
+    struct q6afe *afe = dev_get_drvdata(&apr->dev);
+    struct apr_resp_pkt response = { .hdr.token = pkt->hdr.token };
+    struct aprv2_ibasic_rsp_result_t basic = { .opcode = pkt->hdr.opcode };
+    u32 handle = mode == 6 ? 0 : 0x55aa;
+    sends++; assert(afe->lock.held);
+    if (mode == 5) return -ENOTCONN;
+    assert(pkt->hdr.opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
+    assert(pkt->hdr.token == 2);
+    const struct afe_cmd_remote_lpass_core_hw_vote_request *request = (void *)pkt + APR_HDR_SIZE;
+    assert(request->hw_block_id == 2 && !strcmp(request->client_name, "client"));
+    if (mode == 1 || mode == 2 || mode == 3 || mode == 7) {
+        basic.status = mode == 1 ? 3 : 0;
+        response.hdr.opcode = APR_BASIC_RSP_RESULT;
+        response.payload = &basic;
+        response.payload_size = mode == 7 ? 7 : sizeof(basic);
+        callback_ret = q6afe_callback(apr, &response);
+        if (mode != 2) return 0;
+        assert(!afe->result.opcode && !wakes); /* ack alone has no handle */
+    }
+    if (mode == 8) return 0;
+    response.hdr.opcode = AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
+    response.payload = guard_payload;
+    memcpy(guard_payload, &handle, sizeof(handle));
+    response.payload_size = mode == 4 ? 3 : sizeof(handle);
+    callback_ret = q6afe_callback(apr, &response);
+    return 0;
+}
+'''
+    main = r'''
+int main(void)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    unsigned char *area = mmap(NULL, page * 2, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(area != MAP_FAILED && !mprotect(area + page, page, PROT_NONE));
+    guard_payload = area + page - sizeof(u32);
+    struct apr_device apr = {0};
+    struct q6afe afe = { .apr = &apr, .dev = &apr.dev };
+    struct device child = { .parent = &apr.dev };
+    apr.dev.data = &afe;
+    int errors[] = { 0, -EINVAL, 0, -ETIMEDOUT, -ETIMEDOUT,
+                     -ENOTCONN, -EPROTO, -ETIMEDOUT, -ETIMEDOUT };
+    for (mode = 0; mode < (int)ARRAY_SIZE(errors); mode++) {
+        u32 handle = 0xdeadbeef;
+        wakes = sends = callback_ret = 0;
+        int ret = q6afe_vote_lpass_core_hw(&child, 2, "client", &handle);
+        if (ret != errors[mode] || sends != 1 || afe.lock.held) return 1;
+        if (handle != (ret ? 0U : 0x55aaU)) return 2;
+        if ((mode == 4 || mode == 7) && callback_ret != -EPROTO) return 3;
+    }
+    /* All incomplete payload lengths are rejected before dereferencing. */
+    struct apr_resp_pkt response = { .hdr.opcode = APR_BASIC_RSP_RESULT };
+    for (unsigned int size = 0; size < 8; size++) {
+        response.payload_size = size; response.payload = area + page - size;
+        if (q6afe_callback(&apr, &response) != -EPROTO) return 4;
+    }
+    response.hdr.opcode = AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
+    for (unsigned int size = 0; size < 4; size++) {
+        response.payload_size = size; response.payload = area + page - size;
+        if (q6afe_callback(&apr, &response) != -EPROTO) return 5;
+    }
+    response.payload = NULL; response.payload_size = 4;
+    if (q6afe_callback(&apr, &response) != -EPROTO) return 6;
+    u32 handle = 1;
+    allocation_error = 1;
+    if (q6afe_vote_lpass_core_hw(&child, 2, "client", &handle) != -ENOMEM || handle) return 7;
+    if (q6afe_vote_lpass_core_hw(&child, 2, "client", NULL) != -EINVAL) return 8;
+    if (q6afe_vote_lpass_core_hw(&child, 2, NULL, &handle) != -EINVAL) return 9;
+    assert(!munmap(area, page * 2));
+    return 0;
+}
+'''
+    body = shim + structs + callback + send + helper + vote + main
+    run_c("AFE four-byte vote response, output handle, short/basic/transport errors", body)
+    mutant = callback.replace("afe->result.status = 0;",
+                              "afe->result.status = ((const struct aprv2_ibasic_rsp_result_t *)data->payload)->status;")
+    run_c("AFE original eight-byte read of four-byte response",
+          shim + structs + mutant + send + helper + vote + main, negative=True)
+    mutant = vote.replace("\treturn ret;", "\treturn ret == -EINVAL ? 0 : ret;")
+    run_c("AFE blanket vote rejection suppression",
+          shim + structs + callback + send + helper + mutant + main, negative=True)
+
+
 if __name__ == "__main__":
     gpu_cleanup()
     gpu_regulators()
     panel_recovery()
     afe_clock_errors()
+    afe_vote_protocol()

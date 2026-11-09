@@ -393,6 +393,7 @@ struct q6afe {
 	struct q6core_svc_api_info ainfo;
 	struct mutex lock;
 	struct aprv2_ibasic_rsp_result_t result;
+	u32 vote_handle;
 	wait_queue_head_t wait;
 	struct list_head port_list;
 	spinlock_t port_list_lock;
@@ -662,6 +663,10 @@ struct q6afe_port {
 struct afe_cmd_remote_lpass_core_hw_vote_request {
 	uint32_t  hw_block_id;
 	char client_name[8];
+} __packed;
+
+struct afe_cmd_rsp_remote_lpass_core_hw_vote_request {
+	u32 client_handle;
 } __packed;
 
 struct afe_cmd_remote_lpass_core_hw_devote_request {
@@ -1008,22 +1013,18 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 {
 	struct q6afe *afe = dev_get_drvdata(&adev->dev);
 	const struct aprv2_ibasic_rsp_result_t *res;
+	const struct afe_cmd_rsp_remote_lpass_core_hw_vote_request *vote_rsp;
 	const struct apr_hdr *hdr = &data->hdr;
 	struct q6afe_port *port;
 
-	if (!data->payload_size)
-		return 0;
-
-	res = data->payload;
 	switch (hdr->opcode) {
 	case APR_BASIC_RSP_RESULT: {
-		if (res->status) {
-			if (res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST ||
-			    res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST)
-				dev_dbg(afe->dev, "cmd = 0x%x returned error = 0x%x\n", res->opcode, res->status);
-			else
-				dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n", res->opcode, res->status);
-		}
+		if (!data->payload || data->payload_size < sizeof(*res))
+			return -EPROTO;
+		res = data->payload;
+		if (res->status)
+			dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n",
+				res->opcode, res->status);
 		switch (res->opcode) {
 		case AFE_PORT_CMD_SET_PARAM_V2:
 		case AFE_PORT_CMD_DEVICE_STOP:
@@ -1040,8 +1041,11 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 			}
 			break;
 		case AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
-			afe->result = *res;
-			wake_up(&afe->wait);
+			/* A success acknowledgement does not contain a vote handle. */
+			if (res->status) {
+				afe->result = *res;
+				wake_up(&afe->wait);
+			}
 			break;
 		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
 			dev_dbg(afe->dev, "LPASS core devote response 0x%x\n",
@@ -1054,8 +1058,13 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 	}
 		break;
 	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+		if (!data->payload || data->payload_size < sizeof(*vote_rsp))
+			return -EPROTO;
+		/* The dedicated success response is one handle, not a basic result. */
+		vote_rsp = data->payload;
+		afe->vote_handle = vote_rsp->client_handle;
+		afe->result.status = 0;
 		afe->result.opcode = hdr->opcode;
-		afe->result.status = res->status;
 		wake_up(&afe->wait);
 		break;
 	default:
@@ -1082,7 +1091,8 @@ int q6afe_get_port_id(int index)
 EXPORT_SYMBOL_GPL(q6afe_get_port_id);
 
 static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
-			    struct q6afe_port *port, uint32_t rsp_opcode)
+			    struct q6afe_port *port, uint32_t rsp_opcode,
+			    uint32_t *client_handle)
 {
 	wait_queue_head_t *wait;
 	struct aprv2_ibasic_rsp_result_t *result;
@@ -1095,6 +1105,7 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	} else {
 		result = &afe->result;
 		wait = &afe->wait;
+		afe->vote_handle = 0;
 	}
 
 	result->opcode = 0;
@@ -1107,10 +1118,8 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	}
 
 	/*
-	 * Accept either the response opcode or the command opcode: the DSP
-	 * answers the LPASS core vote with a plain APR_BASIC_RSP_RESULT that
-	 * echoes the command opcode, and with the dedicated RSP opcode
-	 * otherwise.
+	 * A vote succeeds with the dedicated handle response.  A basic error
+	 * echoes the command opcode and must also wake the transaction.
 	 */
 	ret = wait_event_timeout(*wait, (result->opcode == rsp_opcode) ||
 				 (result->opcode == pkt->hdr.opcode),
@@ -1118,14 +1127,13 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	if (!ret) {
 		ret = -ETIMEDOUT;
 	} else if (result->status > 0) {
-		if (rsp_opcode == AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST)
-			dev_dbg(afe->dev, "DSP returned error[%x]\n",
-				result->status);
-		else
-			dev_err(afe->dev, "DSP returned error[%x]\n",
-				result->status);
+		dev_err(afe->dev, "DSP returned error[%x]\n", result->status);
 		ret = -EINVAL;
+	} else if (client_handle && !afe->vote_handle) {
+		ret = -EPROTO;
 	} else {
+		if (client_handle)
+			*client_handle = afe->vote_handle;
 		ret = 0;
 	}
 
@@ -1172,7 +1180,7 @@ static int q6afe_set_param(struct q6afe *afe, struct q6afe_port *port,
 	pdata->param_id = param_id;
 	pdata->param_size = psize;
 
-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_SVC_CMD_SET_PARAM);
+	ret = afe_apr_send_pkt(afe, pkt, port, AFE_SVC_CMD_SET_PARAM, NULL);
 	if (ret) {
 		if (param_id == AFE_PARAM_ID_CLOCK_SET)
 			dev_dbg(afe->dev, "AFE set params failed %d\n", ret);
@@ -1229,7 +1237,7 @@ static int q6afe_port_set_param_v2(struct q6afe_port *port, void *data,
 	pdata->param_id = param_id;
 	pdata->param_size = psize;
 
-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_SET_PARAM_V2);
+	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_SET_PARAM_V2, NULL);
 	if (ret)
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 		       port_id, ret);
@@ -1380,7 +1388,7 @@ int q6afe_port_stop(struct q6afe_port *port)
 	stop->port_id = port_id;
 	stop->reserved = 0;
 
-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_STOP);
+	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_STOP, NULL);
 	if (ret)
 		dev_err(afe->dev, "AFE close failed %d\n", ret);
 
@@ -1783,7 +1791,7 @@ int q6afe_port_start(struct q6afe_port *port)
 
 	start->port_id = port_id;
 
-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_START);
+	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_START, NULL);
 	if (ret)
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
@@ -1960,8 +1968,13 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 	struct apr_pkt *pkt;
 	int ret = 0;
 	int pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
+	void *p __free(kfree) = NULL;
 
-	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
+	if (!client_handle || !client_name)
+		return -EINVAL;
+	*client_handle = 0;
+
+	p = kzalloc(pkt_size, GFP_KERNEL);
 	if (!p)
 		return -ENOMEM;
 
@@ -1981,13 +1994,8 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 			sizeof(vote_cfg->client_name));
 
 	ret = afe_apr_send_pkt(afe, pkt, NULL,
-			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
-	if (ret == -EINVAL) {
-		/* The vote is advisory, so a DSP rejection is not fatal. */
-		dev_dbg(afe->dev, "AFE vote (%d) rejected by DSP\n",
-			hw_block_id);
-		return 0;
-	}
+			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST,
+			       client_handle);
 	if (ret)
 		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
 
