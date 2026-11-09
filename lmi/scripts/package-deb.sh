@@ -479,7 +479,7 @@ Priority: optional
 Provides: linux-image
 ${CONFLICTS:+Conflicts: $CONFLICTS
 Replaces: $CONFLICTS
-}Pre-Depends: lmi-device-support (>= 1.2.49-1)
+}Pre-Depends: lmi-device-support (>= 1.2.49-2)
 Depends: kmod, initramfs-tools
 Description: Linux kernel for Redmi K30 Pro (SM8250 / lmi)
  Standard mainline kernel binary (EFI stub), DTB, and module metadata
