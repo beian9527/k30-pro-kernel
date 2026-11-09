@@ -161,6 +161,7 @@ static int qcom_fg_get_property(struct power_supply *psy,
 				union power_supply_propval *val)
 {
 	struct qcom_fg_chip *chip = power_supply_get_drvdata(psy);
+	struct power_supply *charger = READ_ONCE(chip->chg_psy);
 	int temp, ret = 0;
 
 	switch (psp) {
@@ -169,8 +170,8 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		 * Prefer the charger's view when we have one; otherwise
 		 * fall back to capacity/current-based detection.
 		 */
-		if (chip->chg_psy) {
-			ret = power_supply_get_property(chip->chg_psy, psp, val);
+		if (charger) {
+			ret = power_supply_get_property(charger, psp, val);
 			if (!ret && val->intval != POWER_SUPPLY_STATUS_UNKNOWN)
 				break;
 		}
@@ -251,7 +252,7 @@ static int qcom_fg_notifier_call(struct notifier_block *nb, unsigned long val,
 {
 	struct qcom_fg_chip *chip = container_of(nb, struct qcom_fg_chip, nb);
 
-	if (val == PSY_EVENT_PROP_CHANGED && v == chip->chg_psy) {
+	if (val == PSY_EVENT_PROP_CHANGED && v == READ_ONCE(chip->chg_psy)) {
 		power_supply_changed(chip->batt_psy);
 
 		/*
@@ -278,6 +279,7 @@ static void qcom_fg_unregister_notifier(void *data)
 static int qcom_fg_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
+	struct power_supply *charger;
 	struct qcom_fg_chip *chip;
 	int irq;
 	int ret;
@@ -297,6 +299,22 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(chip->dev, ret,
 				     "failed to read base address\n");
+
+	/*
+	 * Validate the optional supplier before publishing the battery.  Its
+	 * devm reference must also outlive the battery's property callbacks.
+	 */
+	if (device_property_present(chip->dev, "power-supplies")) {
+		charger = devm_power_supply_get_by_reference(chip->dev,
+							  "power-supplies");
+		if (IS_ERR(charger))
+			return dev_err_probe(chip->dev, PTR_ERR(charger),
+					     "failed to get charger supply\n");
+		if (!charger)
+			return dev_err_probe(chip->dev, -EPROBE_DEFER,
+					     "charger supply not registered yet\n");
+		WRITE_ONCE(chip->chg_psy, charger);
+	}
 
 	/*
 	 * All samples below come from direct parameter/RRADC registers.
@@ -325,21 +343,8 @@ static int qcom_fg_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, ret,
 				     "failed to request soc-delta IRQ\n");
 
-	/*
-	 * Optional charger link: used to report the charging status from
-	 * the charger's point of view.
-	 */
-	if (!device_property_present(chip->dev, "power-supplies"))
+	if (!READ_ONCE(chip->chg_psy))
 		return 0;
-
-	chip->chg_psy = devm_power_supply_get_by_reference(chip->dev,
-							 "power-supplies");
-	if (IS_ERR(chip->chg_psy))
-		return dev_err_probe(chip->dev, PTR_ERR(chip->chg_psy),
-				     "failed to get charger supply\n");
-	if (!chip->chg_psy)
-		return dev_err_probe(chip->dev, -EPROBE_DEFER,
-				     "charger supply not registered yet\n");
 
 	INIT_DELAYED_WORK(&chip->status_changed_work,
 			  qcom_fg_status_changed_work);
@@ -350,7 +355,7 @@ static int qcom_fg_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, ret,
 				     "failed to register notifier\n");
 
-	/* Released before the charger reference, IRQ and battery supply. */
+	/* Stop notifier/work before IRQ, battery and supplier teardown. */
 	return devm_add_action_or_reset(chip->dev, qcom_fg_unregister_notifier,
 					chip);
 }
