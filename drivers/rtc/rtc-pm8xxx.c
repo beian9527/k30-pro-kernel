@@ -268,10 +268,19 @@ static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
 		return 0;
 
 	/*
-	 * Reduce flash wear by deferring updates due to clock drift until
-	 * shutdown.
+	 * Reduce flash wear by deferring sub-second updates due to clock drift
+	 * until shutdown.
+	 *
+	 * The threshold used to be 30 seconds, which is what the SM8250 port
+	 * inherited: with the PM8150 counter free-running for months at its
+	 * ~1 ppm drift, a 30 second tolerance let the persisted offset go stale
+	 * by exactly that drift (measured: 16 s after 183 days of counter
+	 * uptime, i.e. 1.0 ppm), and every cold boot then started that many
+	 * seconds in the past until NTP stepped the clock. At 1 second the
+	 * offset is rewritten roughly once every 12 days (~30 flash writes per
+	 * year) and the boot error stays below the u32 second granularity.
 	 */
-	if (abs_diff(offset, rtc_dd->offset) < 30) {
+	if (abs_diff(offset, rtc_dd->offset) < 1) {
 		rtc_dd->offset_dirty = true;
 		goto out;
 	}

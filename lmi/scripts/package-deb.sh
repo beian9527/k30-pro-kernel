@@ -424,6 +424,14 @@ if [ -s "${OUT_DIR}/modules.order" ]; then
     "$DEPMOD" -b "${PKG_DIR}" -F "${PKG_DIR}/boot/System.map-${KERNELRELEASE}" "${KERNELRELEASE}"
 fi
 
+# /boot is the 384 MiB `cache` vfat partition and it has to hold the active ESP
+# pair, the .prev rollback pair and the versioned copies the package tooling
+# expects. The uncompressed System.map costs 11 MiB of that budget and nothing
+# reads it at boot, so keep it for debugging but ship it compressed.
+if [ -s "${PKG_DIR}/boot/System.map-${KERNELRELEASE}" ]; then
+    gzip -9 -n "${PKG_DIR}/boot/System.map-${KERNELRELEASE}"
+fi
+
 # 4. Generate Debian control file
 # Filled after all payload files exist; filesystem allocation is not an input.
 INSTALLED_SIZE=0
