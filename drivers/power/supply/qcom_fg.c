@@ -29,12 +29,6 @@
 #define PARAM_ADDR_BATT_VOLTAGE				0x1a0
 #define PARAM_ADDR_BATT_CURRENT				0x1a2
 
-/* JEITA thresholds, 0.5 C resolution with a -30 C base */
-#define BATT_INFO_JEITA_COLD				0x162
-#define BATT_INFO_JEITA_COOL				0x163
-#define BATT_INFO_JEITA_WARM				0x164
-#define BATT_INFO_JEITA_HOT				0x165
-
 /* RRADC */
 #define ADC_RR_BATT_TEMP_LSB				0x288
 
@@ -187,51 +181,6 @@ static int qcom_fg_get_voltage(struct qcom_fg_chip *chip, int *val)
 	return 0;
 }
 
-static int qcom_fg_get_temp_threshold(struct qcom_fg_chip *chip,
-				      enum power_supply_property psp, int *val)
-{
-	u8 temp;
-	u16 reg;
-	int ret;
-
-	switch (psp) {
-	case POWER_SUPPLY_PROP_TEMP_MIN:
-		reg = BATT_INFO_JEITA_COLD;
-		break;
-	case POWER_SUPPLY_PROP_TEMP_MAX:
-		reg = BATT_INFO_JEITA_HOT;
-		break;
-	case POWER_SUPPLY_PROP_TEMP_ALERT_MIN:
-		reg = BATT_INFO_JEITA_COOL;
-		break;
-	case POWER_SUPPLY_PROP_TEMP_ALERT_MAX:
-		reg = BATT_INFO_JEITA_WARM;
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	ret = qcom_fg_read(chip, &temp, reg, 1);
-	if (ret) {
-		dev_err(chip->dev, "failed to read JEITA level %d: %d\n",
-			psp, ret);
-		return ret;
-	}
-
-	/*
-	 * An unprogrammed threshold reads back as 0, which would decode to
-	 * -30.0 C and be taken as a real pack limit by userspace.  Nothing in
-	 * this driver programs JEITA (TD-34), so report the absence instead.
-	 */
-	if (!temp)
-		return -ENODATA;
-
-	/* Resolution is 0.5 C in 0.1 C units; the register is signed. */
-	*val = ((int)(s8)temp * 5) - 300;
-
-	return 0;
-}
-
 static int qcom_fg_iacs_clear_sequence(struct qcom_fg_chip *chip)
 {
 	u8 temp;
@@ -335,10 +284,6 @@ static enum power_supply_property qcom_fg_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_TEMP,
-	POWER_SUPPLY_PROP_TEMP_MIN,
-	POWER_SUPPLY_PROP_TEMP_MAX,
-	POWER_SUPPLY_PROP_TEMP_ALERT_MIN,
-	POWER_SUPPLY_PROP_TEMP_ALERT_MAX,
 };
 
 static int qcom_fg_get_property(struct power_supply *psy,
@@ -395,12 +340,6 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		ret = qcom_fg_get_temperature(chip, &val->intval);
-		break;
-	case POWER_SUPPLY_PROP_TEMP_MIN:
-	case POWER_SUPPLY_PROP_TEMP_MAX:
-	case POWER_SUPPLY_PROP_TEMP_ALERT_MIN:
-	case POWER_SUPPLY_PROP_TEMP_ALERT_MAX:
-		ret = qcom_fg_get_temp_threshold(chip, psp, &val->intval);
 		break;
 	default:
 		dev_err(chip->dev, "invalid property: %d\n", psp);
