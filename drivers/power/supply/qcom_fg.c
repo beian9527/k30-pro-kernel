@@ -240,6 +240,9 @@ static int qcom_fg_clear_ima(struct qcom_fg_chip *chip, bool check_hw_sts)
 		return ret;
 	}
 
+	/* Keep the vendor diagnostic snapshot; ERR_STS is not an exception mask. */
+	dev_dbg(chip->dev, "IMA status: err=%02x exp=%02x\n", err_sts, exp_sts);
+
 	if (check_hw_sts) {
 		ret = qcom_fg_read(chip, &hw_sts, MEM_INTF_IMA_HW_STS, 1);
 		if (ret) {
