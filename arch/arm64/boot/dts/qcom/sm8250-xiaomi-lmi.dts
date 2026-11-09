@@ -23,11 +23,16 @@
 
 /*
  * SLPI has no consumer on this board: the firmware slice was retired and
- * &slpi is disabled.  Drop the remoteproc first so that deleting the
- * 21 MiB no-map carve-out leaves no dangling phandle behind.
+ * the remoteproc is removed.  Drop it first so that deleting the no-map
+ * carve-out leaves no dangling phandle behind.
  */
 /delete-node/ &slpi;
 /delete-node/ &slpi_mem;
+
+/* The SLPI SMP2P control edge has no users after removing the remoteproc. */
+&{/smp2p-slpi} {
+	status = "disabled";
+};
 
 /*
  * Reserve one extra MiB in front of xbl_aop (the tail of hyp_mem); only
