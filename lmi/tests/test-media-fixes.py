@@ -398,12 +398,16 @@ def afe_vote_protocol():
     source = (ROOT / "sound/soc/qcom/qdsp6/q6afe.c").read_text()
     structs = "\n".join(re.search(r"struct " + name + r" \{.*?\} __packed;", source, re.S).group()
                         for name in ["afe_cmd_remote_lpass_core_hw_vote_request",
-                                     "afe_cmd_rsp_remote_lpass_core_hw_vote_request"])
-    callback = function(source, "q6afe_callback")
+                                     "afe_cmd_rsp_remote_lpass_core_hw_vote_request",
+                                     "afe_cmd_remote_lpass_core_hw_devote_request"])
+    callback = function(source, "q6afe_complete_response") + function(source, "q6afe_callback")
     helper = function(source, "afe_apr_send_pkt")
     vote = function(source, "q6afe_vote_lpass_core_hw")
+    unvote = function(source, "q6afe_unvote_lpass_core_hw")
     shim = COMMON + r'''
 #include <sys/mman.h>
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #include <unistd.h>
 typedef uint32_t u32;
 #define __packed __attribute__((packed))
@@ -430,6 +434,9 @@ static void free_local(void *ptr) { free(*(void **)ptr); }
 #define __free(fn) __attribute__((cleanup(free_local)))
 typedef int wait_queue_head_t;
 struct mutex { bool held; };
+typedef struct { bool held; } spinlock_t;
+#define spin_lock_irqsave(lock, flags) ((flags) = 0, assert(!(lock)->held), (lock)->held = true)
+#define spin_unlock_irqrestore(lock, flags) ((void)(flags), assert((lock)->held), (lock)->held = false)
 struct aprv2_ibasic_rsp_result_t { u32 opcode, status; };
 struct device { struct device *parent; void *data; };
 struct apr_device { struct device dev; };
@@ -441,6 +448,10 @@ struct q6afe {
     struct apr_device *apr;
     struct device *dev;
     struct mutex lock;
+    spinlock_t response_lock;
+    struct q6afe_port *active_port;
+    u32 token, command_opcode, response_opcode;
+    bool waiting, completed;
     struct aprv2_ibasic_rsp_result_t result;
     u32 vote_handle;
     wait_queue_head_t wait;
@@ -470,7 +481,7 @@ static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
     sends++; assert(afe->lock.held);
     if (mode == 5) return -ENOTCONN;
     assert(pkt->hdr.opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
-    assert(pkt->hdr.token == 2);
+    assert(pkt->hdr.token > AFE_CLK_TOKEN);
     const struct afe_cmd_remote_lpass_core_hw_vote_request *request = (void *)pkt + APR_HDR_SIZE;
     assert(request->hw_block_id == 2 && !strcmp(request->client_name, "client"));
     if (mode == 1 || mode == 2 || mode == 3 || mode == 7) {
@@ -537,13 +548,14 @@ int main(void)
 '''
     body = shim + structs + callback + send + helper + vote + main
     run_c("AFE four-byte vote response, output handle, short/basic/transport errors", body)
-    mutant = callback.replace("afe->result.status = 0;",
-                              "afe->result.status = ((const struct aprv2_ibasic_rsp_result_t *)data->payload)->status;")
+    mutant = callback.replace("vote_rsp->client_handle",
+                              "((const struct aprv2_ibasic_rsp_result_t *)data->payload)->status")
     run_c("AFE original eight-byte read of four-byte response",
           shim + structs + mutant + send + helper + vote + main, negative=True)
     mutant = vote.replace("\treturn ret;", "\treturn ret == -EINVAL ? 0 : ret;")
     run_c("AFE blanket vote rejection suppression",
           shim + structs + callback + send + helper + mutant + main, negative=True)
+    return shim, structs, callback, helper, vote, unvote
 
 
 def va_clock_lifecycle():
@@ -1034,12 +1046,210 @@ int main(void)
     run_c("TFA old remove powers down a still-registered component", shim + declarations + funcs + mutant, negative=True)
 
 
+def afe_transaction_isolation(parts):
+    shim, structs, callback, helper, vote, unvote = parts
+    shim = shim.replace(", callback_ret", "").replace("static unsigned char *guard_payload;", "")
+    shim = shim.replace('#include <sys/mman.h>', '#include <sys/mman.h>\n#include <pthread.h>\n#include <time.h>')
+    shim = shim.replace('#define READ_ONCE(x) (x)', '#define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)')
+    shim = shim.replace('#define WRITE_ONCE(x, v) ((x) = (v))', '#define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)')
+    shim = shim.replace('struct mutex { bool held; };', 'struct mutex { pthread_mutex_t mutex; bool held; };')
+    shim = shim.replace('typedef struct { bool held; } spinlock_t;', 'typedef struct { pthread_mutex_t mutex; } spinlock_t;')
+    shim = shim.replace('#define spin_lock_irqsave(lock, flags) ((flags) = 0, assert(!(lock)->held), (lock)->held = true)',
+                        '#define spin_lock_irqsave(lock, flags) ((flags) = 0, (void)pthread_mutex_lock(&(lock)->mutex))')
+    shim = shim.replace('#define spin_unlock_irqrestore(lock, flags) ((void)(flags), assert((lock)->held), (lock)->held = false)',
+                        '#define spin_unlock_irqrestore(lock, flags) ((void)(flags), (void)pthread_mutex_unlock(&(lock)->mutex))')
+    shim = shim.replace('typedef int wait_queue_head_t;', 'typedef struct { pthread_mutex_t mutex; pthread_cond_t cond; } wait_queue_head_t;')
+    shim = shim.replace('static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }',
+                        'static void mutex_lock(struct mutex *m) { pthread_mutex_lock(&m->mutex); assert(!m->held); m->held = true; }')
+    shim = shim.replace('static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }',
+                        'static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; pthread_mutex_unlock(&m->mutex); }')
+    shim = shim.replace('static void wake_up(wait_queue_head_t *wait) { wakes++; }',
+                        'static void wake_up(wait_queue_head_t *wait) { pthread_mutex_lock(&wait->mutex); wakes++; pthread_cond_broadcast(&wait->cond); pthread_mutex_unlock(&wait->mutex); }')
+    shim = shim.replace('#define wait_event_timeout(wait, condition, timeout) ((void)&(wait), (void)(timeout), (condition) ? 1 : 0)', r'''#define wait_event_timeout(wait, condition, timeout) ({ \
+    (void)(timeout); \
+    struct timespec deadline; clock_gettime(CLOCK_REALTIME, &deadline); \
+    deadline.tv_nsec += 200000000; \
+    if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; } \
+    pthread_mutex_lock(&(wait).mutex); \
+    while (!(condition)) { \
+        int wait_ret = pthread_cond_timedwait(&(wait).cond, &(wait).mutex, &deadline); \
+        if (wait_ret == ETIMEDOUT) break; \
+        assert(!wait_ret); \
+    } \
+    int completed = !!(condition); pthread_mutex_unlock(&(wait).mutex); completed; \
+})''')
+    transport = r'''
+static struct apr_hdr stale_header, latest_header;
+static pthread_mutex_t transport_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t transport_cond = PTHREAD_COND_INITIALIZER;
+static struct apr_hdr queued[3];
+static int queued_count, attempted;
+static void basic_response(struct apr_device *apr, const struct apr_hdr *request,
+                           u32 command, u32 status)
+{
+    struct aprv2_ibasic_rsp_result_t payload = { command, status };
+    struct apr_resp_pkt response = { .hdr = *request, .payload = &payload,
+                                    .payload_size = sizeof(payload) };
+    response.hdr.opcode = APR_BASIC_RSP_RESULT;
+    assert(!q6afe_callback(apr, &response));
+}
+static void vote_response(struct apr_device *apr, const struct apr_hdr *request, u32 handle)
+{
+    struct apr_resp_pkt response = { .hdr = *request, .payload = &handle,
+                                    .payload_size = sizeof(handle) };
+    response.hdr.opcode = AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
+    assert(!q6afe_callback(apr, &response));
+}
+static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
+{
+    struct q6afe *afe = dev_get_drvdata(&apr->dev);
+    assert(afe->lock.held && afe->waiting && pkt->hdr.token > AFE_CLK_TOKEN);
+    latest_header = pkt->hdr;
+    if (mode == 10) {
+        pthread_mutex_lock(&transport_lock);
+        assert(queued_count < 3); queued[queued_count++] = pkt->hdr;
+        pthread_cond_broadcast(&transport_cond); pthread_mutex_unlock(&transport_lock);
+        return 0;
+    }
+    sends++;
+    if (mode == 0) return 0; /* no response: save this token for a late reply */
+    if (mode == 1) {
+        basic_response(apr, &stale_header, pkt->hdr.opcode, 0);
+        assert(!READ_ONCE(afe->completed));
+    } else if (mode == 2) {
+        basic_response(apr, &pkt->hdr, pkt->hdr.opcode + 1, 0);
+        assert(!READ_ONCE(afe->completed));
+    } else if (mode == 4) {
+        vote_response(apr, &stale_header, 0xdead);
+        assert(!READ_ONCE(afe->completed));
+    } else if (mode == 5) {
+        basic_response(apr, &stale_header, stale_header.opcode, 0);
+        assert(!READ_ONCE(afe->completed));
+    } else if (mode == 6) {
+        vote_response(apr, &pkt->hdr, 0xdead); /* right token, wrong response domain */
+        assert(!READ_ONCE(afe->completed));
+    } else if (mode == 7) {
+        basic_response(apr, &pkt->hdr, pkt->hdr.opcode, 0);
+        assert(!READ_ONCE(afe->completed));
+    }
+    if (pkt->hdr.opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST)
+        vote_response(apr, &pkt->hdr, 0xabcd);
+    else
+        basic_response(apr, &pkt->hdr, pkt->hdr.opcode, mode == 8 ? 3 : 0);
+    if (mode == 3 || mode == 7) {
+        basic_response(apr, &pkt->hdr, pkt->hdr.opcode, 3);
+        assert(!afe->active_port || !afe->active_port->result.status);
+        assert(afe->active_port || !afe->result.status);
+    }
+    return 0;
+}
+'''
+    main = r'''
+static void init_wait(wait_queue_head_t *wait)
+{ pthread_mutex_init(&wait->mutex, NULL); pthread_cond_init(&wait->cond, NULL); }
+struct call { struct q6afe *afe; struct q6afe_port *port; struct device *dev;
+              u32 opcode, handle; int ret; };
+static void *request_thread(void *data)
+{
+    struct call *call = data;
+    pthread_mutex_lock(&transport_lock); attempted++;
+    pthread_cond_broadcast(&transport_cond); pthread_mutex_unlock(&transport_lock);
+    if (!call->port)
+        call->ret = q6afe_vote_lpass_core_hw(call->dev, 2, "client", &call->handle);
+    else {
+        struct apr_pkt pkt = { .hdr.opcode = call->opcode };
+        call->ret = afe_apr_send_pkt(call->afe, &pkt, call->port, call->opcode, NULL);
+    }
+    return NULL;
+}
+static int run_packet(struct q6afe *afe, struct q6afe_port *port, u32 opcode)
+{
+    struct apr_pkt pkt = { .hdr.opcode = opcode };
+    int ret = afe_apr_send_pkt(afe, &pkt, port, opcode, NULL);
+    assert(!afe->waiting && !afe->active_port);
+    return ret;
+}
+int main(void)
+{
+    struct apr_device apr = {0};
+    struct q6afe afe = { .apr = &apr, .dev = &apr.dev };
+    struct device child = { .parent = &apr.dev };
+    struct q6afe_port ports[2] = {0};
+    pthread_mutex_init(&afe.lock.mutex, NULL);
+    pthread_mutex_init(&afe.response_lock.mutex, NULL);
+    init_wait(&afe.wait); init_wait(&ports[0].wait); init_wait(&ports[1].wait);
+    apr.dev.data = &afe;
+    u32 handle;
+    mode = 0;
+    if (run_packet(&afe, NULL, AFE_SVC_CMD_SET_PARAM) != -ETIMEDOUT) return 1;
+    stale_header = latest_header;
+    mode = 1; if (run_packet(&afe, NULL, AFE_SVC_CMD_SET_PARAM)) return 2;
+    mode = 2; if (run_packet(&afe, &ports[0], AFE_PORT_CMD_DEVICE_START)) return 3;
+    mode = 3; if (run_packet(&afe, &ports[0], AFE_PORT_CMD_DEVICE_STOP)) return 4;
+    mode = 0;
+    if (q6afe_vote_lpass_core_hw(&child, 2, "client", &handle) != -ETIMEDOUT) return 5;
+    stale_header = latest_header;
+    mode = 4; if (run_packet(&afe, &ports[0], AFE_PORT_CMD_DEVICE_START)) return 6;
+    stale_header = latest_header;
+    mode = 5;
+    if (q6afe_vote_lpass_core_hw(&child, 2, "client", &handle) || handle != 0xabcd) return 7;
+    mode = 6; if (run_packet(&afe, &ports[1], AFE_PORT_CMD_DEVICE_START)) return 8;
+    mode = 7;
+    if (q6afe_vote_lpass_core_hw(&child, 2, "client", &handle) || handle != 0xabcd) return 9;
+    mode = 8; if (q6afe_unvote_lpass_core_hw(&child, 2, handle) != -EINVAL) return 10;
+    mode = 9; if (q6afe_unvote_lpass_core_hw(&child, 2, handle)) return 11;
+    afe.token = UINT32_MAX;
+    mode = 3;
+    if (run_packet(&afe, NULL, AFE_SVC_CMD_SET_PARAM) || latest_header.token != AFE_CLK_TOKEN + 1)
+        return 12;
+    /* Two ports and a global vote race for the mutex; IRQ replies arrive independently. */
+    struct call calls[] = {
+        { .afe = &afe, .port = &ports[0], .dev = &child, .opcode = AFE_PORT_CMD_DEVICE_START },
+        { .afe = &afe, .dev = &child },
+        { .afe = &afe, .port = &ports[1], .dev = &child, .opcode = AFE_PORT_CMD_DEVICE_STOP },
+    };
+    pthread_t threads[3]; mode = 10; attempted = queued_count = 0;
+    for (int i = 0; i < 3; i++) assert(!pthread_create(&threads[i], NULL, request_thread, &calls[i]));
+    pthread_mutex_lock(&transport_lock);
+    while (attempted != 3) pthread_cond_wait(&transport_cond, &transport_lock);
+    pthread_mutex_unlock(&transport_lock);
+    for (int i = 0; i < 3; i++) {
+        pthread_mutex_lock(&transport_lock);
+        while (queued_count <= i) pthread_cond_wait(&transport_cond, &transport_lock);
+        assert(queued_count == i + 1); /* only one transaction can reach the transport */
+        struct apr_hdr request = queued[i];
+        pthread_mutex_unlock(&transport_lock);
+        if (request.opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST)
+            vote_response(&apr, &request, 0xabcd);
+        else
+            basic_response(&apr, &request, request.opcode, 0);
+        /* An error duplicate must never replace the successful completion. */
+        basic_response(&apr, &request, request.opcode, 3);
+    }
+    for (int i = 0; i < 3; i++) { assert(!pthread_join(threads[i], NULL)); if (calls[i].ret) return 13; }
+    if (calls[1].handle != 0xabcd || afe.waiting || afe.active_port) return 14;
+    if (queued[0].token == queued[1].token || queued[1].token == queued[2].token) return 15;
+    basic_response(&apr, &queued[0], queued[0].opcode, 3); /* closed slot stays closed */
+    return 0;
+}
+'''
+    body = shim + structs + callback + transport + helper + vote + unvote + main
+    run_c("AFE unique tokens reject stale/foreign/duplicate IRQ replies and serialize port/global callers", body)
+    mutant = callback.replace(' || hdr->token != afe->token', '')
+    run_c("AFE late response from a previous transaction", shim + structs + mutant + transport + helper + vote + unvote + main, negative=True)
+    mutant = callback.replace(' || afe->completed', '')
+    run_c("AFE duplicate response overwrites first completion", shim + structs + mutant + transport + helper + vote + unvote + main, negative=True)
+    mutant = helper.replace('\tafe->active_port = NULL;', '')
+    run_c("AFE stale port ownership after transaction close", shim + structs + callback + transport + mutant + vote + unvote + main, negative=True)
+
+
 if __name__ == "__main__":
     gpu_cleanup()
     gpu_regulators()
     panel_recovery()
     afe_clock_errors()
-    afe_vote_protocol()
+    afe_parts = afe_vote_protocol()
+    afe_transaction_isolation(afe_parts)
     va_clock_lifecycle()
     va_teardown_order()
     tfa_cache_contract()

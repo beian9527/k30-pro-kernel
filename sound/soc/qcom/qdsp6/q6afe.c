@@ -392,6 +392,13 @@ struct q6afe {
 	struct device *dev;
 	struct q6core_svc_api_info ainfo;
 	struct mutex lock;
+	spinlock_t response_lock;
+	struct q6afe_port *active_port;
+	u32 token;
+	u32 command_opcode;
+	u32 response_opcode;
+	bool waiting;
+	bool completed;
 	struct aprv2_ibasic_rsp_result_t result;
 	u32 vote_handle;
 	wait_queue_head_t wait;
@@ -1009,63 +1016,65 @@ static struct q6afe_port *q6afe_find_port(struct q6afe *afe, int token)
 	return ret;
 }
 
+/* afe->lock permits one outstanding command, including port commands. */
+static void q6afe_complete_response(struct q6afe *afe, const struct apr_hdr *hdr,
+				   u32 opcode, u32 status, u32 client_handle)
+{
+	struct aprv2_ibasic_rsp_result_t *result;
+	wait_queue_head_t *wait;
+	unsigned long flags;
+
+	spin_lock_irqsave(&afe->response_lock, flags);
+	if (!afe->waiting || afe->completed || hdr->token != afe->token)
+		goto out;
+
+	if (hdr->opcode == APR_BASIC_RSP_RESULT) {
+		if (opcode != afe->command_opcode)
+			goto out;
+		/* A vote acknowledgement does not contain its handle. */
+		if (!status && afe->response_opcode != afe->command_opcode)
+			goto out;
+	} else if (hdr->opcode != afe->response_opcode) {
+		goto out;
+	}
+
+	if (afe->active_port) {
+		result = &afe->active_port->result;
+		wait = &afe->active_port->wait;
+	} else {
+		result = &afe->result;
+		wait = &afe->wait;
+	}
+	result->opcode = opcode;
+	result->status = status;
+	afe->vote_handle = client_handle;
+	WRITE_ONCE(afe->completed, true);
+	wake_up(wait);
+out:
+	spin_unlock_irqrestore(&afe->response_lock, flags);
+}
+
 static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *data)
 {
 	struct q6afe *afe = dev_get_drvdata(&adev->dev);
 	const struct aprv2_ibasic_rsp_result_t *res;
 	const struct afe_cmd_rsp_remote_lpass_core_hw_vote_request *vote_rsp;
 	const struct apr_hdr *hdr = &data->hdr;
-	struct q6afe_port *port;
 
 	switch (hdr->opcode) {
-	case APR_BASIC_RSP_RESULT: {
+	case APR_BASIC_RSP_RESULT:
 		if (!data->payload || data->payload_size < sizeof(*res))
 			return -EPROTO;
 		res = data->payload;
-		if (res->status)
-			dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n",
-				res->opcode, res->status);
-		switch (res->opcode) {
-		case AFE_PORT_CMD_SET_PARAM_V2:
-		case AFE_PORT_CMD_DEVICE_STOP:
-		case AFE_PORT_CMD_DEVICE_START:
-		case AFE_SVC_CMD_SET_PARAM:
-			port = q6afe_find_port(afe, hdr->token);
-			if (port) {
-				port->result = *res;
-				wake_up(&port->wait);
-				kref_put(&port->refcount, q6afe_port_free);
-			} else if (hdr->token == AFE_CLK_TOKEN) {
-				afe->result = *res;
-				wake_up(&afe->wait);
-			}
-			break;
-		case AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
-			/* A success acknowledgement does not contain a vote handle. */
-			if (res->status) {
-				afe->result = *res;
-				wake_up(&afe->wait);
-			}
-			break;
-		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
-			dev_dbg(afe->dev, "LPASS core devote response 0x%x\n",
-				res->status);
-			break;
-		default:
-			dev_err(afe->dev, "Unknown cmd 0x%x\n",	res->opcode);
-			break;
-		}
-	}
+		q6afe_complete_response(afe, hdr, res->opcode, res->status, 0);
 		break;
 	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
 		if (!data->payload || data->payload_size < sizeof(*vote_rsp))
 			return -EPROTO;
 		/* The dedicated success response is one handle, not a basic result. */
 		vote_rsp = data->payload;
-		afe->vote_handle = vote_rsp->client_handle;
-		afe->result.status = 0;
-		afe->result.opcode = hdr->opcode;
-		wake_up(&afe->wait);
+		q6afe_complete_response(afe, hdr, hdr->opcode, 0,
+				       vote_rsp->client_handle);
 		break;
 	default:
 		break;
@@ -1096,7 +1105,9 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 {
 	wait_queue_head_t *wait;
 	struct aprv2_ibasic_rsp_result_t *result;
+	unsigned long flags;
 	int ret;
+	u32 status = 0;
 
 	mutex_lock(&afe->lock);
 	if (port) {
@@ -1105,40 +1116,54 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	} else {
 		result = &afe->result;
 		wait = &afe->wait;
-		afe->vote_handle = 0;
 	}
 
+	spin_lock_irqsave(&afe->response_lock, flags);
+	/* Keep transaction tokens separate from the virtual port indices. */
+	if (++afe->token <= AFE_CLK_TOKEN)
+		afe->token = AFE_CLK_TOKEN + 1;
+	pkt->hdr.token = afe->token;
+	afe->command_opcode = pkt->hdr.opcode;
+	afe->response_opcode = rsp_opcode;
+	afe->active_port = port;
+	afe->waiting = true;
+	WRITE_ONCE(afe->completed, false);
+	afe->vote_handle = 0;
 	result->opcode = 0;
 	result->status = 0;
+	spin_unlock_irqrestore(&afe->response_lock, flags);
 
 	ret = apr_send_pkt(afe->apr, pkt);
 	if (ret < 0) {
 		dev_err(afe->dev, "packet not transmitted (%d)\n", ret);
-		goto err;
+		goto out;
 	}
 
-	/*
-	 * A vote succeeds with the dedicated handle response.  A basic error
-	 * echoes the command opcode and must also wake the transaction.
-	 */
-	ret = wait_event_timeout(*wait, (result->opcode == rsp_opcode) ||
-				 (result->opcode == pkt->hdr.opcode),
+	ret = wait_event_timeout(*wait, READ_ONCE(afe->completed),
 				 msecs_to_jiffies(TIMEOUT_MS));
-	if (!ret) {
-		ret = -ETIMEDOUT;
-	} else if (result->status > 0) {
-		dev_err(afe->dev, "DSP returned error[%x]\n", result->status);
-		ret = -EINVAL;
-	} else if (client_handle && !afe->vote_handle) {
-		ret = -EPROTO;
-	} else {
-		if (client_handle)
-			*client_handle = afe->vote_handle;
-		ret = 0;
-	}
+	ret = ret ? 0 : -ETIMEDOUT;
 
-err:
+out:
+	spin_lock_irqsave(&afe->response_lock, flags);
+	/* Close the slot before the caller can release its port reference. */
+	afe->waiting = false;
+	afe->active_port = NULL;
+	if (!ret) {
+		if (result->status) {
+			status = result->status;
+			ret = -EINVAL;
+		} else if (client_handle && !afe->vote_handle) {
+			/* Handle zero cannot be released by the DSP devote API. */
+			ret = -EPROTO;
+		} else if (client_handle) {
+			*client_handle = afe->vote_handle;
+		}
+	}
+	spin_unlock_irqrestore(&afe->response_lock, flags);
 	mutex_unlock(&afe->lock);
+	if (status)
+		dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n",
+			pkt->hdr.opcode, status);
 
 	return ret;
 }
@@ -1952,8 +1977,9 @@ int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 	vote_cfg->hw_block_id = hw_block_id;
 	vote_cfg->client_handle = client_handle;
 
-	ret = apr_send_pkt(afe->apr, pkt);
-	if (ret < 0)
+	ret = afe_apr_send_pkt(afe, pkt, NULL,
+			       AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST, NULL);
+	if (ret)
 		dev_err(afe->dev, "AFE failed to unvote (%d)\n", hw_block_id);
 
 	return ret;
@@ -2015,6 +2041,7 @@ static int q6afe_probe(struct apr_device *adev)
 	q6core_get_svc_api_info(adev->svc_id, &afe->ainfo);
 	afe->apr = adev;
 	mutex_init(&afe->lock);
+	spin_lock_init(&afe->response_lock);
 	init_waitqueue_head(&afe->wait);
 	afe->dev = dev;
 	INIT_LIST_HEAD(&afe->port_list);
