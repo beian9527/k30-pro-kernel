@@ -2608,7 +2608,9 @@
 		};
 
 		ice: crypto@1d90000 {
-			compatible = "qcom,inline-crypto-engine";
+			/* SoC-specific string first; ice.c matches the generic one. */
+			compatible = "qcom,sm8250-inline-crypto-engine",
+				     "qcom,inline-crypto-engine";
 			reg = <0 0x01d90000 0 0x8000>;
 			clocks = <&gcc GCC_UFS_PHY_ICE_CORE_CLK>,
 				 <&gcc GCC_UFS_PHY_AHB_CLK>;
