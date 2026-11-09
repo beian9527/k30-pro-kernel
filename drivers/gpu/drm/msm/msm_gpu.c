@@ -1049,6 +1049,7 @@ fail:
 	}
 
 	msm_gem_kernel_put(gpu->memptrs_bo, gpu->vm);
+	gpu->memptrs_bo = NULL;
 
 	/*
 	 * The worker outlives nothing on failure: destroy it here so a retried
@@ -1076,6 +1077,7 @@ void msm_gpu_cleanup(struct msm_gpu *gpu)
 	}
 
 	msm_gem_kernel_put(gpu->memptrs_bo, gpu->vm);
+	gpu->memptrs_bo = NULL;
 
 	if (!IS_ERR_OR_NULL(gpu->vm)) {
 		struct msm_mmu *mmu = to_msm_vm(gpu->vm)->mmu;
