@@ -647,6 +647,76 @@ int main(void)
     run_c("VA former MCLK-before-vote dependency violation", shim + bulk + funcs + mutant + main, negative=True)
 
 
+def va_teardown_order():
+    source = (ROOT / "sound/soc/codecs/lpass-va-macro.c").read_text()
+    runtime = subprocess.run(["git", "show", "HEAD:drivers/base/power/runtime.c"],
+                             cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    funcs = "\n".join(function(source, n) for n in ["va_macro_disable_clks", "va_macro_pds_exit"])
+    funcs += "\n".join(function(runtime, n) for n in ["pm_runtime_disable_action", "devm_pm_runtime_enable"])
+    probe = function(source, "va_macro_probe")
+    pds = probe[probe.index("\tva->pds = lpass_macro_pds_init(dev);"):
+                probe.index('\tret = of_property_read_u32')]
+    setup = probe[probe.index('\tva->clks[0].id = "macro";'):
+                  probe.index('\tpm_runtime_set_autosuspend_delay')]
+    shim = COMMON + r'''
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+struct clk { int dummy; };
+struct clk_bulk_data { const char *id; struct clk *clk; };
+struct device { void *data; };
+struct va_macro { struct device *dev; void *pds;
+    struct clk *macro, *dcodec, *mclk, *npl;
+    struct clk_bulk_data clks[4]; bool clks_enabled; };
+struct action { void (*fn)(void *); void *data; };
+static struct action actions[8];
+static int count, registrations, fail_at;
+static bool pds_attached, runtime_enabled, component_bound, clocks_on;
+static void *lpass_macro_pds_init(struct device *dev) { pds_attached = true; return (void *)1; }
+static void lpass_macro_pds_exit(void *pds)
+{ assert(pds_attached && !clocks_on && !runtime_enabled && !component_bound); pds_attached = false; }
+static void clk_bulk_disable_unprepare(int num, const struct clk_bulk_data *clks)
+{ assert(pds_attached && clocks_on); clocks_on = false; }
+static int devm_add_action_or_reset(struct device *dev, void (*fn)(void *), void *data)
+{
+    if (++registrations == fail_at) { fn(data); return -ENOMEM; }
+    actions[count++] = (struct action){ fn, data }; return 0;
+}
+static void pm_runtime_enable(struct device *dev) { assert(!runtime_enabled); runtime_enabled = true; }
+static void pm_runtime_dont_use_autosuspend(void *dev) { }
+static void pm_runtime_disable(void *dev)
+{ assert(runtime_enabled && !component_bound); runtime_enabled = false; /* barrier drains callbacks */ }
+static void component_unregister(void *dev) { assert(component_bound); component_bound = false; }
+static void unwind(void)
+{ while (count) { struct action a = actions[--count]; a.fn(a.data); } }
+'''
+    configure = '\nstatic int configure(struct va_macro *va)\n{\n int ret; struct device *dev = va->dev;\n' + pds + setup + '\n ret = devm_pm_runtime_enable(dev); if (ret) goto err;\n return 0;\nerr: return ret;\n}\n'
+    main = r'''
+int main(void)
+{
+    for (int failure = 0; failure <= 3; failure++) {
+        struct device dev;
+        struct va_macro va = { .dev = &dev };
+        dev.data = &va; count = registrations = 0; fail_at = failure;
+        pds_attached = runtime_enabled = component_bound = clocks_on = false;
+        int ret = configure(&va);
+        if (ret != (failure ? -ENOMEM : 0)) return 1;
+        if (!ret) {
+            clocks_on = va.clks_enabled = true;
+            component_bound = true;
+            assert(!devm_add_action_or_reset(&dev, component_unregister, &dev));
+        }
+        unwind();
+        if (pds_attached || runtime_enabled || component_bound || clocks_on || va.clks_enabled)
+            return 2;
+    }
+    return 0;
+}
+'''
+    run_c("VA managed teardown drains runtime PM and clocks before domains", shim + funcs + configure + main)
+    mutant = main.replace("        unwind();", "        if (!ret) va_macro_pds_exit(va.pds);\n        unwind();")
+    run_c("VA old remove detaches active clock domains early", shim + funcs + configure + mutant, negative=True)
+
+
 if __name__ == "__main__":
     gpu_cleanup()
     gpu_regulators()
@@ -654,3 +724,4 @@ if __name__ == "__main__":
     afe_clock_errors()
     afe_vote_protocol()
     va_clock_lifecycle()
+    va_teardown_order()

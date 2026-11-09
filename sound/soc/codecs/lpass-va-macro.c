@@ -1553,6 +1553,11 @@ static void va_macro_disable_clks(void *data)
 	va->clks_enabled = false;
 }
 
+static void va_macro_pds_exit(void *data)
+{
+	lpass_macro_pds_exit(data);
+}
+
 static int va_macro_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1584,6 +1589,9 @@ static int va_macro_probe(struct platform_device *pdev)
 	va->pds = lpass_macro_pds_init(dev);
 	if (IS_ERR(va->pds))
 		return PTR_ERR(va->pds);
+	ret = devm_add_action_or_reset(dev, va_macro_pds_exit, va->pds);
+	if (ret)
+		return ret;
 
 	ret = of_property_read_u32(dev->of_node, "qcom,dmic-sample-rate",
 				   &sample_rate);
@@ -1725,16 +1733,7 @@ err_rpm_put:
 	if (rpm_ret < 0)
 		dev_warn(dev, "runtime PM sync suspend failed in probe unwind: %d\n", rpm_ret);
 err:
-	lpass_macro_pds_exit(va->pds);
-
 	return ret;
-}
-
-static void va_macro_remove(struct platform_device *pdev)
-{
-	struct va_macro *va = dev_get_drvdata(&pdev->dev);
-
-	lpass_macro_pds_exit(va->pds);
 }
 
 static int va_macro_runtime_suspend(struct device *dev)
@@ -1798,7 +1797,6 @@ static struct platform_driver va_macro_driver = {
 		.pm = pm_ptr(&va_macro_pm_ops),
 	},
 	.probe = va_macro_probe,
-	.remove = va_macro_remove,
 };
 
 module_platform_driver(va_macro_driver);
