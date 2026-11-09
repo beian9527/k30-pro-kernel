@@ -6532,8 +6532,12 @@ static bool ufshcd_is_wb_buf_lifetime_available(struct ufs_hba *hba)
 	}
 
 	if (lifetime == UFS_WB_EXCEED_LIFETIME) {
-		dev_warn_ratelimited(hba->dev,
-				     "%s: WB buf lifetime is exhausted 0x%02X\n",
+		/*
+		 * Permanent property of the fitted UFS device, not a fault:
+		 * report it once per boot at info level and keep WB disabled.
+		 */
+		dev_info_ratelimited(hba->dev,
+				     "%s: WriteBooster disabled, buffer lifetime exhausted 0x%02X\n",
 				     __func__, lifetime);
 		return false;
 	}

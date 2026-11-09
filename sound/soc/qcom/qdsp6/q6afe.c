@@ -386,6 +386,8 @@
 #define AFE_CMD_RESP_AVAIL	0
 #define AFE_CMD_RESP_NONE	1
 #define AFE_CLK_TOKEN		1024
+/* APR status the DSP returns for a clock that is already running. */
+#define AFE_CLOCK_ALREADY_RUNNING	0x16
 
 struct q6afe {
 	struct apr_device *apr;
@@ -1021,7 +1023,8 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 			if (res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST ||
 			    res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST ||
 			    (res->opcode == AFE_SVC_CMD_SET_PARAM &&
-			     hdr->token == AFE_CLK_TOKEN && res->status == 0x16))
+			     hdr->token == AFE_CLK_TOKEN &&
+			     res->status == AFE_CLOCK_ALREADY_RUNNING))
 				dev_dbg(afe->dev, "cmd = 0x%x returned error = 0x%x\n", res->opcode, res->status);
 			else
 				dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n", res->opcode, res->status);
@@ -1122,7 +1125,8 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	} else if (result->status > 0) {
 		if (rsp_opcode == AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST ||
 		    (rsp_opcode == AFE_SVC_CMD_SET_PARAM &&
-		     pkt->hdr.token == AFE_CLK_TOKEN && result->status == 0x16))
+		     pkt->hdr.token == AFE_CLK_TOKEN &&
+		     result->status == AFE_CLOCK_ALREADY_RUNNING))
 			dev_dbg(afe->dev, "DSP returned error[%x]\n",
 				result->status);
 		else
@@ -1287,13 +1291,25 @@ int q6afe_set_lpass_clock(struct device *dev, int clk_id, int attri,
 		if (!ret)
 			return 0;
 
+		/*
+		 * The DSP answers SET_PARAM for a clock that is already running
+		 * with status 0x16, which afe_apr_send_pkt() folds into -EINVAL.
+		 * The caller only wants the clock on, so treat that single
+		 * documented rejection as success; every other status is final.
+		 */
+		if (ret == -EINVAL && afe->result.status == AFE_CLOCK_ALREADY_RUNNING) {
+			dev_dbg(afe->dev, "AFE clock 0x%x already running\n", clk_id);
+			return 0;
+		}
+
 		/* Only a lost response is transient enough to be retried. */
 		if (ret != -ETIMEDOUT)
 			break;
 		msleep(20);
 	}
 
-	dev_err(afe->dev, "AFE set lpass clock (0x%x) failed %d\n", clk_id, ret);
+	dev_err(afe->dev, "AFE set lpass clock (0x%x) failed %d (DSP status 0x%x)\n",
+		clk_id, ret, afe->result.status);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6afe_set_lpass_clock);
