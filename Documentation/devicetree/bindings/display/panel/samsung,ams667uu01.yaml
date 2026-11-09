@@ -11,7 +11,7 @@ maintainers:
 
 description: |
   The AMS667UU01 is the 1080x2400 AMOLED panel used in the Xiaomi Redmi K30
-  Pro (lmi).  It is a video mode DSI panel driven by a single DSI link with
+  Pro (lmi).  It is a command mode DSI panel driven by a single DSI link with
   four data lanes; brightness is controlled through DCS 0x51 and the panel
   additionally exposes an active-low ESD fault line that latches low when the
   panel loses sync.
@@ -21,9 +21,9 @@ allOf:
 
 properties:
   compatible:
-    oneOf:
-      - const: xiaomi,lmi-ams667uu01
-      - const: samsung,ams667uu01
+    enum:
+      - xiaomi,lmi-ams667uu01
+      - samsung,ams667uu01
 
   reg:
     maxItems: 1
