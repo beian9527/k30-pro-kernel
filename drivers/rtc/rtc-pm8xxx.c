@@ -65,7 +65,7 @@ struct qcom_uefi_rtc_info {
  * @rtc_info:		qcom uefi rtc-info structure
  * @nvmem_cell:		nvmem cell for offset
  * @offset:		offset from epoch in seconds
- * @has_offset:		offset storage is available and @offset is valid
+ * @has_offset:		the time counter's epoch and @offset are valid
  */
 struct pm8xxx_rtc {
 	struct rtc_device *rtc;
@@ -609,8 +609,9 @@ static int pm8xxx_rtc_probe_offset(struct pm8xxx_rtc *rtc_dd)
 	/* Use UEFI storage as fallback if available */
 	rtc_dd->use_uefi = of_property_read_bool(rtc_dd->dev->of_node,
 						 "qcom,uefi-rtc-info");
+	/* No requested backend: retain the raw, zero-offset RTC semantics. */
 	if (!rtc_dd->use_uefi)
-		return -ENOENT;
+		return 0;
 
 	if (!efivar_is_available()) {
 		if (IS_ENABLED(CONFIG_EFI))
@@ -656,16 +657,10 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 		rc = pm8xxx_rtc_probe_offset(rtc_dd);
 		if (rc == -ENOENT) {
 			/*
-			 * Without an offset the raw counter has no meaningful
-			 * epoch, so report -ENODATA instead of handing
-			 * rtc_hctosys a 1970 timestamp.
-			 *
-			 * -ENOENT covers two different situations: the QCOM
-			 * UEFI variable exists as a storage medium but was
-			 * never written (a freshly flashed device, where the
-			 * first set_time() creates it), and no offset storage
-			 * at all.  Only the latter may clear use_uefi; keeping
-			 * it set lets update_offset() persist the offset later.
+			 * A board explicitly requesting an offset backend cannot
+			 * interpret its raw epoch until that offset exists.  Keep
+			 * use_uefi set when the variable is merely uninitialised:
+			 * the first set_time() can then create it.
 			 */
 			dev_warn(rtc_dd->dev,
 				 "offset storage unavailable, RTC read disabled\n");
