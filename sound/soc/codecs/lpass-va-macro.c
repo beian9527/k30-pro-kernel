@@ -10,7 +10,6 @@
 #include <linux/of_clk.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
-#include <linux/pm_clock.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -201,7 +200,7 @@ enum {
 	VA_MACRO_CLK_DIV_16,
 };
 
-#define VA_NUM_CLKS_MAX		3
+#define VA_NUM_CLKS_MAX		4
 
 struct va_macro {
 	struct device *dev;
@@ -210,6 +209,7 @@ struct va_macro {
 	u16 dmic_clk_div;
 	bool has_swr_master;
 	bool has_npl_clk;
+	bool clks_enabled;
 
 	int dec_mode[VA_MACRO_NUM_DECIMATORS];
 	struct regmap *regmap;
@@ -218,6 +218,7 @@ struct va_macro {
 	struct clk *macro;
 	struct clk *dcodec;
 	struct clk *fsgen;
+	struct clk_bulk_data clks[VA_NUM_CLKS_MAX];
 	struct clk_hw hw;
 	struct lpass_macro *pds;
 
@@ -1541,6 +1542,17 @@ static int va_macro_set_lpass_codec_version(struct va_macro *va)
 	return 0;
 }
 
+static void va_macro_disable_clks(void *data)
+{
+	struct va_macro *va = data;
+
+	if (!va->clks_enabled)
+		return;
+
+	clk_bulk_disable_unprepare(ARRAY_SIZE(va->clks), va->clks);
+	va->clks_enabled = false;
+}
+
 static int va_macro_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1621,12 +1633,21 @@ static int va_macro_probe(struct platform_device *pdev)
 			goto err;
 	}
 
-	ret = devm_pm_clk_create(dev);
+	/*
+	 * The hardware votes must be established before requesting MCLK.
+	 * Keep this dependency order independent of clock-names in the DT;
+	 * bulk helpers also unwind partial failures in the reverse order.
+	 */
+	va->clks[0].id = "macro";
+	va->clks[0].clk = va->macro;
+	va->clks[1].id = "dcodec";
+	va->clks[1].clk = va->dcodec;
+	va->clks[2].id = "mclk";
+	va->clks[2].clk = va->mclk;
+	va->clks[3].id = "npl";
+	va->clks[3].clk = va->npl;
+	ret = devm_add_action_or_reset(dev, va_macro_disable_clks, va);
 	if (ret)
-		goto err;
-
-	ret = of_pm_clk_add_clks(dev);
-	if (ret < 0)
 		goto err;
 
 	pm_runtime_set_autosuspend_delay(dev, 100);
@@ -1719,17 +1740,10 @@ static void va_macro_remove(struct platform_device *pdev)
 static int va_macro_runtime_suspend(struct device *dev)
 {
 	struct va_macro *va = dev_get_drvdata(dev);
-	int ret;
 
 	regcache_cache_only(va->regmap, true);
-
-	ret = pm_clk_suspend(dev);
-	if (ret) {
-		regcache_cache_only(va->regmap, false);
-		return ret;
-	}
-
 	regcache_mark_dirty(va->regmap);
+	va_macro_disable_clks(va);
 
 	return 0;
 }
@@ -1737,14 +1751,15 @@ static int va_macro_runtime_suspend(struct device *dev)
 static int va_macro_runtime_resume(struct device *dev)
 {
 	struct va_macro *va = dev_get_drvdata(dev);
-	int ret, sret;
+	int ret;
 
-	ret = pm_clk_resume(dev);
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(va->clks), va->clks);
 	if (ret) {
 		regcache_cache_only(va->regmap, true);
 		regcache_mark_dirty(va->regmap);
 		return ret;
 	}
+	va->clks_enabled = true;
 
 	regcache_cache_only(va->regmap, false);
 
@@ -1752,11 +1767,7 @@ static int va_macro_runtime_resume(struct device *dev)
 	if (ret) {
 		regcache_cache_only(va->regmap, true);
 		regcache_mark_dirty(va->regmap);
-		sret = pm_clk_suspend(dev);
-		if (sret)
-			dev_err(va->dev,
-				"failed to suspend clocks after regcache sync failure: %d\n",
-				sret);
+		va_macro_disable_clks(va);
 		return ret;
 	}
 

@@ -546,9 +546,111 @@ int main(void)
           shim + structs + callback + send + helper + mutant + main, negative=True)
 
 
+def va_clock_lifecycle():
+    source = (ROOT / "sound/soc/codecs/lpass-va-macro.c").read_text()
+    bulk_source = (ROOT / "drivers/clk/clk-bulk.c").read_text()
+    header = (ROOT / "include/linux/clk.h").read_text()
+    bulk = "\n".join(function(bulk_source, n) for n in
+                     ["clk_bulk_unprepare", "clk_bulk_prepare", "clk_bulk_disable", "clk_bulk_enable"])
+    bulk += "\n".join(function(header, n) for n in
+                      ["clk_bulk_prepare_enable", "clk_bulk_disable_unprepare"])
+    funcs = "\n".join(function(source, n) for n in
+                      ["va_macro_disable_clks", "va_macro_runtime_suspend", "va_macro_runtime_resume"])
+    probe = function(source, "va_macro_probe")
+    setup = probe[probe.index('\tva->clks[0].id = "macro";'):
+                  probe.index('\tpm_runtime_set_autosuspend_delay')]
+    shim = COMMON + r'''
+#define __must_check
+#define pr_err(...) ((void)0)
+struct clk { int id, prepared, enabled; };
+struct clk_bulk_data { const char *id; struct clk *clk; };
+struct regmap { bool cache_only, dirty; };
+struct device { void *data; };
+struct va_macro {
+    struct device *dev; struct regmap *regmap;
+    struct clk *macro, *dcodec, *mclk, *npl;
+    struct clk_bulk_data clks[4]; bool clks_enabled;
+};
+static struct clk clocks[4];
+static int prepare_error, enable_error, cache_error, syncs;
+static int clk_prepare(struct clk *clk)
+{
+    if (!clk) return 0;
+    if (clk->id >= 3 && (!clocks[0].prepared || !clocks[1].prepared)) return -ENODEV;
+    if (clk->id == prepare_error) return -EIO;
+    assert(!clk->prepared); clk->prepared = 1; return 0;
+}
+static void clk_unprepare(struct clk *clk)
+{
+    if (!clk) return;
+    assert(clk->prepared && !clk->enabled);
+    if (clk->id <= 2) assert(!clocks[2].prepared && !clocks[3].prepared);
+    clk->prepared = 0;
+}
+static int clk_enable(struct clk *clk)
+{
+    if (!clk) return 0;
+    assert(clk->prepared && !clk->enabled);
+    if (clk->id == enable_error) return -EIO;
+    clk->enabled = 1; return 0;
+}
+static void clk_disable(struct clk *clk)
+{ if (clk) { assert(clk->enabled); clk->enabled = 0; } }
+static void *dev_get_drvdata(struct device *dev) { return dev->data; }
+static void regcache_cache_only(struct regmap *map, bool value) { map->cache_only = value; }
+static void regcache_mark_dirty(struct regmap *map) { map->dirty = true; }
+static int regcache_sync(struct regmap *map)
+{ assert(!map->cache_only && clocks[0].prepared && clocks[1].prepared && clocks[2].prepared);
+  syncs++; if (cache_error) return -EIO; map->dirty = false; return 0; }
+static int devm_add_action_or_reset(struct device *dev, void (*fn)(void *), void *data) { return 0; }
+'''
+    configure = '\nstatic int configure(struct va_macro *va)\n{\n int ret; struct device *dev = va->dev;\n' + setup + '\n return 0;\nerr: return ret;\n}\n'
+    main = r'''
+int main(void)
+{
+    for (int optional = 0; optional < 2; optional++) {
+        /* Every prepare, enable and regcache failure must unwind ownership. */
+        for (int failure = 0; failure <= 9; failure++) {
+            for (int i = 0; i < 4; i++) clocks[i] = (struct clk){ .id = i + 1 };
+            prepare_error = failure <= 4 ? failure : 0;
+            enable_error = failure >= 5 && failure <= 8 ? failure - 4 : 0;
+            cache_error = failure == 9; syncs = 0;
+            struct regmap map = { .cache_only = true, .dirty = true };
+            struct device dev;
+            struct va_macro va = { .dev = &dev, .regmap = &map,
+                .macro = &clocks[0], .dcodec = &clocks[1], .mclk = &clocks[2],
+                .npl = optional ? &clocks[3] : NULL };
+            dev.data = &va; assert(!configure(&va));
+            bool absent_failure = !optional && (prepare_error == 4 || enable_error == 4);
+            bool failed = failure && !absent_failure;
+            int ret = va_macro_runtime_resume(&dev);
+            if (ret != (failed ? -EIO : 0)) return 1;
+            if (failed) {
+                if (!map.cache_only || !map.dirty || va.clks_enabled) return 2;
+            } else {
+                if (map.cache_only || map.dirty || !va.clks_enabled) return 3;
+                if (va_macro_runtime_suspend(&dev)) return 4;
+                if (!map.cache_only || !map.dirty || va.clks_enabled) return 5;
+            }
+            /* The managed remove action must not double-unprepare a suspended device. */
+            va_macro_disable_clks(&va);
+            for (int i = 0; i < 4; i++)
+                if (clocks[i].prepared || clocks[i].enabled) return 6;
+        }
+    }
+    return 0;
+}
+'''
+    run_c("VA vote-before-MCLK lifecycle and all clock/cache failure rollback", shim + bulk + funcs + configure + main)
+    mutant = configure.replace('va->clks[0].clk = va->macro;', 'va->clks[0].clk = va->mclk;')
+    mutant = mutant.replace('va->clks[2].clk = va->mclk;', 'va->clks[2].clk = va->macro;')
+    run_c("VA former MCLK-before-vote dependency violation", shim + bulk + funcs + mutant + main, negative=True)
+
+
 if __name__ == "__main__":
     gpu_cleanup()
     gpu_regulators()
     panel_recovery()
     afe_clock_errors()
     afe_vote_protocol()
+    va_clock_lifecycle()
