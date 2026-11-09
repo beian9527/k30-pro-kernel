@@ -1845,6 +1845,9 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 		return ERR_PTR(-EINVAL);
 	}
 
+	/* Serialize the lookup and publication of a new port instance. */
+	guard(mutex)(&afe->lock);
+
 	/* if port is multiple times bind/unbind before callback finishes */
 	port = q6afe_find_port(afe, id);
 	if (port) {
