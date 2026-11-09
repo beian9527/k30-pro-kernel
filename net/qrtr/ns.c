@@ -488,17 +488,10 @@ static int ctrl_cmd_new_server(struct sockaddr_qrtr *from,
 
 	if (srv->node == qrtr_ns.local_node) {
 		ret = service_announce_new(&qrtr_ns.bcast_sq, srv);
-		if (ret < 0) {
-			struct qrtr_node *node = node_get(srv->node);
-			unsigned int port_ = srv->port;
-
+		/* Keep the registration so a later HELLO can announce it again. */
+		if (ret < 0)
 			pr_warn_ratelimited("failed to announce new service [0x%x:0x%x]\n",
 					    service, instance);
-			/* Do not keep a server nobody was told about. */
-			if (node)
-				server_del(node, port_, false);
-			return ret;
-		}
 	}
 
 	/* Notify any potential lookups about the new server */
