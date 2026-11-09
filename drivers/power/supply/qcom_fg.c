@@ -57,7 +57,6 @@ struct qcom_fg_chip {
 	struct regmap *regmap;
 
 	struct power_supply *batt_psy;
-	struct power_supply_battery_info *batt_info;
 	struct power_supply *chg_psy;
 	struct notifier_block nb;
 	int status;
@@ -335,9 +334,6 @@ static enum power_supply_property qcom_fg_props[] = {
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
-	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
-	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
-	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_TEMP_MIN,
@@ -393,21 +389,6 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		ret = qcom_fg_get_voltage(chip, &val->intval);
-		break;
-	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
-		if (!chip->batt_info)
-			return -ENODATA;
-		val->intval = chip->batt_info->voltage_min_design_uv;
-		break;
-	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
-		if (!chip->batt_info)
-			return -ENODATA;
-		val->intval = chip->batt_info->voltage_max_design_uv;
-		break;
-	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
-		if (!chip->batt_info)
-			return -ENODATA;
-		val->intval = chip->batt_info->charge_full_design_uah;
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
@@ -560,24 +541,6 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	if (IS_ERR(chip->batt_psy))
 		return dev_err_probe(chip->dev, PTR_ERR(chip->batt_psy),
 				     "failed to register battery\n");
-
-	ret = power_supply_get_battery_info(chip->batt_psy, &chip->batt_info);
-	if (ret) {
-		/*
-		 * Same policy as qcom_smbx: a board without a monitored-battery
-		 * description still gets a usable fuel gauge.  Capacity,
-		 * voltage, current and temperature all come from the PMIC
-		 * registers, so only the design-value properties are lost, and
-		 * qcom_fg_get_property() already reports -ENODATA for those
-		 * when batt_info is NULL.  Failing probe here used to remove
-		 * qcom-battery entirely, which also took the soc-delta IRQ and
-		 * the charger notifier with it (PWR-N4).
-		 */
-		dev_warn(chip->dev,
-			 "no battery info (%d); design capacity/voltage properties will be unavailable\n",
-			 ret);
-		chip->batt_info = NULL;
-	}
 
 	irq = platform_get_irq_byname(pdev, "soc-delta");
 	if (irq < 0)
