@@ -347,7 +347,55 @@ int main(void)
     run_c("Panel original recovery lost-update race", shim + mutant + main, negative=True)
 
 
+def afe_clock_errors():
+    source = (ROOT / "sound/soc/qcom/qdsp6/q6afe.c").read_text()
+    real = function(source, "q6afe_set_lpass_clock")
+    shim = COMMON + r'''
+#define AFE_API_VERSION_CLOCK_SET 1
+#define AFE_PARAM_ID_CLOCK_SET 0x10290
+#define AFE_MODULE_CLOCK_SET 0x1028f
+#define AFE_CLK_TOKEN 1024
+#define dev_err(...) ((void)0)
+struct device { struct device *parent; void *data; };
+struct q6afe { unsigned int status; };
+struct afe_clk_set { unsigned int clk_set_minor_version, clk_id, clk_freq_in_hz,
+                     clk_attri, clk_root, enable; };
+static struct afe_clk_set sent;
+static int response, calls;
+static void *dev_get_drvdata(struct device *dev) { return dev->data; }
+static int q6afe_set_param(struct q6afe *afe, void *port, void *data,
+                          int param_id, int module_id, int psize, int token)
+{
+    assert(param_id == AFE_PARAM_ID_CLOCK_SET && module_id == AFE_MODULE_CLOCK_SET);
+    assert(psize == sizeof(sent) && token == AFE_CLK_TOKEN && !port);
+    sent = *(struct afe_clk_set *)data; calls++; return response;
+}
+'''
+    main = r'''
+int main(void)
+{
+    struct q6afe afe = { .status = 0x16 };
+    struct device parent = { .data = &afe }, dev = { .parent = &parent };
+    int errors[] = { 0, -EINVAL, -ETIMEDOUT, -ENOTCONN, -ENOMEM };
+    for (unsigned int i = 0; i < ARRAY_SIZE(errors); i++) {
+        for (unsigned int enable = 0; enable < 2; enable++) {
+            unsigned int freq = enable ? 19200000 : 0;
+            response = errors[i]; calls = 0;
+            if (q6afe_set_lpass_clock(&dev, 0x30c, 1, 2, freq) != response) return 1;
+            if (calls != 1 || sent.enable != enable || sent.clk_freq_in_hz != freq ||
+                sent.clk_attri != 1 || sent.clk_root != 2 || sent.clk_id != 0x30c) return 2;
+        }
+    }
+    return 0;
+}
+'''
+    run_c("AFE clock enable/disable preserves DSP and transport errors", shim + real + main)
+    mutant = real.replace("\treturn ret;", "\treturn ret == -EINVAL ? 0 : ret;")
+    run_c("AFE unsupported status success exemption", shim + mutant + main, negative=True)
+
+
 if __name__ == "__main__":
     gpu_cleanup()
     gpu_regulators()
     panel_recovery()
+    afe_clock_errors()
