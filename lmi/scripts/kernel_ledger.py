@@ -257,20 +257,20 @@ class ConfigVerification:
                     f"         this toolchain produced {self.raw_sha256} instead. Configuration "
                     "content cannot be verified.",
                     "         Accepted for dry-run only; register the next ABI with "
-                    "'kernel_ledger.py hash-config --abi <target-ABI> --abi <target-ABI>' (ABI-01).",
+                    "'kernel_ledger.py hash-config --abi <target-ABI>' (ABI-01).",
                 ]
             if self.scheme == "raw":
                 return [
                     f"  [OK] .config SHA256 verified (legacy raw scheme): {self.raw_sha256}",
                     f"  (Notice: ABI {self.entry.abi} predates normalized hashing; "
-                    f"ABI {NORMALIZED_HASH_MIN_ABI}+ rows must record 'kernel_ledger.py hash-config --abi <target-ABI> --abi <target-ABI>' output)",
+                    f"ABI {NORMALIZED_HASH_MIN_ABI}+ rows must record 'kernel_ledger.py hash-config --abi <target-ABI>' output)",
                 ]
             return [
                 f"  [OK] .config SHA256 verified (legacy row, normalized content match): "
                 f"{self.normalized_sha256}",
                 f"  (Notice: ABI {self.entry.abi} was registered with the legacy raw hash; the "
                 "only difference is build-toolchain identity. Register the next ABI with "
-                "'kernel_ledger.py hash-config --abi <target-ABI> --abi <target-ABI>'.)",
+                "'kernel_ledger.py hash-config --abi <target-ABI>'.)",
             ]
         lines = [
             f"ERROR: .config SHA256 mismatch against kernel-abi.ledger "
