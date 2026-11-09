@@ -957,15 +957,16 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 
 	/* Acquire regulators: */
 	/*
-	 * lmi describes neither supply, and the SoC rails are always on, so a
-	 * missing supply is fine.  A deferred probe is not: it means the
-	 * regulator exists but its driver has not probed yet.
+	 * Optional supplies may be absent, but other acquisition failures must
+	 * not leave the GPU running without a regulator that is described.
 	 */
 	gpu->gpu_reg = devm_regulator_get_optional(&pdev->dev, "vdd");
 	DBG("gpu_reg: %p", gpu->gpu_reg);
 	if (IS_ERR(gpu->gpu_reg)) {
-		if (PTR_ERR(gpu->gpu_reg) == -EPROBE_DEFER) {
-			ret = -EPROBE_DEFER;
+		ret = PTR_ERR(gpu->gpu_reg);
+		if (ret != -ENODEV) {
+			ret = dev_err_probe(&pdev->dev, ret,
+					    "failed to get vdd regulator\n");
 			goto fail;
 		}
 		gpu->gpu_reg = NULL;
@@ -974,8 +975,10 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 	gpu->gpu_cx = devm_regulator_get_optional(&pdev->dev, "vddcx");
 	DBG("gpu_cx: %p", gpu->gpu_cx);
 	if (IS_ERR(gpu->gpu_cx)) {
-		if (PTR_ERR(gpu->gpu_cx) == -EPROBE_DEFER) {
-			ret = -EPROBE_DEFER;
+		ret = PTR_ERR(gpu->gpu_cx);
+		if (ret != -ENODEV) {
+			ret = dev_err_probe(&pdev->dev, ret,
+					    "failed to get vddcx regulator\n");
 			goto fail;
 		}
 		gpu->gpu_cx = NULL;

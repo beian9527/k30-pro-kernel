@@ -112,5 +112,59 @@ int main(void)
     run_c("GPU original double-put regression", shim + mutant + cleanup + main, negative=True)
 
 
+def gpu_regulators():
+    source = (ROOT / "drivers/gpu/drm/msm/msm_gpu.c").read_text()
+    block = source[source.index("\t/* Acquire regulators: */"):
+                   source.index("\tplatform_set_drvdata(pdev, &gpu->adreno_smmu);")]
+    shim = COMMON + r"""
+#define EPROBE_DEFER 517
+#define IS_ERR(p) IS_ERR_OR_NULL(p)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+struct platform_device { int dev; };
+struct msm_gpu { void *gpu_reg, *gpu_cx; };
+static int values[2], calls;
+static void *devm_regulator_get_optional(void *dev, const char *name)
+{ int value = values[calls++]; return (void *)(intptr_t)(value ? value : 0x1000); }
+static int dev_err_probe(void *dev, int error, const char *message) { return error; }
+static int acquire(struct platform_device *pdev, struct msm_gpu *gpu)
+{
+    int ret;
+"""
+    tail = r"""
+    return 0;
+fail:
+    return ret;
+}
+int main(void)
+{
+    int errors[] = { -ENODEV, -EPROBE_DEFER, -ENOMEM, -EPERM, -EINVAL };
+    struct platform_device pdev = { 0 };
+    struct msm_gpu gpu;
+    for (unsigned int i = 0; i < ARRAY_SIZE(errors); i++) {
+        for (int supply = 0; supply < 2; supply++) {
+            memset(&gpu, 0, sizeof(gpu));
+            values[0] = values[1] = calls = 0;
+            values[supply] = errors[i];
+            int ret = acquire(&pdev, &gpu);
+            int expected = errors[i] == -ENODEV ? 0 : errors[i];
+            if (ret != expected) return 1;
+            if (!ret && ((supply == 0 && gpu.gpu_reg) ||
+                         (supply == 1 && gpu.gpu_cx))) return 2;
+            if (calls != (supply == 0 && expected ? 1 : 2)) return 3;
+        }
+    }
+    values[0] = values[1] = -ENODEV;
+    calls = 0;
+    if (acquire(&pdev, &gpu) || gpu.gpu_reg || gpu.gpu_cx) return 4;
+    values[0] = values[1] = calls = 0;
+    return acquire(&pdev, &gpu) || !gpu.gpu_reg || !gpu.gpu_cx;
+}
+"""
+    run_c("GPU optional supplies preserve defer/allocation/ownership errors", shim + block + tail)
+    mutant = block.replace("ret != -ENODEV", "ret == -EPROBE_DEFER")
+    run_c("GPU swallowed regulator failures", shim + mutant + tail, negative=True)
+
+
 if __name__ == "__main__":
     gpu_cleanup()
+    gpu_regulators()
