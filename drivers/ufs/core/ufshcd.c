@@ -6532,8 +6532,9 @@ static bool ufshcd_is_wb_buf_lifetime_available(struct ufs_hba *hba)
 	}
 
 	if (lifetime == UFS_WB_EXCEED_LIFETIME) {
-		dev_dbg_ratelimited(hba->dev, "%s: WB buf lifetime is exhausted 0x%02X\n",
-			__func__, lifetime);
+		dev_warn_ratelimited(hba->dev,
+				     "%s: WB buf lifetime is exhausted 0x%02X\n",
+				     __func__, lifetime);
 		return false;
 	}
 
@@ -8615,6 +8616,9 @@ static void ufshcd_wb_probe(struct ufs_hba *hba, const u8 *desc_buf)
 	return;
 
 wb_disabled:
+	/* Do not let "WB worn out" look like "device has no WB support". */
+	dev_info_once(hba->dev,
+		      "WriteBooster disabled: no dedicated buffer or buffer lifetime exhausted\n");
 	hba->caps &= ~UFSHCD_CAP_WB_EN;
 }
 

@@ -2301,9 +2301,8 @@ config SND_SOC_TFA9874
 	help
 	  Enable support for the NXP TFA9874 mono speaker amplifier.
 	  The driver exposes an I2S/TDM DAI and an I2C control interface,
-	  supports an optional VDD regulator and reset GPIO, and restores
-	  the register cache over suspend/resume.  Speaker fault reporting
-	  is not implemented.
+	  supports a reset GPIO, and restores the register cache over
+	  suspend/resume.  Speaker fault reporting is not implemented.
 
 config SND_SOC_TFA9879
 	tristate "NXP Semiconductors TFA9879 amplifier"

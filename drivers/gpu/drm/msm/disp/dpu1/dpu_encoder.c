@@ -472,7 +472,11 @@ int dpu_encoder_helper_wait_for_irq(struct dpu_encoder_phys *phys_enc,
 	}
 	/* note: do master / slave checking outside */
 
-	/* return EWOULDBLOCK since we know the wait isn't necessary */
+	/*
+	 * Return EWOULDBLOCK since we know the wait isn't necessary.  This is
+	 * the only expected -EWOULDBLOCK path in this function; every other
+	 * error below reports a real failure.
+	 */
 	if (phys_enc->enable_state == DPU_ENC_DISABLED) {
 		DRM_DEBUG_KMS("encoder is disabled id=%u, callback=%ps, IRQ=[%d, %d]\n",
 			      DRMID(phys_enc->parent), func,

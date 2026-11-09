@@ -39,7 +39,6 @@ enum smb_generation {
 #define SMB_STATUS_BLOCK_OFFSET(chip)	\
 	((chip)->gen == SMB2 ? 0x600 : 0x100)
 
-#define SMB_ICL_STATUS(chip)		(SMB_STATUS_BLOCK_OFFSET(chip) + 0x07)
 #define SMB_POWER_PATH_STATUS(chip)	(SMB_STATUS_BLOCK_OFFSET(chip) + 0x0B)
 
 /* clang-format off */
@@ -113,7 +112,6 @@ enum smb_generation {
 #define DCP_CHARGER_BIT					BIT(3)
 #define CDP_CHARGER_BIT					BIT(2)
 #define OCP_CHARGER_BIT					BIT(1)
-#define SDP_CHARGER_BIT					BIT(0)
 
 
 
@@ -190,8 +188,8 @@ enum smb_generation {
 
 
 /*
- * ICL_STATUS / POWER_PATH_STATUS sit in a generation-dependent block,
- * see SMB_ICL_STATUS() / SMB_POWER_PATH_STATUS() above.
+ * POWER_PATH_STATUS sits in a generation-dependent block, see
+ * SMB_POWER_PATH_STATUS() above.
  */
 #define INPUT_CURRENT_LIMIT_MASK			GENMASK(7, 0)
 
@@ -266,6 +264,7 @@ struct smb_init_register {
  * @usb_in_i_chan:	USB_IN current measurement channel
  * @usb_in_v_chan:	USB_IN voltage measurement channel
  * @chg_psy:		Charger power supply instance
+ * @probe_done:		Probe completed, so the disable action runs on unbind
  */
 struct smb_chip {
 	struct device *dev;
@@ -293,6 +292,7 @@ struct smb_chip {
 	struct iio_channel *usb_in_v_chan;
 
 	struct power_supply *chg_psy;
+	bool probe_done;
 };
 
 /* Per-variant parameters, selected through the .data of the match table */
@@ -347,9 +347,11 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 	int rc;
 
 	rc = smb_get_prop_usb_online(chip, &usb_online);
+	if (rc < 0)
+		return rc;
 	if (!usb_online) {
 		*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
-		return rc;
+		return 0;
 	}
 
 	rc = regmap_read(chip->regmap, chip->base + APSD_STATUS, &apsd_stat);
@@ -374,7 +376,7 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 		*val = POWER_SUPPLY_USB_TYPE_CDP;
 	else if (stat & (DCP_CHARGER_BIT | OCP_CHARGER_BIT | FLOAT_CHARGER_BIT))
 		*val = POWER_SUPPLY_USB_TYPE_DCP;
-	else /* SDP_CHARGER_BIT (or others) */
+	else /* SDP (or an unrecognised result) */
 		*val = POWER_SUPPLY_USB_TYPE_SDP;
 
 	return 0;
@@ -419,9 +421,11 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 	int rc;
 
 	rc = smb_get_prop_usb_online(chip, &usb_online);
+	if (rc < 0)
+		return rc;
 	if (!usb_online) {
 		*val = POWER_SUPPLY_STATUS_DISCHARGING;
-		return rc;
+		return 0;
 	}
 
 	rc = regmap_read(chip->regmap,
@@ -451,18 +455,20 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 	case FULLON_CHARGE:
 	case TAPER_CHARGE:
 		*val = POWER_SUPPLY_STATUS_CHARGING;
-		return rc;
+		break;
 	case DISABLE_CHARGE:
 		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
-		return rc;
+		break;
 	case TERMINATE_CHARGE:
 	case INHIBIT_CHARGE:
 		*val = POWER_SUPPLY_STATUS_FULL;
-		return rc;
+		break;
 	default:
 		*val = POWER_SUPPLY_STATUS_UNKNOWN;
-		return rc;
+		break;
 	}
+
+	return 0;
 }
 
 /*
@@ -564,8 +570,17 @@ static int smb_get_current_now(struct smb_chip *chip, int *val)
 	}
 
 	rc = iio_read_channel_processed(chip->usb_in_i_chan, val);
-	if (rc < 0 || chip->gen == SMB2)
+	if (rc < 0)
 		return rc;
+
+	/*
+	 * SMB2 has no type-C status block to tell whether a sink is attached,
+	 * so it always uses the no-sink factor (5.0 uA/uV).
+	 */
+	if (chip->gen == SMB2) {
+		*val = DIV_ROUND_CLOSEST(*val * 100, 20);
+		return 0;
+	}
 
 	rc = regmap_read(chip->regmap, chip->base + SMB5_TYPE_C_SRC_STATUS,
 			 &stat);
@@ -747,17 +762,25 @@ static int smb_set_user_current_limit(struct smb_chip *chip, unsigned int val)
 	return 0;
 }
 
+static void smb_cancel_status_change_work(void *data)
+{
+	struct smb_chip *chip = data;
+
+	cancel_delayed_work_sync(&chip->status_change_work);
+}
+
 static void smb_status_change_work(struct work_struct *work)
 {
-	unsigned int charger_type, current_ua;
+	int charger_type;
+	unsigned int current_ua;
 	int usb_online = 0;
 	int count, rc;
 	struct smb_chip *chip;
 
 	chip = container_of(work, struct smb_chip, status_change_work.work);
 
-	smb_get_prop_usb_online(chip, &usb_online);
-	if (!usb_online)
+	rc = smb_get_prop_usb_online(chip, &usb_online);
+	if (rc < 0 || !usb_online)
 		return;
 
 	for (count = 0; count < 3; count++) {
@@ -1028,12 +1051,12 @@ static irqreturn_t smb_handle_batt_overvoltage(int irq, void *data)
 	if (ov) {
 		/* The hardware stops charging automatically */
 		dev_err(chip->dev, "battery overvoltage detected\n");
-		power_supply_changed(chip->chg_psy);
 	} else {
 		/* Report the clearing edge so userspace can resume charging. */
 		dev_info(chip->dev, "battery overvoltage cleared\n");
-		power_supply_changed(chip->chg_psy);
 	}
+
+	power_supply_changed(chip->chg_psy);
 
 	return IRQ_HANDLED;
 }
@@ -1327,7 +1350,14 @@ static void smb_disable_charging(void *data)
 	 * If probe fails after the hardware has been enabled (or the driver
 	 * is unbound), leave the charger in a safe state instead of letting
 	 * it continue with a partially configured current limit.
+	 *
+	 * A probe rollback is already reported by the failing step, so only
+	 * the unbind path is worth a message: without it, removing the driver
+	 * silently stops charging.
 	 */
+	if (chip->probe_done)
+		dev_info(chip->dev, "unbinding, disabling charging\n");
+
 	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
 			   CHARGING_ENABLE_CMD_BIT, 0);
 }
@@ -1444,9 +1474,10 @@ static int smb_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	/*
-	 * Initialise the work before userspace can see the power supply.
-	 * The devm autocancel registration below still runs after the psy
-	 * registration so that devres unwinding cancels the work first.
+	 * Initialise the work before userspace can see the power supply.  This
+	 * is the only INIT_DELAYED_WORK() for it: devm_delayed_work_autocancel()
+	 * would initialise it a second time and drop a work item queued in
+	 * between, so only the cancel action is registered below.
 	 */
 	INIT_DELAYED_WORK(&chip->status_change_work, smb_status_change_work);
 
@@ -1457,15 +1488,15 @@ static int smb_probe(struct platform_device *pdev)
 				     "failed to register power supply\n");
 
 	/*
-	 * Register delayed work after power supply so that during devres unwinding
-	 * (LIFO), the delayed work is cancelled before chg_psy is unregistered,
-	 * preventing a use-after-free race.
+	 * Register the cancel action after the power supply so that during
+	 * devres unwinding (LIFO), the delayed work is cancelled before chg_psy
+	 * is unregistered, preventing a use-after-free race.
 	 */
-	rc = devm_delayed_work_autocancel(chip->dev, &chip->status_change_work,
-					  smb_status_change_work);
+	rc = devm_add_action_or_reset(chip->dev,
+				      smb_cancel_status_change_work, chip);
 	if (rc)
 		return dev_err_probe(chip->dev, rc,
-				     "Failed to init status change work\n");
+				     "Failed to register status change work cleanup\n");
 
 	rc = power_supply_get_battery_info(chip->chg_psy, &chip->batt_info);
 	if (rc) {
@@ -1607,6 +1638,8 @@ static int smb_probe(struct platform_device *pdev)
 
 	/* Initialise charger state */
 	schedule_delayed_work(&chip->status_change_work, 0);
+
+	chip->probe_done = true;
 
 	return 0;
 }

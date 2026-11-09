@@ -175,7 +175,6 @@ static const struct snd_soc_dai_ops tfa9874_dai_ops = {
  * The lmi machine driver fixes every backend to 48 kHz/S16_LE/2ch
  * (sm8250.c), so only advertise what the board can actually reach.
  */
-#define TFA9874_RATES		SNDRV_PCM_RATE_48000
 #define TFA9874_FORMATS		SNDRV_PCM_FMTBIT_S16_LE
 
 static struct snd_soc_dai_driver tfa9874_dai = {
@@ -183,7 +182,7 @@ static struct snd_soc_dai_driver tfa9874_dai = {
 	.playback = {
 		.stream_name	= "HiFi Playback",
 		.formats	= TFA9874_FORMATS,
-		.rates		= TFA9874_RATES,
+		.rates		= SNDRV_PCM_RATE_48000,
 		.rate_min	= 48000,
 		.rate_max	= 48000,
 		.channels_min	= 2,
@@ -499,12 +498,25 @@ static const struct of_device_id tfa9874_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, tfa9874_of_match);
 
+static void tfa9874_i2c_remove(struct i2c_client *i2c)
+{
+	struct tfa9874 *tfa9874 = dev_get_drvdata(&i2c->dev);
+
+	/*
+	 * The component is gone, so put the amplifier back into power-down
+	 * instead of leaving it driving the speaker with stale settings.
+	 */
+	regmap_write(tfa9874->regmap, TFA9874_SYS_CTRL,
+		     BIT(TFA9874_SYS_CTRL_PWDN));
+}
+
 static struct i2c_driver tfa9874_i2c_driver = {
 	.driver = {
 		.name = "tfa9874",
 		.of_match_table = tfa9874_of_match,
 	},
 	.probe = tfa9874_i2c_probe,
+	.remove = tfa9874_i2c_remove,
 	.id_table = tfa9874_i2c_id,
 };
 module_i2c_driver(tfa9874_i2c_driver);

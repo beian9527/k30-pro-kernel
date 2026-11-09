@@ -84,6 +84,14 @@ properties:
   dma-channel-mask:
     maxItems: 1
 
+  qcom,gpi-ee-offset:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Offset of this execution environment's GPI register block inside the
+      controller's register window.  When omitted, the offset described by
+      the SoC match data is used.
+    maximum: 0x20000
+
   dma-coherent: true
 
 required:

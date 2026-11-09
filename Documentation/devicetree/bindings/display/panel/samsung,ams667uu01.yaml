@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/samsung,ams667uu01.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung AMS667UU01 AMOLED DSI panel
+
+maintainers:
+  - beian9527 <beian9527@noreply.users.github.com>
+
+description: |
+  The AMS667UU01 is the 1080x2400 AMOLED panel used in the Xiaomi Redmi K30
+  Pro (lmi).  It is a video mode DSI panel driven by a single DSI link with
+  four data lanes; brightness is controlled through DCS 0x51 and the panel
+  additionally exposes an active-low ESD fault line that latches low when the
+  panel loses sync.
+
+allOf:
+  - $ref: panel-common.yaml#
+
+properties:
+  compatible:
+    oneOf:
+      - const: xiaomi,lmi-ams667uu01
+      - const: samsung,ams667uu01
+
+  reg:
+    maxItems: 1
+
+  vddio-supply:
+    description: I/O and logic voltage supply
+
+  vci-supply:
+    description: Analog and panel core voltage supply
+
+  reset-gpios:
+    description: Active-low reset GPIO of the panel
+
+  esd-gpios:
+    description: |
+      Optional active-low ESD fault line.  A healthy panel drives it high and
+      a fault latches it low until the panel is power cycled; the driver uses
+      the resulting interrupt to recover the panel.
+
+  port: true
+
+required:
+  - compatible
+  - reg
+  - vddio-supply
+  - vci-supply
+  - reset-gpios
+  - port
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    dsi {
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            panel@0 {
+                    compatible = "xiaomi,lmi-ams667uu01";
+                    reg = <0>;
+
+                    vddio-supply = <&vreg_l14a_1p8>;
+                    vci-supply = <&vreg_l10c_3p0>;
+                    reset-gpios = <&tlmm 46 GPIO_ACTIVE_LOW>;
+                    esd-gpios = <&tlmm 51 GPIO_ACTIVE_LOW>;
+
+                    port {
+                            panel_in: endpoint {
+                                    remote-endpoint = <&mdss_dsi0_out>;
+                            };
+                    };
+            };
+    };
+
+...

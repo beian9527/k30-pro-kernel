@@ -220,6 +220,14 @@ static int qcom_fg_get_temp_threshold(struct qcom_fg_chip *chip,
 		return ret;
 	}
 
+	/*
+	 * An unprogrammed threshold reads back as 0, which would decode to
+	 * -30.0 C and be taken as a real pack limit by userspace.  Nothing in
+	 * this driver programs JEITA (TD-34), so report the absence instead.
+	 */
+	if (!temp)
+		return -ENODATA;
+
 	/* Resolution is 0.5 C in 0.1 C units; the register is signed. */
 	*val = ((int)(s8)temp * 5) - 300;
 
@@ -304,8 +312,8 @@ static int qcom_fg_clear_ima(struct qcom_fg_chip *chip, bool check_hw_sts)
 		}
 	}
 
-	if (exp_sts & (BIT(0) | BIT(1) | BIT(3) | BIT(4) | BIT(5) | BIT(6) |
-		       BIT(7))) {
+	/* Every exception bit counts; BIT(2) is reserved on this hardware. */
+	if (exp_sts & ~BIT(2)) {
 		dev_dbg(chip->dev, "IMA exception bit set, exp_sts=%x\n",
 			exp_sts);
 		run_err_clr_seq = true;
@@ -357,20 +365,16 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		}
 
 		ret = qcom_fg_get_capacity(chip, &temp);
-		if (ret) {
-			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
-			break;
-		}
+		if (ret)
+			return ret;
 		if (temp == 100) {
 			val->intval = POWER_SUPPLY_STATUS_FULL;
 			break;
 		}
 
 		ret = qcom_fg_get_current(chip, &temp);
-		if (ret) {
-			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
-			break;
-		}
+		if (ret)
+			return ret;
 		if (temp > 0)
 			val->intval = POWER_SUPPLY_STATUS_CHARGING;
 		else if (temp < 0)

@@ -964,16 +964,20 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 	gpu->gpu_reg = devm_regulator_get_optional(&pdev->dev, "vdd");
 	DBG("gpu_reg: %p", gpu->gpu_reg);
 	if (IS_ERR(gpu->gpu_reg)) {
-		if (PTR_ERR(gpu->gpu_reg) == -EPROBE_DEFER)
-			return -EPROBE_DEFER;
+		if (PTR_ERR(gpu->gpu_reg) == -EPROBE_DEFER) {
+			ret = -EPROBE_DEFER;
+			goto fail;
+		}
 		gpu->gpu_reg = NULL;
 	}
 
 	gpu->gpu_cx = devm_regulator_get_optional(&pdev->dev, "vddcx");
 	DBG("gpu_cx: %p", gpu->gpu_cx);
 	if (IS_ERR(gpu->gpu_cx)) {
-		if (PTR_ERR(gpu->gpu_cx) == -EPROBE_DEFER)
-			return -EPROBE_DEFER;
+		if (PTR_ERR(gpu->gpu_cx) == -EPROBE_DEFER) {
+			ret = -EPROBE_DEFER;
+			goto fail;
+		}
 		gpu->gpu_cx = NULL;
 	}
 
@@ -1045,6 +1049,16 @@ fail:
 	}
 
 	msm_gem_kernel_put(gpu->memptrs_bo, gpu->vm);
+
+	/*
+	 * The worker outlives nothing on failure: destroy it here so a retried
+	 * probe starts clean.  Clearing the pointer keeps msm_gpu_cleanup()
+	 * (run by the caller's destroy path) from destroying it twice.
+	 */
+	if (gpu->worker) {
+		kthread_destroy_worker(gpu->worker);
+		gpu->worker = NULL;
+	}
 
 	platform_set_drvdata(pdev, NULL);
 	return ret;

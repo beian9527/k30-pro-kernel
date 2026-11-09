@@ -1020,7 +1020,8 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 		if (res->status) {
 			if (res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST ||
 			    res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST ||
-			    (res->opcode == AFE_SVC_CMD_SET_PARAM && res->status == 0x16))
+			    (res->opcode == AFE_SVC_CMD_SET_PARAM &&
+			     hdr->token == AFE_CLK_TOKEN && res->status == 0x16))
 				dev_dbg(afe->dev, "cmd = 0x%x returned error = 0x%x\n", res->opcode, res->status);
 			else
 				dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n", res->opcode, res->status);
@@ -1055,7 +1056,7 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 	}
 		break;
 	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
-		afe->result.opcode = AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
+		afe->result.opcode = hdr->opcode;
 		afe->result.status = res->status;
 		wake_up(&afe->wait);
 		break;
@@ -1107,13 +1108,21 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 		goto err;
 	}
 
-	ret = wait_event_timeout(*wait, (result->opcode == rsp_opcode),
+	/*
+	 * Accept either the response opcode or the command opcode: the DSP
+	 * answers the LPASS core vote with a plain APR_BASIC_RSP_RESULT that
+	 * echoes the command opcode, and with the dedicated RSP opcode
+	 * otherwise.
+	 */
+	ret = wait_event_timeout(*wait, (result->opcode == rsp_opcode) ||
+				 (result->opcode == pkt->hdr.opcode),
 				 msecs_to_jiffies(TIMEOUT_MS));
 	if (!ret) {
 		ret = -ETIMEDOUT;
 	} else if (result->status > 0) {
-		if (rsp_opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST ||
-		    (rsp_opcode == AFE_SVC_CMD_SET_PARAM && result->status == 0x16))
+		if (rsp_opcode == AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST ||
+		    (rsp_opcode == AFE_SVC_CMD_SET_PARAM &&
+		     pkt->hdr.token == AFE_CLK_TOKEN && result->status == 0x16))
 			dev_dbg(afe->dev, "DSP returned error[%x]\n",
 				result->status);
 		else
@@ -1277,19 +1286,6 @@ int q6afe_set_lpass_clock(struct device *dev, int clk_id, int attri,
 				       AFE_CLK_TOKEN);
 		if (!ret)
 			return 0;
-
-		/*
-		 * The DSP answers SET_PARAM for clock id 0x16 with status 0x16.
-		 * That clock is already running and the caller only uses this
-		 * vote to keep the IBIT clock enabled, so treat this one
-		 * documented rejection as success instead of failing probe.
-		 * Every other DSP rejection is final.
-		 */
-		if (ret == -EINVAL && clk_id == 0x16) {
-			dev_dbg(afe->dev,
-				"AFE clock 0x16 rejected by DSP, already running\n");
-			return 0;
-		}
 
 		/* Only a lost response is transient enough to be retried. */
 		if (ret != -ETIMEDOUT)
@@ -1998,9 +1994,13 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 			sizeof(vote_cfg->client_name));
 
 	ret = afe_apr_send_pkt(afe, pkt, NULL,
-			       AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
-	if (ret == -EINVAL)
+			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
+	if (ret == -EINVAL) {
+		/* The vote is advisory, so a DSP rejection is not fatal. */
+		dev_dbg(afe->dev, "AFE vote (%d) rejected by DSP\n",
+			hw_block_id);
 		return 0;
+	}
 	if (ret)
 		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
 

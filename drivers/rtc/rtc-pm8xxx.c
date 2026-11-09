@@ -155,14 +155,19 @@ static int pm8xxx_rtc_write_uefi_offset(struct pm8xxx_rtc *rtc_dd, u32 offset)
 
 #else	/* CONFIG_EFI */
 
+/*
+ * Without CONFIG_EFI the UEFI variable is not a usable storage medium, so
+ * report the same -ENOENT as a missing nvmem cell: the caller then keeps the
+ * RTC probe alive with reads disabled instead of failing it.
+ */
 static int pm8xxx_rtc_read_uefi_offset(struct pm8xxx_rtc *rtc_dd)
 {
-	return -ENODEV;
+	return -ENOENT;
 }
 
 static int pm8xxx_rtc_write_uefi_offset(struct pm8xxx_rtc *rtc_dd, u32 offset)
 {
-	return -ENODEV;
+	return -ENOENT;
 }
 
 #endif	/* CONFIG_EFI */
@@ -367,6 +372,13 @@ static int pm8xxx_rtc_set_time(struct device *dev, struct rtc_time *tm)
 	if (rc)
 		return rc;
 
+	/*
+	 * A persisted offset makes the RTC readable from now on, even on a
+	 * device that booted without one: the first set_time() creates the
+	 * UEFI variable.
+	 */
+	rtc_dd->has_offset = true;
+
 	dev_dbg(dev, "set time: %ptRd %ptRt (%u + %u)\n", tm, tm,
 			secs - rtc_dd->offset, rtc_dd->offset);
 	return 0;
@@ -400,6 +412,10 @@ static int pm8xxx_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
 	u8 value[NUM_8_BIT_RTC_REGS];
 	u32 secs;
 	int rc;
+
+	/* Alarms share the RTC's epoch, so they need the offset as well. */
+	if (!rtc_dd->has_offset)
+		return -ENODATA;
 
 	secs = rtc_tm_to_time64(&alarm->time);
 	secs -= rtc_dd->offset;
@@ -435,6 +451,9 @@ static int pm8xxx_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
 	unsigned int ctrl_reg;
 	u32 secs;
 	int rc;
+
+	if (!rtc_dd->has_offset)
+		return -ENODATA;
 
 	rc = regmap_bulk_read(rtc_dd->regmap, regs->alarm_rw, value,
 			      sizeof(value));
@@ -637,14 +656,19 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 		rc = pm8xxx_rtc_probe_offset(rtc_dd);
 		if (rc == -ENOENT) {
 			/*
-			 * U-Boot exposes neither an nvmem cell nor the QCOM
-			 * UEFI RTC variable.  The raw counter then has no
-			 * meaningful epoch, so report -ENODATA instead of
-			 * handing rtc_hctosys a 1970 timestamp.
+			 * Without an offset the raw counter has no meaningful
+			 * epoch, so report -ENODATA instead of handing
+			 * rtc_hctosys a 1970 timestamp.
+			 *
+			 * -ENOENT covers two different situations: the QCOM
+			 * UEFI variable exists as a storage medium but was
+			 * never written (a freshly flashed device, where the
+			 * first set_time() creates it), and no offset storage
+			 * at all.  Only the latter may clear use_uefi; keeping
+			 * it set lets update_offset() persist the offset later.
 			 */
 			dev_warn(rtc_dd->dev,
-				 "no RTC offset storage; time is unavailable until set\n");
-			rtc_dd->use_uefi = false;
+				 "offset storage unavailable, RTC read disabled\n");
 		} else if (rc) {
 			return rc;
 		} else {

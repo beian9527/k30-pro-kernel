@@ -878,6 +878,12 @@ static void device_woke_up(struct hci_uart *hu)
 
 	case HCI_IBS_TX_ASLEEP:
 	default:
+		/*
+		 * The device acknowledges a wake-up we already gave up on, so
+		 * this is a benign race rather than a protocol violation; the
+		 * symmetric illegal-state case in device_sleep_ind() is an error
+		 * because a SLEEP_IND there can drop packets.
+		 */
 		BT_DBG("Received HCI_IBS_WAKE_ACK in tx state %d",
 		       qca->tx_ibs_state);
 		break;

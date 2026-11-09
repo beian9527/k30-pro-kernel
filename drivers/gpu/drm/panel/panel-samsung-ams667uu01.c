@@ -37,15 +37,6 @@
 #define AMS667UU01_KEY_LOCK			0xa5
 #define AMS667UU01_PAGE_MISC			0xfc
 
-/* HBM brightness tiers, written as 16-bit DCS brightness payloads */
-#define AMS667UU01_HBM_OFF			0x0bbb
-#define AMS667UU01_HBM_L1			0x0ccc
-#define AMS667UU01_HBM_L2			0x0d98
-#define AMS667UU01_HBM_L3			0x0e8c
-
-/* CABC modes via the content-adaptive register on the vendor page */
-#define AMS667UU01_CABC_REG			0x55
-
 /* Maximum recovery cycles in one normal prepare/unprepare session. */
 #define AMS667UU01_ESD_MAX_RECOVERIES		3
 /* Panel settle time before trusting the ESD line after display-on */
@@ -99,9 +90,6 @@ struct ams667uu01 {
 	struct work_struct esd_recover_work;
 	struct delayed_work esd_arm_work;
 
-	/* userspace-visible panel state */
-	unsigned int hbm_level;
-	unsigned int cabc_mode;
 };
 
 static const struct regulator_bulk_data ams667uu01_supply_table[] = {
@@ -257,8 +245,6 @@ static int ams667uu01_power_on(struct ams667uu01 *ctx)
 	}
 
 	ctx->powered = true;
-	ctx->hbm_level = 0;
-	ctx->cabc_mode = 0;
 
 	return 0;
 }
@@ -419,6 +405,10 @@ static void ams667uu01_esd_recover(struct work_struct *work)
 	if (ret) {
 		ctx->enabled = false;
 		ctx->esd_armed = false;
+		if (ctx->esd_recoveries >= AMS667UU01_ESD_MAX_RECOVERIES)
+			dev_err_ratelimited(&ctx->dsi->dev,
+					    "panel ESD recovery failed %u times, giving up\n",
+					    ctx->esd_recoveries);
 	} else if (!ctx->stopping && ctx->enabled) {
 		ams667uu01_esd_schedule_arm(ctx);
 	} else {
@@ -494,8 +484,12 @@ static int ams667uu01_prepare(struct drm_panel *panel)
 	if (ctx->stopping) {
 		ret = -ENODEV;
 	} else if (!ctx->powered) {
-		/* DRM enables the backlight only after the panel enable callback. */
-		ctx->brightness = 0;
+		/*
+		 * ams667uu01_on() restores ctx->brightness, so keep whatever
+		 * the backlight core last asked for instead of forcing a level
+		 * here: the DT has no default-brightness-level, and the
+		 * registered backlight default is the only initial value.
+		 */
 		ctx->esd_arm_retries = 0;
 		ret = ams667uu01_power_on(ctx);
 		if (!ret)
@@ -632,8 +626,17 @@ static int ams667uu01_bl_update(struct backlight_device *bl)
 	 * neither side has to block on ctx->lock.
 	 */
 	ctx->brightness = brightness;
-	if (!ctx->powered || !ctx->enabled)
+	if (!ctx->powered || !ctx->enabled) {
+		/*
+		 * The level is only cached while the panel is off.  Report a
+		 * failure once ESD recovery has given up, so userspace does not
+		 * believe a write reached a panel that is no longer monitored.
+		 */
+		if (ctx->esd_gpio &&
+		    ctx->esd_recoveries >= AMS667UU01_ESD_MAX_RECOVERIES)
+			ret = -EIO;
 		goto out;
+	}
 
 	ams667uu01_esd_wait_locked(ctx);
 	if (ctx->stopping || !ctx->powered || !ctx->enabled)
@@ -658,228 +661,6 @@ static const struct backlight_ops ams667uu01_bl_ops = {
 	.update_status = ams667uu01_bl_update,
 	.get_brightness = ams667uu01_bl_get,
 };
-
-/* ---- sysfs: HBM / CABC / ESD test hook ------------------
- * Note: These sysfs attributes represent an out-of-tree vendor compatibility
- * layer for specialized userspace tools. For upstream submission, these should
- * either be dropped or transitioned to standard DRM properties / color management.
- */
-
-static const u16 ams667uu01_hbm_levels[] = {
-	AMS667UU01_HBM_OFF,
-	AMS667UU01_HBM_L1,
-	AMS667UU01_HBM_L2,
-	AMS667UU01_HBM_L3,
-};
-
-static int ams667uu01_set_hbm(struct ams667uu01 *ctx, unsigned int level)
-{
-	struct mipi_dsi_multi_context dsi = { .dsi = ctx->dsi };
-	u8 payload[3];
-	u16 value;
-	int ret;
-
-	value = ams667uu01_hbm_levels[level];
-
-	mipi_dsi_dcs_write_seq_multi(&dsi, 0xff, 0x10);
-
-	if (level) {
-		payload[0] = MIPI_DCS_SET_DISPLAY_BRIGHTNESS;
-		payload[1] = value >> 8;
-		payload[2] = value & 0xff;
-		mipi_dsi_dcs_write_buffer_multi(&dsi, payload, sizeof(payload));
-		if (dsi.accum_err)
-			return dsi.accum_err;
-	} else {
-		/*
-		 * HBM off: 0x51 on page 0x10 is the ordinary brightness
-		 * register, so the 0x0bbb HBM-off payload would be
-		 * overwritten immediately.  Skip that redundant DCS write and
-		 * the page can stay selected.  The restore uses the same HS
-		 * path as bl_update(): the page commands above went out in LP
-		 * mode and a brightness write left in LP mode can be ignored
-		 * by the panel, leaving it stuck at the HBM level.
-		 */
-		ret = ams667uu01_write_brightness(ctx, ctx->brightness);
-		if (ret)
-			return ret;
-	}
-
-	/* Return to page 0 so the next DCS command hits the right register. */
-	mipi_dsi_dcs_write_seq_multi(&dsi, 0xff, 0x00);
-	if (dsi.accum_err)
-		return dsi.accum_err;
-
-	ctx->hbm_level = level;
-
-	return 0;
-}
-
-static ssize_t hbm_show(struct device *dev, struct device_attribute *attr,
-			char *buf)
-{
-	struct ams667uu01 *ctx = mipi_dsi_get_drvdata(to_mipi_dsi_device(dev));
-
-	return sysfs_emit(buf, "%u\n", READ_ONCE(ctx->hbm_level));
-}
-
-static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
-			 const char *buf, size_t len)
-{
-	struct ams667uu01 *ctx = mipi_dsi_get_drvdata(to_mipi_dsi_device(dev));
-	unsigned long mode_flags;
-	unsigned int level;
-	int ret;
-
-	ret = kstrtouint(buf, 0, &level);
-	if (ret)
-		return ret;
-
-	if (level >= ARRAY_SIZE(ams667uu01_hbm_levels))
-		return -EINVAL;
-
-	mutex_lock(&ctx->lock);
-	ams667uu01_esd_wait_locked(ctx);
-	if (ctx->stopping || !ctx->powered || !ctx->enabled) {
-		ret = -ENODEV;
-		goto out;
-	}
-
-	/* HBM commands go out in low-power mode. */
-	mode_flags = ctx->dsi->mode_flags;
-	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-	ret = ams667uu01_set_hbm(ctx, level);
-	ctx->dsi->mode_flags = mode_flags;
-out:
-	mutex_unlock(&ctx->lock);
-
-	return ret ? ret : len;
-}
-static DEVICE_ATTR_RW(hbm);
-
-/*
- * CABC (content-adaptive backlight), downstream
- * "mi,mdss-dsi-cabc{ui,still,movie}on-command": unlock the vendor page
- * (0xf0 5a 5a), select page 0x10, then write 0x55: 1 = ui, 2 = still,
- * 3 = movie, 0 = off, and lock the page again.  The sequence is derived
- * from the downstream command table and still needs a read-back check on
- * hardware.
- */
-static int ams667uu01_set_cabc(struct ams667uu01 *ctx, unsigned int mode)
-{
-	struct mipi_dsi_multi_context dsi = { .dsi = ctx->dsi };
-	u8 payload[2];
-
-	mipi_dsi_dcs_write_seq_multi(&dsi, AMS667UU01_PAGE_UNLOCK,
-				     AMS667UU01_KEY_UNLOCK,
-				     AMS667UU01_KEY_UNLOCK);
-	mipi_dsi_dcs_write_seq_multi(&dsi, 0xff, 0x10);
-	payload[0] = AMS667UU01_CABC_REG;
-	payload[1] = mode;
-	mipi_dsi_dcs_write_buffer_multi(&dsi, payload, sizeof(payload));
-	mipi_dsi_dcs_write_seq_multi(&dsi, AMS667UU01_PAGE_UNLOCK,
-				     AMS667UU01_KEY_LOCK,
-				     AMS667UU01_KEY_LOCK);
-	/* The vendor page must not leak into the next DCS sequence. */
-	mipi_dsi_dcs_write_seq_multi(&dsi, 0xff, 0x00);
-	if (dsi.accum_err)
-		return dsi.accum_err;
-
-	ctx->cabc_mode = mode;
-
-	return 0;
-}
-
-static ssize_t cabc_show(struct device *dev, struct device_attribute *attr,
-			 char *buf)
-{
-	struct ams667uu01 *ctx = mipi_dsi_get_drvdata(to_mipi_dsi_device(dev));
-
-	return sysfs_emit(buf, "%u\n", READ_ONCE(ctx->cabc_mode));
-}
-
-static ssize_t cabc_store(struct device *dev, struct device_attribute *attr,
-			  const char *buf, size_t len)
-{
-	struct ams667uu01 *ctx = mipi_dsi_get_drvdata(to_mipi_dsi_device(dev));
-	unsigned long mode_flags;
-	unsigned int mode;
-	int ret;
-
-	ret = kstrtouint(buf, 0, &mode);
-	if (ret)
-		return ret;
-
-	if (mode > 3)
-		return -EINVAL;
-
-	mutex_lock(&ctx->lock);
-	ams667uu01_esd_wait_locked(ctx);
-	if (ctx->stopping || !ctx->powered || !ctx->enabled) {
-		ret = -ENODEV;
-		goto out;
-	}
-
-	/* CABC commands are marked dsi_hs_mode downstream. */
-	mode_flags = ctx->dsi->mode_flags;
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-	ret = ams667uu01_set_cabc(ctx, mode);
-	ctx->dsi->mode_flags = mode_flags;
-out:
-	mutex_unlock(&ctx->lock);
-
-	return ret ? ret : len;
-}
-static DEVICE_ATTR_RW(cabc);
-
-/* Test hook: fake an ESD event so the in-kernel recovery path can be
- * exercised without actually zapping the panel.
- */
-static ssize_t esd_trigger_store(struct device *dev,
-				 struct device_attribute *attr,
-				 const char *buf, size_t len)
-{
-	struct ams667uu01 *ctx = mipi_dsi_get_drvdata(to_mipi_dsi_device(dev));
-	bool trigger;
-	int ret;
-
-	ret = kstrtobool(buf, &trigger);
-	if (ret)
-		return ret;
-	if (!trigger)
-		return len;
-
-	mutex_lock(&ctx->lock);
-	if (!ctx->esd_gpio || !ams667uu01_esd_active(ctx)) {
-		ret = -ENODEV;
-	} else {
-		ctx->esd_forced = true;
-		ams667uu01_esd_disarm(ctx);
-		schedule_work(&ctx->esd_recover_work);
-		ret = 0;
-	}
-	mutex_unlock(&ctx->lock);
-
-	return ret ? ret : len;
-}
-static DEVICE_ATTR_WO(esd_trigger);
-
-/* Only exposed when the ESD fault line is wired up. */
-static struct attribute *ams667uu01_esd_attrs[] = {
-	&dev_attr_esd_trigger.attr,
-	NULL,
-};
-
-static const struct attribute_group ams667uu01_esd_group = {
-	.attrs = ams667uu01_esd_attrs,
-};
-
-static struct attribute *ams667uu01_attrs[] = {
-	&dev_attr_hbm.attr,
-	&dev_attr_cabc.attr,
-	NULL,
-};
-ATTRIBUTE_GROUPS(ams667uu01);
 
 /* ---- probe / remove --------------------------------------------------- */
 
@@ -943,11 +724,6 @@ static int ams667uu01_probe(struct mipi_dsi_device *dsi)
 		if (ret)
 			return dev_err_probe(dev, ret,
 					     "failed to request ESD IRQ\n");
-
-		ret = devm_device_add_group(dev, &ams667uu01_esd_group);
-		if (ret)
-			return dev_err_probe(dev, ret,
-					     "failed to create ESD sysfs\n");
 
 		dev_info(dev, "ESD monitor on GPIO IRQ %d (line reads %d)\n",
 			 ctx->esd_irq, gpiod_get_value_cansleep(ctx->esd_gpio));
@@ -1035,7 +811,6 @@ static struct mipi_dsi_driver ams667uu01_driver = {
 	.driver = {
 		.name = "panel-samsung-ams667uu01",
 		.of_match_table = ams667uu01_of_match,
-		.dev_groups = ams667uu01_groups,
 	},
 };
 module_mipi_dsi_driver(ams667uu01_driver);

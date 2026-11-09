@@ -33,6 +33,9 @@ static int sm8250_snd_init(struct snd_soc_pcm_runtime *rtd)
 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 
+	if (!cpu_dai)
+		return -EINVAL;
+
 	switch (cpu_dai->id) {
 	case DISPLAY_PORT_RX:
 		return qcom_snd_dp_jack_setup(rtd, &data->dp_jack, 0);
@@ -66,10 +69,6 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 					SNDRV_PCM_HW_PARAM_CHANNELS);
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
-	struct snd_soc_dai *codec_dai;
-	unsigned int tx_num, rx_num, tx_slot[SDW_MAX_PORTS], rx_slot[SDW_MAX_PORTS];
-	bool mapped = false;
-	int i, ret;
 
 	if (!cpu_dai)
 		return -EINVAL;
@@ -79,31 +78,11 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 
 	/*
 	 * The WCD capture link must follow the TX decimator actually enabled by
-	 * DAPM.  The channel map is only valid once the codec widgets are up, so
-	 * always default TX3 to mono; only use the map when the board opted in.
+	 * DAPM, but this fixup runs before the codec hw_params, so the channel
+	 * map is not available yet.  Always force TX3 to mono.
 	 */
-	if (cpu_dai->id == TX_CODEC_DMA_TX_3) {
+	if (cpu_dai->id == TX_CODEC_DMA_TX_3)
 		channels->min = channels->max = 1;
-
-		if (of_property_read_bool(rtd->card->dev->of_node,
-					  "qcom,tx3-channel-map")) {
-			for_each_rtd_codec_dais(rtd, i, codec_dai) {
-				tx_num = rx_num = 0;
-				ret = snd_soc_dai_get_channel_map(codec_dai,
-								  &tx_num, tx_slot,
-								  &rx_num, rx_slot);
-				if (!ret && tx_num) {
-					channels->min = channels->max = tx_num;
-					mapped = true;
-					break;
-				}
-			}
-		}
-
-		if (!mapped)
-			dev_warn_once(rtd->dev,
-				      "TX_CODEC_DMA_TX_3 has no active channel map, defaulting to mono\n");
-	}
 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 
 	return 0;
@@ -179,6 +158,9 @@ static int sm8250_snd_prepare(struct snd_pcm_substream *substream)
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 
+	if (!cpu_dai)
+		return -EINVAL;
+
 	return qcom_snd_sdw_prepare(substream, &data->stream_prepared[cpu_dai->id]);
 }
 
@@ -187,6 +169,9 @@ static int sm8250_snd_hw_free(struct snd_pcm_substream *substream)
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+
+	if (!cpu_dai)
+		return -EINVAL;
 
 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
 }
