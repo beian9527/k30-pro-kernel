@@ -3,8 +3,6 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
-#include <linux/device.h>
-#include "../../../base/base.h"
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/interconnect.h>
 #include <linux/of_platform.h>
@@ -2471,8 +2469,6 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
 	a6xx_gmu_rpmh_init(gmu);
 
 	gmu->initialized = true;
-
-	device_links_driver_bound(gmu->dev);
 
 	return 0;
 

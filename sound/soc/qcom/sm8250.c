@@ -49,6 +49,8 @@ static void sm8250_snd_exit(struct snd_soc_pcm_runtime *rtd)
 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 
+	if (!cpu_dai)
+		return;
 	if (cpu_dai->id == USB_RX)
 		qcom_snd_usb_offload_jack_remove(rtd,
 						 &data->usb_offload_jack_setup);
@@ -68,6 +70,9 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	unsigned int tx_num, rx_num, tx_slot[SDW_MAX_PORTS], rx_slot[SDW_MAX_PORTS];
 	bool mapped = false;
 	int i, ret;
+
+	if (!cpu_dai)
+		return -EINVAL;
 
 	rate->min = rate->max = 48000;
 	channels->min = channels->max = 2;

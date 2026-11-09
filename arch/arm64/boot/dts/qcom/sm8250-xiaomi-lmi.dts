@@ -24,8 +24,6 @@
 / {
 	model = "Xiaomi Redmi K30 Pro / POCO F2 Pro";
 	compatible = "xiaomi,lmi", "qcom,sm8250";
-	qcom,msm-id = <0x164 0x20001>;
-	qcom,board-id = <0x25 0x00>;
 
 	aliases {
 		/*
@@ -225,22 +223,6 @@
 				regulator-name = "vreg_pmu_pcie_1p8";
 			};
 		};
-	};
-};
-
-&soc {
-	/*
-	 * Reference-voltage regulator for the DSI/PCIe PHYs.  This 6.18
-	 * sm8250.dtsi baseline does not carry the node yet (upstream master
-	 * has since added it to the SoC dtsi); the DSI host asks for a
-	 * "refgen" supply and otherwise ends up on the dummy regulator.
-	 *
-	 * It is a SoC MMIO block, so describe it below /soc@0 the way
-	 * upstream does instead of hanging it off the root node.
-	 */
-	refgen: regulator@88e7000 {
-		compatible = "qcom,sm8250-refgen-regulator";
-		reg = <0x0 0x088e7000 0x0 0x84>;
 	};
 };
 
@@ -548,18 +530,11 @@
 	 * plus the cont_splash_memory reserve.
 	 */
 	/*
-	 * "resets" is inherited from upstream sm8250.dtsi and restated here so
-	 * the board dependency stays explicit: dispcc-sm8250 is the provider
-	 * (DISP_CC_MDSS_CORE_BCR, disp_cc_sm8250_resets[] index 0, reg 0x2000)
-	 * and msm_mdss_reset() asserts it, holds 20 ms, then deasserts, which
-	 * stops the bootloader scanout before the DPU paging domain is attached.
-	 * The reset is optional to the driver (reset_control_get_optional_exclusive())
-	 * but it is registered and consumed here.
-	 * Known workaround (D-13): the ~20 ms panel flash caused by that hold
-	 * is a display bring-up observation (real-device HIL), not a missing
-	 * reset registration.
+	 * The DISP_CC_MDSS_CORE_BCR reset comes from sm8250.dtsi; msm_mdss_reset()
+	 * asserts it, holds 20 ms and deasserts it to stop the bootloader scanout
+	 * before the DPU paging domain is attached.  The ~20 ms panel flash this
+	 * causes is a known bring-up observation (D-13), not a missing reset.
 	 */
-	resets = <&dispcc DISP_CC_MDSS_CORE_BCR>;
 	status = "okay";
 };
 
@@ -1069,7 +1044,6 @@
 		pins = "gpio114";
 		function = "gpio";
 		drive-strength = <2>;
-		bias-pull-down;
 		output-low;
 	};
 

@@ -1451,13 +1451,7 @@ void device_links_driver_bound(struct device *dev)
 			 */
 			device_link_drop_managed(link);
 		} else {
-			/*
-			 * The downstream GMU calls device_links_driver_bound() from
-			 * a6xx_gmu_init() before the shared GPU device is bound, so
-			 * its supplier links can still be AVAILABLE (or already
-			 * ACTIVE).  Forcing them ACTIVE is the intent of that call;
-			 * do not warn about the intermediate state.
-			 */
+			WARN_ON(link->status != DL_STATE_CONSUMER_PROBE);
 			WRITE_ONCE(link->status, DL_STATE_ACTIVE);
 		}
 

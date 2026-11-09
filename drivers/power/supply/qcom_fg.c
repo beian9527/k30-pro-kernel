@@ -220,8 +220,8 @@ static int qcom_fg_get_temp_threshold(struct qcom_fg_chip *chip,
 		return ret;
 	}
 
-	/* Resolution is 0.5 C, base is -30 C */
-	*val = ((int)temp * 5) - 300;
+	/* Resolution is 0.5 C in 0.1 C units; the register is signed. */
+	*val = ((int)(s8)temp * 5) - 300;
 
 	return 0;
 }
@@ -556,8 +556,6 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	if (IS_ERR(chip->batt_psy))
 		return dev_err_probe(chip->dev, PTR_ERR(chip->batt_psy),
 				     "failed to register battery\n");
-
-	platform_set_drvdata(pdev, chip);
 
 	ret = power_supply_get_battery_info(chip->batt_psy, &chip->batt_info);
 	if (ret) {

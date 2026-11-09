@@ -65,7 +65,7 @@ struct qcom_uefi_rtc_info {
  * @rtc_info:		qcom uefi rtc-info structure
  * @nvmem_cell:		nvmem cell for offset
  * @offset:		offset from epoch in seconds
- * @offset_dirty:	offset needs to be stored on shutdown
+ * @has_offset:		offset storage is available and @offset is valid
  */
 struct pm8xxx_rtc {
 	struct rtc_device *rtc;
@@ -78,7 +78,7 @@ struct pm8xxx_rtc {
 	struct qcom_uefi_rtc_info rtc_info;
 	struct nvmem_cell *nvmem_cell;
 	u32 offset;
-	bool offset_dirty;
+	bool has_offset;
 };
 
 #ifdef CONFIG_EFI
@@ -268,23 +268,16 @@ static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
 		return 0;
 
 	/*
-	 * Reduce flash wear by deferring sub-second updates due to clock drift
-	 * until shutdown.
-	 *
-	 * The threshold used to be 30 seconds, which is what the SM8250 port
-	 * inherited: with the PM8150 counter free-running for months at its
-	 * ~1 ppm drift, a 30 second tolerance let the persisted offset go stale
-	 * by exactly that drift (measured: 16 s after 183 days of counter
-	 * uptime, i.e. 1.0 ppm), and every cold boot then started that many
-	 * seconds in the past until NTP stepped the clock. At 1 second the
+	 * Persist every change immediately.  The threshold used to be 30
+	 * seconds, which is what the SM8250 port inherited: with the PM8150
+	 * counter free-running for months at its ~1 ppm drift, a 30 second
+	 * tolerance let the persisted offset go stale by exactly that drift
+	 * (measured: 16 s after 183 days of counter uptime, i.e. 1.0 ppm),
+	 * and every cold boot then started that many seconds in the past until
+	 * NTP stepped the clock.  At the current one-second granularity the
 	 * offset is rewritten roughly once every 12 days (~30 flash writes per
 	 * year) and the boot error stays below the u32 second granularity.
 	 */
-	if (abs_diff(offset, rtc_dd->offset) < 1) {
-		rtc_dd->offset_dirty = true;
-		goto out;
-	}
-
 	if (rtc_dd->nvmem_cell)
 		rc = pm8xxx_rtc_write_nvmem_offset(rtc_dd, offset);
 	else
@@ -293,8 +286,6 @@ static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
 	if (rc)
 		return rc;
 
-	rtc_dd->offset_dirty = false;
-out:
 	rtc_dd->offset = offset;
 
 	return 0;
@@ -386,6 +377,9 @@ static int pm8xxx_rtc_read_time(struct device *dev, struct rtc_time *tm)
 	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
 	u32 secs;
 	int rc;
+
+	if (!rtc_dd->has_offset)
+		return -ENODATA;
 
 	rc = pm8xxx_rtc_read_raw(rtc_dd, &secs);
 	if (rc)
@@ -597,7 +591,7 @@ static int pm8xxx_rtc_probe_offset(struct pm8xxx_rtc *rtc_dd)
 	rtc_dd->use_uefi = of_property_read_bool(rtc_dd->dev->of_node,
 						 "qcom,uefi-rtc-info");
 	if (!rtc_dd->use_uefi)
-		return 0;
+		return -ENOENT;
 
 	if (!efivar_is_available()) {
 		if (IS_ENABLED(CONFIG_EFI))
@@ -642,13 +636,22 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	if (!rtc_dd->allow_set_time) {
 		rc = pm8xxx_rtc_probe_offset(rtc_dd);
 		if (rc == -ENOENT) {
-			/* U-Boot does not expose the QCOM UEFI RTC variable. */
+			/*
+			 * U-Boot exposes neither an nvmem cell nor the QCOM
+			 * UEFI RTC variable.  The raw counter then has no
+			 * meaningful epoch, so report -ENODATA instead of
+			 * handing rtc_hctosys a 1970 timestamp.
+			 */
 			dev_warn(rtc_dd->dev,
-				 "UEFI RTC info not found; using the RTC without an offset\n");
+				 "no RTC offset storage; time is unavailable until set\n");
 			rtc_dd->use_uefi = false;
 		} else if (rc) {
 			return rc;
+		} else {
+			rtc_dd->has_offset = true;
 		}
+	} else {
+		rtc_dd->has_offset = true;
 	}
 
 	rc = pm8xxx_rtc_enable(rtc_dd);
@@ -684,21 +687,8 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	return devm_rtc_register_device(rtc_dd->rtc);
 }
 
-static void pm8xxx_shutdown(struct platform_device *pdev)
-{
-	struct pm8xxx_rtc *rtc_dd = platform_get_drvdata(pdev);
-
-	if (rtc_dd->offset_dirty) {
-		if (rtc_dd->nvmem_cell)
-			pm8xxx_rtc_write_nvmem_offset(rtc_dd, rtc_dd->offset);
-		else
-			pm8xxx_rtc_write_uefi_offset(rtc_dd, rtc_dd->offset);
-	}
-}
-
 static struct platform_driver pm8xxx_rtc_driver = {
 	.probe		= pm8xxx_rtc_probe,
-	.shutdown	= pm8xxx_shutdown,
 	.driver	= {
 		.name		= "rtc-pm8xxx",
 		.of_match_table	= pm8xxx_id_table,

@@ -52,12 +52,9 @@ struct nxp_nci_fw_info {
 struct nxp_nci_info {
 	struct nci_dev *ndev;
 	void *phy_id;
+	struct device *pdev;
 
 	enum nxp_nci_mode mode;
-	/* Set once nxp_nci_remove() starts; all NCI callbacks and the firmware
-	 * work path must refuse to touch phy_id after that point.
-	 */
-	bool removing;
 
 	const struct nxp_nci_phy_ops *phy_ops;
 	unsigned int max_payload;

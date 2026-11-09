@@ -179,6 +179,24 @@ static int ams667uu01_send_init_seq(struct ams667uu01 *ctx)
 	return dsi.accum_err;
 }
 
+/*
+ * Brightness writes must go out in high-speed mode.  The DSI device keeps
+ * MIPI_DSI_MODE_LPM set for the panel's normal command traffic and this
+ * controller silently drops 0x51 writes issued in low-power mode, which
+ * leaves the panel stuck at its previous level after ESD recovery.
+ */
+static int ams667uu01_write_brightness(struct ams667uu01 *ctx, u16 brightness)
+{
+	unsigned long mode_flags = ctx->dsi->mode_flags;
+	int ret;
+
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, brightness);
+	ctx->dsi->mode_flags = mode_flags;
+
+	return ret;
+}
+
 static int ams667uu01_on(struct ams667uu01 *ctx)
 {
 	int ret;
@@ -193,14 +211,15 @@ static int ams667uu01_on(struct ams667uu01 *ctx)
 	 * may be updated from the backlight work while the ESD recovery
 	 * worker runs this, hence the READ_ONCE().
 	 */
-	return mipi_dsi_dcs_set_display_brightness_large(ctx->dsi,
-							 READ_ONCE(ctx->brightness));
+	return ams667uu01_write_brightness(ctx, READ_ONCE(ctx->brightness));
 }
 
 static int ams667uu01_off(struct ams667uu01 *ctx)
 {
 	struct mipi_dsi_multi_context dsi = { .dsi = ctx->dsi };
 
+	/* HBM/CABC may have left the vendor page selected. */
+	mipi_dsi_dcs_write_seq_multi(&dsi, 0xff, 0x00);
 	mipi_dsi_dcs_set_display_off_multi(&dsi);
 	mipi_dsi_msleep(&dsi, 32);
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi);
@@ -360,7 +379,6 @@ static void ams667uu01_esd_recover(struct work_struct *work)
 {
 	struct ams667uu01 *ctx =
 		container_of(work, struct ams667uu01, esd_recover_work);
-	static const char * const envp[] = { "PANEL_ESD=1", NULL };
 	int fault, ret;
 
 	mutex_lock(&ctx->lock);
@@ -387,12 +405,11 @@ static void ams667uu01_esd_recover(struct work_struct *work)
 	mutex_unlock(&ctx->lock);
 
 	/*
-	 * The whole power cycle, including the udev notification, runs
-	 * without ctx->lock: with an unhealthy link it can block for seconds
-	 * on DCS timeouts, while backlight updates and unprepare() must stay
-	 * responsive.  Those paths wait for recovery_done instead.
+	 * The whole power cycle runs without ctx->lock: with an unhealthy
+	 * link it can block for seconds on DCS timeouts, while backlight
+	 * updates and unprepare() must stay responsive.  Those paths wait
+	 * for recovery_done instead.
 	 */
-	kobject_uevent_env(&ctx->dsi->dev.kobj, KOBJ_CHANGE, (char **)envp);
 	ams667uu01_power_off(ctx);
 	ret = ams667uu01_power_on(ctx);
 
@@ -601,7 +618,6 @@ static int ams667uu01_bl_update(struct backlight_device *bl)
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
 	struct ams667uu01 *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
-	unsigned long mode_flags;
 	int ret = 0;
 
 	mutex_lock(&ctx->lock);
@@ -623,11 +639,7 @@ static int ams667uu01_bl_update(struct backlight_device *bl)
 	if (ctx->stopping || !ctx->powered || !ctx->enabled)
 		goto out;
 
-	/* Brightness writes go out in high-speed mode. */
-	mode_flags = dsi->mode_flags;
-	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
-	dsi->mode_flags = mode_flags;
+	ret = ams667uu01_write_brightness(ctx, brightness);
 out:
 	mutex_unlock(&ctx->lock);
 
@@ -663,7 +675,6 @@ static const u16 ams667uu01_hbm_levels[] = {
 static int ams667uu01_set_hbm(struct ams667uu01 *ctx, unsigned int level)
 {
 	struct mipi_dsi_multi_context dsi = { .dsi = ctx->dsi };
-	unsigned long mode_flags = ctx->dsi->mode_flags;
 	u8 payload[3];
 	u16 value;
 	int ret;
@@ -689,13 +700,15 @@ static int ams667uu01_set_hbm(struct ams667uu01 *ctx, unsigned int level)
 		 * mode and a brightness write left in LP mode can be ignored
 		 * by the panel, leaving it stuck at the HBM level.
 		 */
-		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-		ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi,
-								ctx->brightness);
-		ctx->dsi->mode_flags = mode_flags;
+		ret = ams667uu01_write_brightness(ctx, ctx->brightness);
 		if (ret)
 			return ret;
 	}
+
+	/* Return to page 0 so the next DCS command hits the right register. */
+	mipi_dsi_dcs_write_seq_multi(&dsi, 0xff, 0x00);
+	if (dsi.accum_err)
+		return dsi.accum_err;
 
 	ctx->hbm_level = level;
 
@@ -767,6 +780,8 @@ static int ams667uu01_set_cabc(struct ams667uu01 *ctx, unsigned int mode)
 	mipi_dsi_dcs_write_seq_multi(&dsi, AMS667UU01_PAGE_UNLOCK,
 				     AMS667UU01_KEY_LOCK,
 				     AMS667UU01_KEY_LOCK);
+	/* The vendor page must not leak into the next DCS sequence. */
+	mipi_dsi_dcs_write_seq_multi(&dsi, 0xff, 0x00);
 	if (dsi.accum_err)
 		return dsi.accum_err;
 
@@ -941,10 +956,8 @@ static int ams667uu01_probe(struct mipi_dsi_device *dsi)
 	/*
 	 * Power the panel down on unbind whether or not an ESD GPIO is
 	 * described: the supplies are enabled by ams667uu01_power_on() and
-	 * nothing else releases them on teardown, because ams667uu01_remove()
-	 * only detaches from the DSI host and calls drm_panel_remove(), which
-	 * runs ->disable()/->unprepare() only if DRM still has the panel
-	 * enabled.
+	 * nothing else releases them on teardown.  drm_panel_remove() only
+	 * unregisters the panel; it does not run ->disable()/->unprepare().
 	 *
 	 * Register it exactly once, unconditionally, and after the ESD block so
 	 * ams667uu01_stop() always finds initialised work items and a valid IRQ
@@ -989,27 +1002,24 @@ static int ams667uu01_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
 				     "failed to register backlight\n");
 
-	drm_panel_add(&ctx->panel);
+	ret = devm_drm_panel_add(dev, &ctx->panel);
+	if (ret)
+		return ret;
 
 	ret = mipi_dsi_attach(dsi);
-	if (ret) {
-		drm_panel_remove(&ctx->panel);
+	if (ret)
 		return dev_err_probe(dev, ret, "failed to attach to DSI host\n");
-	}
 
 	return 0;
 }
 
 static void ams667uu01_remove(struct mipi_dsi_device *dsi)
 {
-	struct ams667uu01 *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
 
 	ret = mipi_dsi_detach(dsi);
 	if (ret)
 		dev_err(&dsi->dev, "failed to detach from DSI host: %d\n", ret);
-
-	drm_panel_remove(&ctx->panel);
 }
 
 static const struct of_device_id ams667uu01_of_match[] = {

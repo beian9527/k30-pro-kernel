@@ -1045,7 +1045,8 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 			wake_up(&afe->wait);
 			break;
 		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
-			/* Devote response handled */
+			dev_dbg(afe->dev, "LPASS core devote response 0x%x\n",
+				res->status);
 			break;
 		default:
 			dev_err(afe->dev, "Unknown cmd 0x%x\n",	res->opcode);
@@ -1103,7 +1104,6 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	ret = apr_send_pkt(afe->apr, pkt);
 	if (ret < 0) {
 		dev_err(afe->dev, "packet not transmitted (%d)\n", ret);
-		ret = -EINVAL;
 		goto err;
 	}
 
@@ -1275,11 +1275,25 @@ int q6afe_set_lpass_clock(struct device *dev, int clk_id, int attri,
 		ret = q6afe_set_param(afe, NULL, &cset, AFE_PARAM_ID_CLOCK_SET,
 				       AFE_MODULE_CLOCK_SET, sizeof(cset),
 				       AFE_CLK_TOKEN);
-		if (!ret || ret == -EINVAL) { // 增加对 0x16 映射后返回的 -EINVAL 的容错
-			if (ret == -EINVAL)
-				dev_dbg(afe->dev, "AFE clock 0x%x rejected by DSP (transient)\n", clk_id);
+		if (!ret)
+			return 0;
+
+		/*
+		 * The DSP answers SET_PARAM for clock id 0x16 with status 0x16.
+		 * That clock is already running and the caller only uses this
+		 * vote to keep the IBIT clock enabled, so treat this one
+		 * documented rejection as success instead of failing probe.
+		 * Every other DSP rejection is final.
+		 */
+		if (ret == -EINVAL && clk_id == 0x16) {
+			dev_dbg(afe->dev,
+				"AFE clock 0x16 rejected by DSP, already running\n");
 			return 0;
 		}
+
+		/* Only a lost response is transient enough to be retried. */
+		if (ret != -ETIMEDOUT)
+			break;
 		msleep(20);
 	}
 

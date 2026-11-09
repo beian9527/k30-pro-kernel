@@ -95,21 +95,9 @@ fi
 lmi_check_source_state "$REPO_ROOT" "$BYPASS_LEDGER"
 INITIAL_SOURCE_COMMIT="$LMI_SOURCE_COMMIT"
 
-# Locate ledger file
-if [ -z "$LEDGER_FILE" ]; then
-    for candidate in "${REPO_ROOT}/../configs/kernel-abi.ledger" "${REPO_ROOT}/configs/kernel-abi.ledger"; do
-        if [ -f "$candidate" ]; then
-            LEDGER_FILE="$(cd "$(dirname "$candidate")" && pwd)/$(basename "$candidate")"
-            break
-        fi
-    done
-fi
-
-# Resolve a relative --ledger path against the caller's cwd before anything
-# changes directory; CI passes it relative to the integration workspace.
-if [ -n "$LEDGER_FILE" ]; then
-    LEDGER_FILE="$(realpath -m -- "$LEDGER_FILE")"
-fi
+# Locate ledger file (shared helper in source-state.sh); an explicit --ledger
+# path is resolved against the caller's cwd before anything changes directory.
+LEDGER_FILE="$(lmi_locate_ledger "$REPO_ROOT" "${LEDGER_FILE:-}")" || LEDGER_FILE=""
 
 # Resolve the ABI record through the single ledger parser (lmi/scripts/kernel_ledger.py).
 LEDGER_CLI=(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py")
@@ -172,12 +160,8 @@ if [ ! -s "${OUT_DIR}/include/config/kernel.release" ]; then
     exit 1
 fi
 KERNELRELEASE="$(<"${OUT_DIR}/include/config/kernel.release")"
-if [[ ! "$KERNELRELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-([1-9][0-9]*-)?stable-lmi|-lmi[1-9][0-9]*)$ ]]; then
+if [[ ! "$KERNELRELEASE" =~ $LMI_RELEASE_RE ]]; then
     echo "FATAL: invalid compiled KERNELRELEASE: ${KERNELRELEASE}" >&2
-    exit 1
-fi
-if [ -n "${KERNELRELEASE_OVERRIDE:-}" ] && [ "$KERNELRELEASE_OVERRIDE" != "$KERNELRELEASE" ]; then
-    echo "FATAL: KERNELRELEASE_OVERRIDE cannot relabel compiled kernel ${KERNELRELEASE}" >&2
     exit 1
 fi
 if ! grep -Fqx "#define UTS_RELEASE \"${KERNELRELEASE}\"" "${OUT_DIR}/include/generated/utsrelease.h"; then
@@ -202,14 +186,18 @@ else
     STAMP_CONFIG="$(awk -F= '$1 == "config_sha256" { print $2 }' "$BUILD_STAMP")"
     CUR_COMMIT_STAMP="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
     STAMP_SCHEME="$(awk -F= '$1 == "config_hash_scheme" { print $2 }' "$BUILD_STAMP")"
-    if [ "$STAMP_SCHEME" = "normalized" ]; then
-        STAMP_HASH_ABI="$(awk -F= '$1 == "config_hash_abi" { print $2 }' "$BUILD_STAMP")"
-        STAMP_HASH_ABI="${STAMP_HASH_ABI:-${TARGET_ABI:-${KERNELRELEASE##*-lmi}}}"
-        [ -n "$STAMP_HASH_ABI" ] || STAMP_HASH_ABI=54
-        CUR_CONFIG_STAMP="$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-config "${OUT_DIR}/.config" --abi "$STAMP_HASH_ABI")"
-    else
-        CUR_CONFIG_STAMP="$(sha256sum "${OUT_DIR}/.config" | awk '{print $1}')"
+    if [ "$STAMP_SCHEME" != "normalized" ]; then
+        echo "FATAL: build stamp has no normalized config hash (scheme='${STAMP_SCHEME:-<missing>}')" >&2
+        echo "       Rebuild with the current build-kernel.sh; raw-hash stamps are obsolete." >&2
+        exit 1
     fi
+    STAMP_HASH_ABI="$(awk -F= '$1 == "config_hash_abi" { print $2 }' "$BUILD_STAMP")"
+    if [ -z "$STAMP_HASH_ABI" ]; then
+        # 7.3.3-66-stable-lmi -> 66; the release always carries the ABI.
+        STAMP_HASH_ABI="${KERNELRELEASE#*-}"
+        STAMP_HASH_ABI="${STAMP_HASH_ABI%%-*}"
+    fi
+    CUR_CONFIG_STAMP="$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-config "${OUT_DIR}/.config" --abi "$STAMP_HASH_ABI")"
     if [ "$STAMP_RELEASE" != "$KERNELRELEASE" ] ||
        [ "$STAMP_COMMIT" != "$CUR_COMMIT_STAMP" ] ||
        [ "$STAMP_CONFIG" != "$CUR_CONFIG_STAMP" ]; then
@@ -253,7 +241,7 @@ if [ -f "${LEDGER_FILE}" ] && [ -n "${LEDGER_KERNELRELEASE:-}" ]; then
         if [ -z "$CUR_COMMIT" ]; then
             echo "FATAL: cannot verify kernel source commit against kernel-abi.ledger" >&2
             [ $BYPASS_LEDGER -eq 1 ] || exit 1
-        elif [[ ! "$CUR_COMMIT" =~ ^"$LEDGER_COMMIT" ]] && [ "$CUR_COMMIT" != "$LEDGER_COMMIT" ]; then
+        elif [ "$CUR_COMMIT" != "$LEDGER_COMMIT" ]; then
             echo "ERROR: Git commit mismatch against kernel-abi.ledger (ABI ${LEDGER_ABI})!" >&2
             echo "       Current repo commit: ${CUR_COMMIT:0:12} (${CUR_COMMIT})" >&2
             echo "       Ledger recorded:     ${LEDGER_COMMIT}" >&2
@@ -436,6 +424,22 @@ fi
 # Filled after all payload files exist; filesystem allocation is not an input.
 INSTALLED_SIZE=0
 
+# Every ABI gets a unique package name, so dpkg would happily keep the old
+# image installed next to the new one and both would compete for the 384 MiB
+# /boot partition (DR-44).  Declare the other ledger ABIs as Conflicts so an
+# upgrade is an atomic replacement instead of an accumulation.
+CONFLICT_LIST=""
+if [ -f "${LEDGER_FILE:-/nonexistent}" ]; then
+    while IFS='|' read -r abi release _rest; do
+        abi="$(echo "$abi" | tr -d '[:space:]')"
+        release="$(echo "$release" | tr -d '[:space:]')"
+        [[ "$abi" =~ ^[0-9]+$ ]] || continue
+        [ "$abi" = "${LEDGER_ABI:-}" ] && continue
+        CONFLICT_LIST="${CONFLICT_LIST}linux-image-${release}\n"
+    done < "$LEDGER_FILE"
+fi
+CONFLICTS="$(printf '%b' "$CONFLICT_LIST" | sort -u | paste -sd, -)"
+
 cat > "${PKG_DIR}/DEBIAN/control" <<EOF
 Package: ${PKG_NAME}
 Source: linux-lmi
@@ -446,7 +450,9 @@ Installed-Size: ${INSTALLED_SIZE}
 Section: kernel
 Priority: optional
 Provides: linux-image
-Depends: kmod, initramfs-tools, lmi-device-support
+${CONFLICTS:+Conflicts: $CONFLICTS
+Replaces: $CONFLICTS
+}Depends: kmod, initramfs-tools, lmi-device-support
 Description: Linux kernel for Redmi K30 Pro (SM8250 / lmi)
  Standard mainline kernel binary (EFI stub), DTB, and module metadata
  for Xiaomi Redmi K30 Pro / POCO F2 Pro.

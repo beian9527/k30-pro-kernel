@@ -68,14 +68,8 @@ BYPASS_LEDGER=0
 CHECK_LEDGER_ONLY=0
 DRY_RUN=0
 
-# Locate kernel-abi.ledger
-LEDGER_FILE=""
-for candidate in "${REPO_ROOT}/../configs/kernel-abi.ledger" "${REPO_ROOT}/configs/kernel-abi.ledger"; do
-	if [ -f "$candidate" ]; then
-		LEDGER_FILE="$(cd "$(dirname "$candidate")" && pwd)/$(basename "$candidate")"
-		break
-	fi
-done
+# Locate kernel-abi.ledger (shared helper in source-state.sh).
+LEDGER_FILE="$(lmi_locate_ledger "$REPO_ROOT" "${LEDGER_FILE:-}")" || LEDGER_FILE=""
 
 usage() {
 	cat <<EOF
@@ -149,6 +143,12 @@ if [ "$BYPASS_LEDGER" -eq 1 ]; then
     echo "WARNING: --force-ledger-bypass is enabled; this is an unverified debug operation" >&2
 fi
 
+# --ledger is resolved against the caller's cwd before the script changes
+# directory; CI passes it relative to the integration workspace.
+if [ -n "$LEDGER_FILE" ]; then
+	LEDGER_FILE="$(realpath -m -- "$LEDGER_FILE")"
+fi
+
 lmi_check_source_state "$REPO_ROOT" "$BYPASS_LEDGER"
 INITIAL_SOURCE_COMMIT="$LMI_SOURCE_COMMIT"
 
@@ -176,11 +176,6 @@ if [ $BYPASS_LEDGER -eq 1 ] && [ -z "$LEDGER_FILE" ]; then
 	LEDGER_STATUS="bypassed"
 	LEDGER_HASH_SCHEME="bypassed"
 else
-	# Resolve before the later `cd "$REPO_ROOT"`; callers (CI) may pass a path
-	# relative to the integration workspace, not to the kernel repository.
-	if [ -n "$LEDGER_FILE" ]; then
-		LEDGER_FILE="$(realpath -m -- "$LEDGER_FILE")"
-	fi
 	if [ -z "$LEDGER_FILE" ] || [ ! -f "$LEDGER_FILE" ]; then
 		echo "FATAL: configs/kernel-abi.ledger not found" >&2
 		echo "       According to AGENTS.md §4 and references/ubuntu.md §3, all kernel builds must track kernel-abi.ledger." >&2
@@ -231,7 +226,7 @@ validate_git_commit() {
 			echo "FATAL: cannot verify kernel source commit against kernel-abi.ledger" >&2
 			[ $BYPASS_LEDGER -eq 1 ] || exit 1
 		else
-			if [[ ! "$cur_commit" =~ ^"$LEDGER_COMMIT" ]] && [ "$cur_commit" != "$LEDGER_COMMIT" ]; then
+			if [ "$cur_commit" != "$LEDGER_COMMIT" ]; then
 				echo "ERROR: Git commit mismatch against kernel-abi.ledger (ABI ${CURRENT_ABI})!" >&2
 				echo "       Current repo commit: ${cur_commit:0:12} (${cur_commit})" >&2
 				echo "       Ledger recorded:     ${LEDGER_COMMIT}" >&2
@@ -358,12 +353,10 @@ make O="$OUT_DIR" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" defconfig
 
 echo "== merge lmi config fragments =="
 # -m: merge into $OUT_DIR/.config without running olddefconfig yet
-# If modular fragments exist in arch/arm64/configs, prefer them; otherwise fall back to lmi.config.
-if [ -f "$REPO_ROOT/arch/arm64/configs/sm8250-server.config" ] && [ -f "$REPO_ROOT/arch/arm64/configs/sm8250-xiaomi-lmi.config" ]; then
-	FRAGS=("$REPO_ROOT/arch/arm64/configs/sm8250-server.config" "$REPO_ROOT/arch/arm64/configs/sm8250-xiaomi-lmi.config" "${EXTRA_FRAGS[@]}")
-else
-	FRAGS=("$REPO_ROOT/lmi/scripts/sm8250-server.config" "$REPO_ROOT/lmi/scripts/sm8250-xiaomi-lmi.config" "${EXTRA_FRAGS[@]}")
-fi
+# The fragments live in exactly one place: lmi/scripts/.  arch/arm64/configs
+# only carries the upstream defconfig; a second copy there silently went stale
+# once already and must not come back.
+FRAGS=("$REPO_ROOT/lmi/scripts/sm8250-server.config" "$REPO_ROOT/lmi/scripts/sm8250-xiaomi-lmi.config" "${EXTRA_FRAGS[@]}")
 bash "$REPO_ROOT/scripts/kconfig/merge_config.sh" -m -O "$OUT_DIR" \
 	"$OUT_DIR/.config" "${FRAGS[@]}"
 
@@ -486,7 +479,7 @@ fi
 if [ $DRY_RUN -eq 1 ]; then
 	lmi_check_source_state "$REPO_ROOT" "$BYPASS_LEDGER" "$INITIAL_SOURCE_COMMIT"
 	echo "== Dry-run completed: all configs, ABI gates, and ledger assertions evaluated successfully =="
-	echo "   .config sha256 (normalized): $(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-config "$OUT_DIR/.config")"
+	echo "   .config sha256 (normalized): $(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-config "$OUT_DIR/.config" --abi "$CURRENT_ABI")"
 	echo "   Register this value as CONFIG_SHA256 for the next ABI in configs/kernel-abi.ledger."
 	exit 0
 fi
@@ -496,7 +489,6 @@ echo "== building =="
 make O="$OUT_DIR" "${MAKE_ARGS[@]}" LOCALVERSION=
 if grep -q '^CONFIG_.*=m$' "$OUT_DIR/.config"; then
 	echo "== building and installing modules =="
-	make O="$OUT_DIR" "${MAKE_ARGS[@]}" LOCALVERSION= modules
 	make O="$OUT_DIR" "${MAKE_ARGS[@]}" LOCALVERSION= INSTALL_MOD_PATH="$OUT_DIR" modules_install
 fi
 

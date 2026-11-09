@@ -201,11 +201,6 @@ int nxp_nci_fw_download(struct nci_dev *ndev, const char *firmware_name)
 
 	mutex_lock(&info->info_lock);
 
-	if (READ_ONCE(info->removing)) {
-		r = -ENODEV;
-		goto fw_download_exit;
-	}
-
 	if (!info->phy_ops->set_mode || !info->phy_ops->write) {
 		r = -ENOTSUPP;
 		goto fw_download_exit;
@@ -216,7 +211,7 @@ int nxp_nci_fw_download(struct nci_dev *ndev, const char *firmware_name)
 		goto fw_download_exit;
 	}
 
-	strcpy(fw_info->name, firmware_name);
+	strscpy(fw_info->name, firmware_name);
 
 	r = request_firmware(&fw_info->fw, firmware_name,
 			     ndev->nfc_dev->dev.parent);

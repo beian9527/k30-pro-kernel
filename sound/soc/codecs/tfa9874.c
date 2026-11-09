@@ -8,7 +8,6 @@
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/regmap.h>
-#include <linux/regulator/consumer.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 
@@ -52,29 +51,13 @@
 struct tfa9874 {
 	struct regmap *regmap;
 	struct gpio_desc *reset_gpiod;
-	struct regulator *vdd;
 	unsigned int revision;
-	bool vdd_enabled;
 };
 
-struct tfa9874_rate_map {
-	unsigned int rate;
-	u8 audfs;
-};
-
-static const struct tfa9874_rate_map tfa9874_rates[] = {
-	{ 48000, 8 },
-};
-
+/* The lmi machine driver only ever runs this link at 48 kHz. */
 static int tfa9874_find_sample_rate(unsigned int rate)
 {
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(tfa9874_rates); ++i)
-		if (tfa9874_rates[i].rate == rate)
-			return tfa9874_rates[i].audfs;
-
-	return -EINVAL;
+	return rate == 48000 ? 8 : -EINVAL;
 }
 
 static int tfa9874_set_tdm_bitwidth(struct snd_soc_component *component,
@@ -399,42 +382,12 @@ static void tfa9874_hw_reset(struct tfa9874 *tfa9874)
 	usleep_range(10000, 12000);
 }
 
-static int tfa9874_vdd_enable(struct tfa9874 *tfa9874)
-{
-	int ret;
-
-	if (!tfa9874->vdd || tfa9874->vdd_enabled)
-		return 0;
-
-	ret = regulator_enable(tfa9874->vdd);
-	if (ret)
-		return ret;
-
-	tfa9874->vdd_enabled = true;
-	return 0;
-}
-
-static void tfa9874_vdd_disable(struct tfa9874 *tfa9874)
-{
-	if (!tfa9874->vdd || !tfa9874->vdd_enabled)
-		return;
-
-	regulator_disable(tfa9874->vdd);
-	tfa9874->vdd_enabled = false;
-}
-
-static void tfa9874_vdd_disable_action(void *data)
-{
-	tfa9874_vdd_disable(data);
-}
-
 static int tfa9874_suspend(struct snd_soc_component *component)
 {
 	struct tfa9874 *tfa9874 = snd_soc_component_get_drvdata(component);
 
 	regcache_cache_only(tfa9874->regmap, true);
 	regcache_mark_dirty(tfa9874->regmap);
-	tfa9874_vdd_disable(tfa9874);
 
 	return 0;
 }
@@ -444,10 +397,10 @@ static int tfa9874_resume(struct snd_soc_component *component)
 	struct tfa9874 *tfa9874 = snd_soc_component_get_drvdata(component);
 	int ret;
 
-	ret = tfa9874_vdd_enable(tfa9874);
-	if (ret)
-		return ret;
-
+	/*
+	 * VDD is a board-fixed rail on lmi (no vdd-supply in the DTS), so a
+	 * resume only has to reset the chip and restore its register cache.
+	 */
 	tfa9874_hw_reset(tfa9874);
 	regcache_cache_only(tfa9874->regmap, false);
 
@@ -455,13 +408,14 @@ static int tfa9874_resume(struct snd_soc_component *component)
 					  tfa9874->revision);
 	if (ret) {
 		regcache_cache_only(tfa9874->regmap, true);
-		tfa9874_vdd_disable(tfa9874);
 		return ret;
 	}
 
 	ret = regcache_sync(tfa9874->regmap);
-	if (ret)
+	if (ret) {
 		dev_err(component->dev, "failed to sync regcache: %d\n", ret);
+		regcache_cache_only(tfa9874->regmap, true);
+	}
 
 	return ret;
 }
@@ -484,27 +438,6 @@ static int tfa9874_i2c_probe(struct i2c_client *i2c)
 	if (IS_ERR(tfa9874->reset_gpiod))
 		return dev_err_probe(dev, PTR_ERR(tfa9874->reset_gpiod),
 				     "failed to get reset GPIO\n");
-
-	tfa9874->vdd = devm_regulator_get_optional(dev, "vdd");
-	if (IS_ERR(tfa9874->vdd)) {
-		ret = PTR_ERR(tfa9874->vdd);
-		if (ret != -ENODEV)
-			return dev_err_probe(dev, ret,
-					     "failed to get vdd regulator\n");
-		tfa9874->vdd = NULL;
-	}
-
-	if (tfa9874->vdd) {
-		ret = tfa9874_vdd_enable(tfa9874);
-		if (ret)
-			return dev_err_probe(dev, ret,
-					     "failed to enable vdd regulator\n");
-
-		ret = devm_add_action_or_reset(dev, tfa9874_vdd_disable_action,
-					       tfa9874);
-		if (ret)
-			return ret;
-	}
 
 	tfa9874->regmap = devm_regmap_init_i2c(i2c, &tfa9874_regmap);
 	if (IS_ERR(tfa9874->regmap))

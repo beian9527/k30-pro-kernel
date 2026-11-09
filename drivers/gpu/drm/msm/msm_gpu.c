@@ -956,15 +956,26 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 		gpu->ebi1_clk = NULL;
 
 	/* Acquire regulators: */
+	/*
+	 * lmi describes neither supply, and the SoC rails are always on, so a
+	 * missing supply is fine.  A deferred probe is not: it means the
+	 * regulator exists but its driver has not probed yet.
+	 */
 	gpu->gpu_reg = devm_regulator_get_optional(&pdev->dev, "vdd");
 	DBG("gpu_reg: %p", gpu->gpu_reg);
-	if (IS_ERR(gpu->gpu_reg))
+	if (IS_ERR(gpu->gpu_reg)) {
+		if (PTR_ERR(gpu->gpu_reg) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
 		gpu->gpu_reg = NULL;
+	}
 
 	gpu->gpu_cx = devm_regulator_get_optional(&pdev->dev, "vddcx");
 	DBG("gpu_cx: %p", gpu->gpu_cx);
-	if (IS_ERR(gpu->gpu_cx))
+	if (IS_ERR(gpu->gpu_cx)) {
+		if (PTR_ERR(gpu->gpu_cx) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
 		gpu->gpu_cx = NULL;
+	}
 
 	platform_set_drvdata(pdev, &gpu->adreno_smmu);
 

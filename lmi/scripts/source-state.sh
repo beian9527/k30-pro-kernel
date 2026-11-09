@@ -34,3 +34,27 @@ lmi_check_source_state() {
 			"kernel source tree is dirty (tracked, staged, or untracked files); commit changes or use --force-ledger-bypass for debugging" || return "$?"
 	fi
 }
+
+# Canonical release-name pattern for `<upstream>-<abi>-stable-lmi` (ABI61+)
+# and the historical `<upstream>-lmi<n>` form.  Shared by the build and
+# packaging scripts so a release can never be accepted by one and rejected
+# by the other.
+LMI_RELEASE_RE='^[0-9]+\.[0-9]+\.[0-9]+(-([1-9][0-9]*-)?stable-lmi|-lmi[1-9][0-9]*)$'
+
+# Locate configs/kernel-abi.ledger: an explicit path wins, otherwise look
+# next to the kernel checkout (integration repository layout) and inside it.
+lmi_locate_ledger() {
+	local repo="$1" explicit="${2:-}" candidate
+
+	if [ -n "$explicit" ]; then
+		realpath -m -- "$explicit"
+		return 0
+	fi
+	for candidate in "$repo/../configs/kernel-abi.ledger" "$repo/configs/kernel-abi.ledger"; do
+		if [ -f "$candidate" ]; then
+			realpath -m -- "$candidate"
+			return 0
+		fi
+	done
+	return 1
+}

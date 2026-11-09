@@ -598,7 +598,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (OSError, LedgerError) as exc:
+    except (OSError, UnicodeDecodeError, LedgerError) as exc:
         print(f"FATAL: {exc}", file=sys.stderr)
         return 1
 

@@ -75,18 +75,15 @@ static int ir_spi_tx(struct rc_dev *dev, unsigned int *buffer, unsigned int coun
 	xfer.len = len * sizeof(*tx_buf);
 	xfer.tx_buf = tx_buf;
 
-	if (idata->regulator) {
-		ret = regulator_enable(idata->regulator);
-		if (ret)
-			goto err_free_tx_buf;
-	}
+	ret = regulator_enable(idata->regulator);
+	if (ret)
+		goto err_free_tx_buf;
 
 	ret = spi_sync_transfer(idata->spi, &xfer, 1);
 	if (ret)
 		dev_err(&idata->spi->dev, "unable to deliver the signal\n");
 
-	if (idata->regulator)
-		regulator_disable(idata->regulator);
+	regulator_disable(idata->regulator);
 
 err_free_tx_buf:
 
@@ -129,22 +126,18 @@ static int ir_spi_set_duty_cycle(struct rc_dev *dev, u32 duty_cycle)
 
 static int ir_spi_probe(struct spi_device *spi)
 {
-	int ret;
-	struct ir_spi_data *idata;
 	struct device *dev = &spi->dev;
+	int ret;
 	u8 dc;
+	struct ir_spi_data *idata;
 
 	idata = devm_kzalloc(dev, sizeof(*idata), GFP_KERNEL);
 	if (!idata)
 		return -ENOMEM;
 
-	idata->regulator = devm_regulator_get_optional(dev, "irda_regulator");
-	if (IS_ERR(idata->regulator)) {
-		if (PTR_ERR(idata->regulator) == -ENODEV)
-			idata->regulator = NULL;
-		else
-			return PTR_ERR(idata->regulator);
-	}
+	idata->regulator = devm_regulator_get(dev, "irda_regulator");
+	if (IS_ERR(idata->regulator))
+		return PTR_ERR(idata->regulator);
 
 	idata->rc = devm_rc_allocate_device(&spi->dev, RC_DRIVER_IR_RAW_TX);
 	if (!idata->rc)
@@ -154,9 +147,8 @@ static int ir_spi_probe(struct spi_device *spi)
 	idata->rc->s_tx_carrier    = ir_spi_set_tx_carrier;
 	idata->rc->s_tx_duty_cycle = ir_spi_set_duty_cycle;
 	idata->rc->device_name	   = "IR SPI";
-	idata->rc->driver_name     = "ir-spi";
+	idata->rc->driver_name     = IR_SPI_DRIVER_NAME;
 	idata->rc->priv            = idata;
-	idata->rc->map_name        = RC_MAP_EMPTY;
 	idata->spi                 = spi;
 
 	idata->negated = device_property_read_bool(dev, "led-active-low");
@@ -164,9 +156,13 @@ static int ir_spi_probe(struct spi_device *spi)
 	if (ret)
 		dc = 50;
 
+	/*
+	 * ir_spi_set_duty_cycle() cannot fail, it returns int
+	 * to be compatible with the rc->s_tx_duty_cycle function.
+	 */
 	ir_spi_set_duty_cycle(idata->rc, dc);
 
-	idata->freq = 38000;
+	idata->freq = IR_SPI_DEFAULT_FREQUENCY;
 
 	return devm_rc_register_device(dev, idata->rc);
 }

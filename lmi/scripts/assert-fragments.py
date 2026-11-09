@@ -39,7 +39,13 @@ def read_config(path):
     return values
 
 
-_KCONFIG_SYMBOL_RE = re.compile(r"^\s*(?:menu)?config\s+([A-Za-z0-9_]+)\b")
+# Kconfig keywords start in column 0; allowing leading whitespace also matched
+# indented help text such as "  config FOO" inside a help block.
+_KCONFIG_SYMBOL_RE = re.compile(r"^(?:menu)?config\s+([A-Za-z0-9_]+)\b")
+
+# Fixtures under scripts/kconfig/tests are not part of the build's symbol
+# namespace and contain deliberately bogus declarations.
+_SKIP_KCONFIG_DIRS = {"scripts", "tools", "Documentation"}
 
 
 def declared_symbols(kconfig_root):
@@ -52,7 +58,10 @@ def declared_symbols(kconfig_root):
     dependency-disabled symbol and is silently accepted.
     """
     symbols = set()
-    for path in Path(kconfig_root).rglob("Kconfig*"):
+    root = Path(kconfig_root)
+    for path in root.rglob("Kconfig*"):
+        if _SKIP_KCONFIG_DIRS.intersection(path.relative_to(root).parts):
+            continue
         try:
             content = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
