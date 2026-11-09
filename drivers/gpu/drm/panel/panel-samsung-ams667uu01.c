@@ -185,7 +185,7 @@ static int ams667uu01_write_brightness(struct ams667uu01 *ctx, u16 brightness)
 	return ret;
 }
 
-static int ams667uu01_on(struct ams667uu01 *ctx)
+static int ams667uu01_on(struct ams667uu01 *ctx, u16 brightness)
 {
 	int ret;
 
@@ -195,11 +195,10 @@ static int ams667uu01_on(struct ams667uu01 *ctx)
 
 	/*
 	 * Restore the cached brightness: the freshly initialised panel
-	 * always comes up at its (very bright) power-on default.  The value
-	 * may be updated from the backlight work while the ESD recovery
-	 * worker runs this, hence the READ_ONCE().
+	 * always comes up at its (very bright) power-on default.  The caller
+	 * snapshots the level under ctx->lock before starting a power cycle.
 	 */
-	return ams667uu01_write_brightness(ctx, READ_ONCE(ctx->brightness));
+	return ams667uu01_write_brightness(ctx, brightness);
 }
 
 static int ams667uu01_off(struct ams667uu01 *ctx)
@@ -223,9 +222,10 @@ static int ams667uu01_off(struct ams667uu01 *ctx)
  * ESD worker deliberately runs these outside ctx->lock because a fault
  * cycle can take seconds when the link is unhealthy (each DCS transfer may
  * time out); concurrent paths wait for recovery_done instead of blocking on
- * the mutex.
+ * the mutex.  These helpers do not access ctx->powered; callers publish
+ * that state under ctx->lock, including while recovery owns the hardware.
  */
-static int ams667uu01_power_on(struct ams667uu01 *ctx)
+static int ams667uu01_power_on(struct ams667uu01 *ctx, u16 brightness)
 {
 	int ret;
 
@@ -236,15 +236,13 @@ static int ams667uu01_power_on(struct ams667uu01 *ctx)
 	usleep_range(16000, 17000);
 	ams667uu01_hw_reset(ctx);
 
-	ret = ams667uu01_on(ctx);
+	ret = ams667uu01_on(ctx, brightness);
 	if (ret) {
 		dev_err(&ctx->dsi->dev, "failed to initialise panel: %d\n", ret);
 		ams667uu01_assert_reset(ctx);
 		regulator_bulk_disable(AMS667UU01_NUM_SUPPLIES, ctx->supplies);
 		return ret;
 	}
-
-	ctx->powered = true;
 
 	return 0;
 }
@@ -253,16 +251,12 @@ static void ams667uu01_power_off(struct ams667uu01 *ctx)
 {
 	int ret;
 
-	if (!ctx->powered)
-		return;
-
 	ret = ams667uu01_off(ctx);
 	if (ret)
 		dev_err(&ctx->dsi->dev, "failed to power down panel: %d\n", ret);
 
 	ams667uu01_assert_reset(ctx);
 	regulator_bulk_disable(AMS667UU01_NUM_SUPPLIES, ctx->supplies);
-	ctx->powered = false;
 }
 
 /* ---- ESD protection ------------------------------------------------- */
@@ -365,6 +359,7 @@ static void ams667uu01_esd_recover(struct work_struct *work)
 {
 	struct ams667uu01 *ctx =
 		container_of(work, struct ams667uu01, esd_recover_work);
+	u16 brightness;
 	int fault, ret;
 
 	mutex_lock(&ctx->lock);
@@ -384,6 +379,8 @@ static void ams667uu01_esd_recover(struct work_struct *work)
 
 	ctx->esd_recoveries++;
 	ctx->recovering = true;
+	ctx->powered = false;
+	brightness = ctx->brightness;
 	reinit_completion(&ctx->recovery_done);
 	dev_err(&ctx->dsi->dev,
 		"panel ESD fault asserted, cycling panel (attempt %u)\n",
@@ -397,9 +394,17 @@ static void ams667uu01_esd_recover(struct work_struct *work)
 	 * for recovery_done instead.
 	 */
 	ams667uu01_power_off(ctx);
-	ret = ams667uu01_power_on(ctx);
+	ret = ams667uu01_power_on(ctx, brightness);
 
 	mutex_lock(&ctx->lock);
+	/* A backlight request may have cached a newer level during the cycle. */
+	if (!ret && !ctx->stopping && ctx->enabled &&
+	    brightness != ctx->brightness) {
+		ret = ams667uu01_write_brightness(ctx, ctx->brightness);
+		if (ret)
+			ams667uu01_power_off(ctx);
+	}
+	ctx->powered = !ret;
 	ctx->recovering = false;
 	complete_all(&ctx->recovery_done);
 	if (ret) {
@@ -485,15 +490,17 @@ static int ams667uu01_prepare(struct drm_panel *panel)
 		ret = -ENODEV;
 	} else if (!ctx->powered) {
 		/*
-		 * ams667uu01_on() restores ctx->brightness, so keep whatever
+		 * ams667uu01_on() restores the cached level, so keep whatever
 		 * the backlight core last asked for instead of forcing a level
 		 * here: the DT has no default-brightness-level, and the
 		 * registered backlight default is the only initial value.
 		 */
 		ctx->esd_arm_retries = 0;
-		ret = ams667uu01_power_on(ctx);
-		if (!ret)
+		ret = ams667uu01_power_on(ctx, ctx->brightness);
+		if (!ret) {
+			ctx->powered = true;
 			ctx->esd_recoveries = 0;
+		}
 	}
 	mutex_unlock(&ctx->lock);
 
@@ -543,7 +550,10 @@ static int ams667uu01_unprepare(struct drm_panel *panel)
 	ctx->esd_arm_retries = 0;
 	ams667uu01_esd_disarm(ctx);
 	ams667uu01_esd_wait_locked(ctx);
-	ams667uu01_power_off(ctx);
+	if (ctx->powered) {
+		ams667uu01_power_off(ctx);
+		ctx->powered = false;
+	}
 	mutex_unlock(&ctx->lock);
 
 	return 0;
@@ -622,10 +632,16 @@ static int ams667uu01_bl_update(struct backlight_device *bl)
 
 	/*
 	 * Cache the level first: if an ESD power cycle is in flight, the
-	 * recovery worker restores this value once the panel is back up, so
-	 * neither side has to block on ctx->lock.
+	 * recovery worker restores the latest value before publishing the
+	 * panel as powered.  Wait before checking powered, so an update cannot
+	 * return success while recovery is still restoring an older level.
 	 */
 	ctx->brightness = brightness;
+	ams667uu01_esd_wait_locked(ctx);
+	if (ctx->stopping) {
+		ret = -ENODEV;
+		goto out;
+	}
 	if (!ctx->powered || !ctx->enabled) {
 		/*
 		 * The level is only cached while the panel is off.  Report a
@@ -638,11 +654,7 @@ static int ams667uu01_bl_update(struct backlight_device *bl)
 		goto out;
 	}
 
-	ams667uu01_esd_wait_locked(ctx);
-	if (ctx->stopping || !ctx->powered || !ctx->enabled)
-		goto out;
-
-	ret = ams667uu01_write_brightness(ctx, brightness);
+	ret = ams667uu01_write_brightness(ctx, ctx->brightness);
 out:
 	mutex_unlock(&ctx->lock);
 

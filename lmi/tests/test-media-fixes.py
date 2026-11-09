@@ -37,8 +37,8 @@ def run_c(name, source, negative=False):
         src.write_text(source)
         subprocess.run([CC, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-parameter", "-Wno-sign-compare",
-                        "-Wno-unused-function", str(src), "-o", str(exe)], check=True)
-        result = subprocess.run([str(exe)], capture_output=True, text=True)
+                        "-Wno-unused-function", "-pthread", str(src), "-o", str(exe)], check=True)
+        result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
         if (result.returncode == 0) == negative:
             raise AssertionError(f"{name}: unexpected result {result.returncode}\n"
                                  f"{result.stdout}{result.stderr}")
@@ -165,6 +165,189 @@ int main(void)
     run_c("GPU swallowed regulator failures", shim + mutant + tail, negative=True)
 
 
+def panel_recovery():
+    source = (ROOT / "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c").read_text()
+    names = ["ams667uu01_power_on", "ams667uu01_power_off", "ams667uu01_esd_active",
+             "ams667uu01_esd_wait_locked", "ams667uu01_esd_recover",
+             "ams667uu01_prepare", "ams667uu01_unprepare", "ams667uu01_stop",
+             "ams667uu01_bl_update"]
+    funcs = "\n".join(function(source, n) for n in names)
+    shim = COMMON + r'''
+#include <pthread.h>
+#include <stddef.h>
+typedef uint16_t u16;
+#define container_of(p, type, member) ((type *)((char *)(p) - offsetof(type, member)))
+#define AMS667UU01_ESD_MAX_RECOVERIES 3
+#define AMS667UU01_NUM_SUPPLIES 2
+#define usleep_range(...) ((void)0)
+#define dev_err(...) ((void)0)
+#define dev_dbg(...) ((void)0)
+#define dev_err_ratelimited(...) ((void)0)
+struct work_struct { int dummy; };
+struct mutex { pthread_mutex_t mutex; };
+struct completion { pthread_mutex_t mutex; pthread_cond_t cond; bool done; };
+struct mipi_dsi_device { int dev; void *data; };
+struct drm_panel { void *ctx; };
+struct backlight_device { void *data; u16 brightness; };
+struct ams667uu01 {
+    struct drm_panel panel;
+    struct mipi_dsi_device *dsi;
+    void *supplies;
+    struct mutex lock;
+    bool powered, enabled, stopping, recovering;
+    struct completion recovery_done;
+    u16 brightness;
+    void *esd_gpio;
+    int esd_irq;
+    bool esd_armed, esd_forced;
+    unsigned int esd_recoveries, esd_arm_retries;
+    struct work_struct esd_recover_work, esd_arm_work;
+};
+static pthread_mutex_t event_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t event_cond = PTHREAD_COND_INITIALIZER;
+static bool block_on, on_blocked, release_on, update_done, fail_latest;
+static unsigned int waiters;
+static int hardware_brightness, enables, disables, enable_error, scheduled, update_ret;
+static void mutex_lock(struct mutex *m) { assert(!pthread_mutex_lock(&m->mutex)); }
+static void mutex_unlock(struct mutex *m) { assert(!pthread_mutex_unlock(&m->mutex)); }
+static void reinit_completion(struct completion *c)
+{ pthread_mutex_lock(&c->mutex); c->done = false; pthread_mutex_unlock(&c->mutex); }
+static void complete_all(struct completion *c)
+{ pthread_mutex_lock(&c->mutex); c->done = true; pthread_cond_broadcast(&c->cond);
+  pthread_mutex_unlock(&c->mutex); }
+static void wait_for_completion(struct completion *c)
+{
+    pthread_mutex_lock(&event_lock);
+    waiters++; pthread_cond_broadcast(&event_cond);
+    pthread_mutex_unlock(&event_lock);
+    pthread_mutex_lock(&c->mutex);
+    while (!c->done) pthread_cond_wait(&c->cond, &c->mutex);
+    pthread_mutex_unlock(&c->mutex);
+}
+static int regulator_bulk_enable(unsigned int n, void *supplies)
+{ if (enable_error) return enable_error; enables++; return 0; }
+static void regulator_bulk_disable(unsigned int n, void *supplies) { disables++; }
+static void ams667uu01_hw_reset(struct ams667uu01 *ctx) { }
+static void ams667uu01_assert_reset(struct ams667uu01 *ctx) { }
+static int ams667uu01_write_brightness(struct ams667uu01 *ctx, u16 brightness)
+{
+    if (fail_latest && brightness == 200) return -EIO;
+    hardware_brightness = brightness;
+    return 0;
+}
+static int ams667uu01_on(struct ams667uu01 *ctx, u16 brightness)
+{
+    int ret = ams667uu01_write_brightness(ctx, brightness);
+    pthread_mutex_lock(&event_lock);
+    if (block_on) {
+        on_blocked = true; pthread_cond_broadcast(&event_cond);
+        while (!release_on) pthread_cond_wait(&event_cond, &event_lock);
+    }
+    pthread_mutex_unlock(&event_lock);
+    return ret;
+}
+static int ams667uu01_off(struct ams667uu01 *ctx) { return 0; }
+static int gpiod_get_value_cansleep(void *gpio) { return 1; }
+static void ams667uu01_esd_disarm(struct ams667uu01 *ctx) { ctx->esd_armed = false; }
+static void ams667uu01_esd_schedule_arm(struct ams667uu01 *ctx) { scheduled++; }
+static void synchronize_irq(int irq) { }
+static void cancel_work_sync(struct work_struct *work) { }
+static void cancel_delayed_work_sync(struct work_struct *work) { }
+static struct ams667uu01 *to_ams667uu01(struct drm_panel *p) { return p->ctx; }
+static void *bl_get_data(struct backlight_device *bl) { return bl->data; }
+static void *mipi_dsi_get_drvdata(struct mipi_dsi_device *dsi) { return dsi->data; }
+static u16 backlight_get_brightness(struct backlight_device *bl) { return bl->brightness; }
+'''
+    main = r'''
+static void *recover_thread(void *data)
+{ struct ams667uu01 *ctx = data; ams667uu01_esd_recover(&ctx->esd_recover_work); return NULL; }
+static void *update_thread(void *data)
+{
+    update_ret = ams667uu01_bl_update(data);
+    pthread_mutex_lock(&event_lock); update_done = true;
+    pthread_cond_broadcast(&event_cond); pthread_mutex_unlock(&event_lock);
+    return NULL;
+}
+static void *stop_thread(void *data) { ams667uu01_stop(data); return NULL; }
+static int one_cycle(int scenario)
+{
+    struct mipi_dsi_device dsi = {0};
+    struct ams667uu01 ctx = {
+        .dsi = &dsi, .powered = true, .enabled = true, .brightness = 100,
+        .esd_gpio = (void *)1, .esd_armed = true,
+        .lock = { PTHREAD_MUTEX_INITIALIZER },
+        .recovery_done = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false }
+    };
+    struct backlight_device bl = { &dsi, 200 };
+    pthread_t recover, update, stop;
+    ctx.panel.ctx = &ctx; dsi.data = &ctx;
+    block_on = true; on_blocked = release_on = update_done = false;
+    waiters = 0; hardware_brightness = 100;
+    enables = disables = enable_error = scheduled = update_ret = 0;
+    fail_latest = scenario == 3;
+    assert(!pthread_create(&recover, NULL, recover_thread, &ctx));
+    pthread_mutex_lock(&event_lock);
+    while (!on_blocked) pthread_cond_wait(&event_cond, &event_lock);
+    pthread_mutex_unlock(&event_lock);
+    assert(!pthread_create(&update, NULL, update_thread, &bl));
+    pthread_mutex_lock(&event_lock);
+    while (!waiters && !update_done) pthread_cond_wait(&event_cond, &event_lock);
+    bool returned_early = update_done;
+    pthread_mutex_unlock(&event_lock);
+    if (scenario == 1) {
+        assert(!pthread_create(&stop, NULL, stop_thread, &ctx));
+        pthread_mutex_lock(&event_lock);
+        while (waiters < 2) pthread_cond_wait(&event_cond, &event_lock);
+        pthread_mutex_unlock(&event_lock);
+    } else if (scenario == 2) {
+        mutex_lock(&ctx.lock); ctx.enabled = false; mutex_unlock(&ctx.lock);
+    }
+    pthread_mutex_lock(&event_lock); release_on = true;
+    pthread_cond_broadcast(&event_cond); pthread_mutex_unlock(&event_lock);
+    assert(!pthread_join(recover, NULL)); assert(!pthread_join(update, NULL));
+    if (scenario == 1) assert(!pthread_join(stop, NULL));
+    if (returned_early || ctx.recovering) return 1;
+    if (scenario == 0 && (hardware_brightness != 200 || !ctx.powered || update_ret)) return 2;
+    if (scenario == 1 && (ctx.powered || ctx.enabled || update_ret != -ENODEV || disables != 2)) return 3;
+    if (scenario == 2) {
+        if (ctx.enabled || !ctx.powered || scheduled) return 4;
+        ams667uu01_unprepare(&ctx.panel);
+        if (ctx.powered || disables != 2) return 5;
+    }
+    if (scenario == 3 && (ctx.powered || ctx.enabled || disables != 2)) return 6;
+    pthread_mutex_destroy(&ctx.lock.mutex);
+    pthread_mutex_destroy(&ctx.recovery_done.mutex);
+    pthread_cond_destroy(&ctx.recovery_done.cond);
+    return 0;
+}
+int main(void)
+{
+    for (int scenario = 0; scenario < 4; scenario++) {
+        int ret = one_cycle(scenario);
+        if (ret) return ret;
+    }
+    /* Initial prepare failure never publishes power or enables ESD. */
+    struct mipi_dsi_device dsi = {0};
+    struct ams667uu01 ctx = {
+        .dsi = &dsi, .lock = { PTHREAD_MUTEX_INITIALIZER },
+        .recovery_done = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false }
+    };
+    ctx.panel.ctx = &ctx; enable_error = -EIO; block_on = false;
+    if (ams667uu01_prepare(&ctx.panel) != -EIO || ctx.powered) return 7;
+    return 0;
+}
+'''
+    run_c("Panel recovery caches latest brightness and serializes stop/blank/failure", shim + funcs + main)
+    # Reintroduce both halves of the original lost-update interleaving.
+    mutant = funcs.replace("\tams667uu01_esd_wait_locked(ctx);\n\tif (ctx->stopping) {",
+                           "\tif (ctx->stopping) {")
+    begin = mutant.index("\t/* A backlight request may have cached")
+    end = mutant.index("\tctx->powered = !ret;", begin)
+    mutant = mutant[:begin] + mutant[end:]
+    run_c("Panel original recovery lost-update race", shim + mutant + main, negative=True)
+
+
 if __name__ == "__main__":
     gpu_cleanup()
     gpu_regulators()
+    panel_recovery()
