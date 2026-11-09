@@ -32,19 +32,6 @@
 /* RRADC */
 #define ADC_RR_BATT_TEMP_LSB				0x288
 
-/* MEMIF block (base 0x400 on Gen3, 0x300 on Gen4/PM8150B) */
-#define MEMIF_BASE					0x300
-
-#define MEM_INTF_IMA_CFG					(MEMIF_BASE + 0x52)
-#define MEM_INTF_IMA_EXP_STS				(MEMIF_BASE + 0x55)
-#define MEM_INTF_IMA_HW_STS					(MEMIF_BASE + 0x56)
-#define MEM_INTF_IMA_ERR_STS				(MEMIF_BASE + 0x5f)
-#define MEM_INTF_WR_DATA0					(MEMIF_BASE + 0x63)
-#define MEM_INTF_RD_DATA0					(MEMIF_BASE + 0x67)
-#define MEM_INTF_ADDR_LSB					(MEMIF_BASE + 0x61)
-#define MEM_IF_DMA_STS						(MEMIF_BASE + 0x70)
-#define MEM_IF_DMA_CTL						(MEMIF_BASE + 0x71)
-
 struct qcom_fg_chip {
 	struct device *dev;
 	unsigned int base;
@@ -59,28 +46,6 @@ struct qcom_fg_chip {
 static int qcom_fg_read(struct qcom_fg_chip *chip, u8 *val, u16 addr, int len)
 {
 	return regmap_bulk_read(chip->regmap, chip->base + addr, val, len);
-}
-
-static int qcom_fg_write(struct qcom_fg_chip *chip, const u8 *val, u16 addr,
-			 int len)
-{
-	return regmap_bulk_write(chip->regmap, chip->base + addr, val, len);
-}
-
-static int qcom_fg_masked_write(struct qcom_fg_chip *chip, u16 addr, u8 mask,
-				u8 val)
-{
-	u8 reg;
-	int ret;
-
-	ret = qcom_fg_read(chip, &reg, addr, 1);
-	if (ret)
-		return ret;
-
-	reg &= ~mask;
-	reg |= val & mask;
-
-	return qcom_fg_write(chip, &reg, addr, 1);
 }
 
 static int qcom_fg_get_capacity(struct qcom_fg_chip *chip, int *val)
@@ -177,104 +142,6 @@ static int qcom_fg_get_voltage(struct qcom_fg_chip *chip, int *val)
 
 	temp = readval[1] << 8 | readval[0];
 	*val = div_u64((u64)temp * 122070, 1000);
-
-	return 0;
-}
-
-static int qcom_fg_iacs_clear_sequence(struct qcom_fg_chip *chip)
-{
-	u8 temp;
-	int ret;
-
-	/* clear the error */
-	ret = qcom_fg_masked_write(chip, MEM_INTF_IMA_CFG, BIT(2), BIT(2));
-	if (ret) {
-		dev_err(chip->dev, "failed to write IMA_CFG: %d\n", ret);
-		return ret;
-	}
-
-	temp = 0x4;
-	ret = qcom_fg_write(chip, &temp, MEM_INTF_ADDR_LSB + 1, 1);
-	if (ret) {
-		dev_err(chip->dev, "failed to write MEM_INTF_ADDR_MSB: %d\n",
-			ret);
-		goto clear_ima_bit;
-	}
-
-	temp = 0x0;
-	ret = qcom_fg_write(chip, &temp, MEM_INTF_WR_DATA0 + 3, 1);
-	if (ret) {
-		dev_err(chip->dev, "failed to write WR_DATA3: %d\n", ret);
-		goto clear_ima_bit;
-	}
-
-	ret = qcom_fg_read(chip, &temp, MEM_INTF_RD_DATA0 + 3, 1);
-	if (ret) {
-		dev_err(chip->dev, "failed to read RD_DATA3: %d\n", ret);
-		goto clear_ima_bit;
-	}
-
-	return qcom_fg_masked_write(chip, MEM_INTF_IMA_CFG, BIT(2), 0);
-
-clear_ima_bit:
-	/* Never leave the IMA error-clear bit asserted on a failed sequence. */
-	qcom_fg_masked_write(chip, MEM_INTF_IMA_CFG, BIT(2), 0);
-	return ret;
-}
-
-static int qcom_fg_clear_ima(struct qcom_fg_chip *chip, bool check_hw_sts)
-{
-	u8 err_sts, exp_sts, hw_sts;
-	bool run_err_clr_seq = false;
-	int ret;
-
-	ret = qcom_fg_read(chip, &err_sts, MEM_INTF_IMA_ERR_STS, 1);
-	if (ret) {
-		dev_err(chip->dev, "failed to read IMA_ERR_STS: %d\n", ret);
-		return ret;
-	}
-
-	ret = qcom_fg_read(chip, &exp_sts, MEM_INTF_IMA_EXP_STS, 1);
-	if (ret) {
-		dev_err(chip->dev, "failed to read IMA_EXP_STS: %d\n", ret);
-		return ret;
-	}
-
-	/* Keep the vendor diagnostic snapshot; ERR_STS is not an exception mask. */
-	dev_dbg(chip->dev, "IMA status: err=%02x exp=%02x\n", err_sts, exp_sts);
-
-	if (check_hw_sts) {
-		ret = qcom_fg_read(chip, &hw_sts, MEM_INTF_IMA_HW_STS, 1);
-		if (ret) {
-			dev_err(chip->dev, "failed to read IMA_HW_STS: %d\n",
-				ret);
-			return ret;
-		}
-		/*
-		 * The lower nibble should mirror the upper nibble before
-		 * software starts SRAM transactions.
-		 */
-		if ((hw_sts & 0x0f) != hw_sts >> 4) {
-			dev_dbg(chip->dev,
-				"IMA HW not in correct state, hw_sts=%x\n",
-				hw_sts);
-			run_err_clr_seq = true;
-		}
-	}
-
-	/* Every exception bit counts; BIT(2) is reserved on this hardware. */
-	if (exp_sts & ~BIT(2)) {
-		dev_dbg(chip->dev, "IMA exception bit set, exp_sts=%x\n",
-			exp_sts);
-		run_err_clr_seq = true;
-	}
-
-	if (run_err_clr_seq) {
-		ret = qcom_fg_iacs_clear_sequence(chip);
-		if (ret)
-			return ret;
-		return -EAGAIN;
-	}
 
 	return 0;
 }
@@ -413,8 +280,6 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	struct power_supply_config supply_config = {};
 	struct qcom_fg_chip *chip;
 	int irq;
-	u8 dma_status;
-	bool error_present;
 	int ret;
 
 	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
@@ -434,33 +299,10 @@ static int qcom_fg_probe(struct platform_device *pdev)
 				     "failed to read base address\n");
 
 	/*
-	 * Track FG_MEM_INT on IACS_READY instead of end-of-transaction so
-	 * the next SRAM transaction only starts once the hardware is
-	 * ready.
+	 * All samples below come from direct parameter/RRADC registers.
+	 * SRAM ownership, IMA recovery and DMA setup belong to SRAM clients;
+	 * this driver must not initialise or take over that interface.
 	 */
-	ret = qcom_fg_masked_write(chip, MEM_INTF_IMA_CFG, BIT(3), BIT(3));
-	if (ret)
-		return dev_err_probe(chip->dev, ret,
-				     "failed to configure IMA interrupt\n");
-
-	ret = qcom_fg_clear_ima(chip, true);
-	if (ret && ret != -EAGAIN)
-		return dev_err_probe(chip->dev, ret,
-				     "failed to clear IMA exception\n");
-
-	/* Check and clear any pending DMA errors */
-	ret = qcom_fg_read(chip, &dma_status, MEM_IF_DMA_STS, 1);
-	if (ret < 0)
-		return dev_err_probe(chip->dev, ret,
-				     "failed to read DMA status\n");
-
-	error_present = dma_status & (BIT(1) | BIT(2));
-	ret = qcom_fg_masked_write(chip, MEM_IF_DMA_CTL, BIT(0),
-				   error_present ? BIT(0) : 0);
-	if (ret < 0)
-		return dev_err_probe(chip->dev, ret,
-				     "failed to write DMA ctl\n");
-
 	supply_config.drv_data = chip;
 	supply_config.fwnode = dev_fwnode(&pdev->dev);
 
