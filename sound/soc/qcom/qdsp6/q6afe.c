@@ -1007,9 +1007,8 @@ static struct q6afe_port *q6afe_find_port(struct q6afe *afe, int token)
 
 	guard(spinlock_irqsave)(&afe->port_list_lock);
 	list_for_each_entry(p, &afe->port_list, node)
-		if (p->token == token) {
+		if (p->token == token && kref_get_unless_zero(&p->refcount)) {
 			ret = p;
-			kref_get(&p->refcount);
 			break;
 		}
 

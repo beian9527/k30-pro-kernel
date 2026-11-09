@@ -17,7 +17,7 @@ CC = os.environ.get("HOSTCC", "cc")
 
 def function(source, name):
     """Extract a complete C function, retaining its original definition/body."""
-    match = re.search(r"(?:^|\n)(?:static )?(?:inline )?(?:[\w*]+\s+)+" +
+    match = re.search(r"(?:^|\n)(?:static )?(?:inline )?(?:[\w*]+\s+)+(?:\*\s*)*" +
                       re.escape(name) + r"\([^;]*?\)\n\{", source)
     if not match:
         raise ValueError(f"function not found: {name}")
@@ -1243,6 +1243,123 @@ int main(void)
     run_c("AFE stale port ownership after transaction close", shim + structs + callback + transport + mutant + vote + unvote + main, negative=True)
 
 
+def afe_port_lifetime():
+    source = (ROOT / "sound/soc/qcom/qdsp6/q6afe.c").read_text()
+    kref = (ROOT / "include/linux/kref.h").read_text()
+    refs = "\n".join(function(kref, name) for name in
+                     ["kref_get", "kref_get_unless_zero", "kref_put"])
+    funcs = "\n".join(function(source, name) for name in
+                      ["q6afe_port_free", "q6afe_find_port", "q6afe_port_put"])
+    shim = COMMON + r'''
+#include <pthread.h>
+#include <stddef.h>
+#include <stdatomic.h>
+#define __must_check
+struct kref { atomic_uint refcount; };
+static void refcount_inc(atomic_uint *ref)
+{ atomic_fetch_add(ref, 1); }
+static int refcount_inc_not_zero(atomic_uint *ref)
+{
+    unsigned int value = atomic_load(ref);
+    while (value && !atomic_compare_exchange_weak(ref, &value, value + 1)) { }
+    return !!value;
+}
+static int refcount_dec_and_test(atomic_uint *ref)
+{ unsigned int value = atomic_fetch_sub(ref, 1); assert(value); return value == 1; }
+struct list_head { struct list_head *next, *prev; };
+typedef struct { pthread_mutex_t mutex; } spinlock_t;
+struct q6afe { struct list_head port_list; spinlock_t port_list_lock; };
+struct q6afe_port { int token; struct kref refcount; struct q6afe *afe;
+                    struct list_head node; void *scfg; };
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+static pthread_mutex_t gate_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gate_cond = PTHREAD_COND_INITIALIZER;
+static bool gate_lookup, lookup_locked, destructor_pending;
+static _Thread_local bool releasing;
+static int frees;
+struct held_guard { spinlock_t *lock; };
+static struct held_guard guard_acquire(spinlock_t *lock)
+{
+    if (releasing) {
+        /* Last kref_put already reached zero, before the destructor can unlink. */
+        pthread_mutex_lock(&gate_lock); destructor_pending = true;
+        pthread_cond_broadcast(&gate_cond); pthread_mutex_unlock(&gate_lock);
+    }
+    pthread_mutex_lock(&lock->mutex);
+    return (struct held_guard){lock};
+}
+static void guard_release(struct held_guard *guard)
+{ if (guard->lock) { pthread_mutex_unlock(&guard->lock->mutex); guard->lock = NULL; } }
+#define guard(name) struct held_guard __attribute__((cleanup(guard_release))) held = guard_acquire
+#define scoped_guard(name, lockptr) \
+    for (struct held_guard __attribute__((cleanup(guard_release))) held = guard_acquire(lockptr); \
+         held.lock; guard_release(&held))
+static void before_scan(void)
+{
+    if (!gate_lookup) return;
+    pthread_mutex_lock(&gate_lock); lookup_locked = true;
+    pthread_cond_broadcast(&gate_cond);
+    while (!destructor_pending) pthread_cond_wait(&gate_cond, &gate_lock);
+    pthread_mutex_unlock(&gate_lock);
+}
+#define list_for_each_entry(pos, head, member) \
+    for (before_scan(), pos = container_of((head)->next, __typeof__(*pos), member); \
+         &(pos)->member != (head); pos = container_of((pos)->member.next, __typeof__(*pos), member))
+static void list_del(struct list_head *node)
+{ node->next->prev = node->prev; node->prev->next = node->next; }
+static void kfree(void *ptr) { if (ptr) { frees++; free(ptr); } }
+'''
+    main = r'''
+static struct q6afe_port *make_port(struct q6afe *afe, int token)
+{
+    struct q6afe_port *port = calloc(1, sizeof(*port)); assert(port);
+    port->afe = afe; port->token = token; atomic_init(&port->refcount.refcount, 1);
+    struct list_head *head = &afe->port_list;
+    port->node.prev = head->prev; port->node.next = head;
+    head->prev->next = &port->node; head->prev = &port->node;
+    return port;
+}
+static void *last_put_thread(void *ptr)
+{
+    pthread_mutex_lock(&gate_lock);
+    while (!lookup_locked) pthread_cond_wait(&gate_cond, &gate_lock);
+    pthread_mutex_unlock(&gate_lock);
+    releasing = true; q6afe_port_put(ptr); return NULL;
+}
+int main(void)
+{
+    struct q6afe afe = { .port_list_lock.mutex = PTHREAD_MUTEX_INITIALIZER };
+    afe.port_list.next = afe.port_list.prev = &afe.port_list;
+    struct q6afe_port *live = make_port(&afe, 5);
+    if (q6afe_find_port(&afe, 4)) return 1;
+    struct q6afe_port *found = q6afe_find_port(&afe, 5);
+    if (found != live || atomic_load(&live->refcount.refcount) != 2) return 2;
+    q6afe_port_put(found); q6afe_port_put(live);
+    if (frees != 1 || afe.port_list.next != &afe.port_list) return 3;
+    for (int successor = 0; successor < 2; successor++) {
+        struct q6afe_port *dying = make_port(&afe, 7);
+        live = successor ? make_port(&afe, 7) : NULL;
+        gate_lookup = true; lookup_locked = destructor_pending = false;
+        pthread_t thread; assert(!pthread_create(&thread, NULL, last_put_thread, dying));
+        /* find holds port_list_lock while last put hits zero and waits to unlink. */
+        found = q6afe_find_port(&afe, 7);
+        assert(!pthread_join(thread, NULL)); gate_lookup = false;
+        if (found != live) return 4;
+        if (live) {
+            if (atomic_load(&live->refcount.refcount) != 2) return 5;
+            q6afe_port_put(found); q6afe_port_put(live);
+        }
+        if (afe.port_list.next != &afe.port_list) return 6;
+    }
+    return frees == 4 ? 0 : 7;
+}
+'''
+    run_c("AFE port lookup skips the zero-reference destructor window", shim + refs + funcs + main)
+    mutant = funcs.replace("kref_get_unless_zero(&p->refcount)",
+                           "(kref_get(&p->refcount), true)")
+    run_c("AFE old port lookup resurrects a retiring reference", shim + refs + mutant + main, negative=True)
+
+
 if __name__ == "__main__":
     gpu_cleanup()
     gpu_regulators()
@@ -1250,6 +1367,7 @@ if __name__ == "__main__":
     afe_clock_errors()
     afe_parts = afe_vote_protocol()
     afe_transaction_isolation(afe_parts)
+    afe_port_lifetime()
     va_clock_lifecycle()
     va_teardown_order()
     tfa_cache_contract()
