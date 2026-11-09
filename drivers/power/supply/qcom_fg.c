@@ -59,7 +59,6 @@ struct qcom_fg_chip {
 	struct power_supply *batt_psy;
 	struct power_supply *chg_psy;
 	struct notifier_block nb;
-	int status;
 	struct delayed_work status_changed_work;
 };
 
@@ -355,9 +354,10 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		 * Prefer the charger's view when we have one; otherwise
 		 * fall back to capacity/current-based detection.
 		 */
-		if (chip->chg_psy && chip->status != POWER_SUPPLY_STATUS_UNKNOWN) {
-			val->intval = chip->status;
-			break;
+		if (chip->chg_psy) {
+			ret = power_supply_get_property(chip->chg_psy, psp, val);
+			if (!ret && val->intval != POWER_SUPPLY_STATUS_UNKNOWN)
+				break;
 		}
 
 		ret = qcom_fg_get_capacity(chip, &temp);
@@ -441,30 +441,17 @@ static int qcom_fg_notifier_call(struct notifier_block *nb, unsigned long val,
 				 void *v)
 {
 	struct qcom_fg_chip *chip = container_of(nb, struct qcom_fg_chip, nb);
-	union power_supply_propval propval;
-	int ret;
 
-	if (v == chip->chg_psy) {
-		ret = power_supply_get_property(chip->chg_psy,
-						POWER_SUPPLY_PROP_STATUS,
-						&propval);
-		if (ret)
-			chip->status = POWER_SUPPLY_STATUS_UNKNOWN;
-		else
-			chip->status = propval.intval;
-
+	if (val == PSY_EVENT_PROP_CHANGED && v == chip->chg_psy) {
 		power_supply_changed(chip->batt_psy);
 
-		if (chip->status == POWER_SUPPLY_STATUS_UNKNOWN) {
-			/*
-			 * It can take a while for the current to settle;
-			 * re-evaluate later so the current-based status
-			 * detection is not missed.
-			 */
-			cancel_delayed_work_sync(&chip->status_changed_work);
-			schedule_delayed_work(&chip->status_changed_work,
-					      msecs_to_jiffies(1000));
-		}
+		/*
+		 * Query the charger when STATUS is read, not in the notifier.
+		 * A second notification lets current-based fallback settle after
+		 * a cable change without synchronously draining pending work.
+		 */
+		mod_delayed_work(system_wq, &chip->status_changed_work,
+				 msecs_to_jiffies(1000));
 	}
 
 	return NOTIFY_OK;
