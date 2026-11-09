@@ -762,11 +762,12 @@ static int smb_set_user_current_limit(struct smb_chip *chip, unsigned int val)
 	return 0;
 }
 
-static void smb_cancel_status_change_work(void *data)
+static void smb_disable_status_change_work(void *data)
 {
 	struct smb_chip *chip = data;
 
-	cancel_delayed_work_sync(&chip->status_change_work);
+	/* PSY sysfs is still live until the next devres action. */
+	disable_delayed_work_sync(&chip->status_change_work);
 }
 
 static void smb_status_change_work(struct work_struct *work)
@@ -1477,7 +1478,7 @@ static int smb_probe(struct platform_device *pdev)
 	 * Initialise the work before userspace can see the power supply.  This
 	 * is the only INIT_DELAYED_WORK() for it: devm_delayed_work_autocancel()
 	 * would initialise it a second time and drop a work item queued in
-	 * between, so only the cancel action is registered below.
+	 * between, so only the disable action is registered below.
 	 */
 	INIT_DELAYED_WORK(&chip->status_change_work, smb_status_change_work);
 
@@ -1488,12 +1489,11 @@ static int smb_probe(struct platform_device *pdev)
 				     "failed to register power supply\n");
 
 	/*
-	 * Register the cancel action after the power supply so that during
-	 * devres unwinding (LIFO), the delayed work is cancelled before chg_psy
-	 * is unregistered, preventing a use-after-free race.
+	 * Disable and drain work before unregistering the supply.  A mere
+	 * cancel would let a still-running sysfs writer queue it again.
 	 */
 	rc = devm_add_action_or_reset(chip->dev,
-				      smb_cancel_status_change_work, chip);
+				      smb_disable_status_change_work, chip);
 	if (rc)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to register status change work cleanup\n");
