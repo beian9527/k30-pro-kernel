@@ -326,22 +326,23 @@ static int qcom_pmic_typec_pdphy_pd_transmit(struct tcpc_dev *tcpc,
 static void qcom_pmic_typec_pdphy_pd_receive(struct pmic_typec_pdphy *pmic_typec_pdphy)
 {
 	struct device *dev = pmic_typec_pdphy->dev;
-	struct pd_message msg;
+	struct pd_message msg = {};
 	unsigned int size, rx_status;
 	unsigned long flags;
-	int ret;
+	int ret, ack_ret;
 
 	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
 
 	ret = regmap_read(pmic_typec_pdphy->regmap,
 			  pmic_typec_pdphy->base + USB_PDPHY_RX_SIZE_REG, &size);
 	if (ret)
-		goto done;
+		goto acknowledge;
 
 	/* Hardware requires +1 of the real read value to be passed */
 	if (size < 1 || size > sizeof(msg.payload) + 1) {
 		dev_dbg(dev, "pd_receive: invalid size %d\n", size);
-		goto done;
+		ret = -EMSGSIZE;
+		goto acknowledge;
 	}
 
 	size += 1;
@@ -350,19 +351,36 @@ static void qcom_pmic_typec_pdphy_pd_receive(struct pmic_typec_pdphy *pmic_typec
 			  &rx_status);
 
 	if (ret)
-		goto done;
+		goto acknowledge;
+
+	/* The frame filter only enables SOP; never mislabel another frame. */
+	if ((rx_status & RX_FRAME_TYPE) != TCPC_TX_SOP) {
+		ret = -EINVAL;
+		goto acknowledge;
+	}
 
 	ret = regmap_bulk_read(pmic_typec_pdphy->regmap,
 			       pmic_typec_pdphy->base + USB_PDPHY_RX_BUFFER_REG,
 			       (u8 *)&msg, size);
 	if (ret)
-		goto done;
+		goto acknowledge;
 
-	/* Return ownership of RX buffer to hardware */
-	ret = regmap_write(pmic_typec_pdphy->regmap,
-			   pmic_typec_pdphy->base + USB_PDPHY_RX_ACKNOWLEDGE_REG, 0);
+	if (size != sizeof(msg.header) +
+		    pd_header_cnt_le(msg.header) * sizeof(msg.payload[0])) {
+		ret = -EMSGSIZE;
+		goto acknowledge;
+	}
 
-done:
+acknowledge:
+	/* Return the buffer even when a frame is dropped or a read failed. */
+	ack_ret = regmap_write(pmic_typec_pdphy->regmap,
+			       pmic_typec_pdphy->base + USB_PDPHY_RX_ACKNOWLEDGE_REG, 0);
+	if (ack_ret)
+		dev_err_ratelimited(dev, "pd_receive: RX acknowledge failed: %d\n",
+				    ack_ret);
+	if (!ret)
+		ret = ack_ret;
+
 	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
 
 	if (!ret) {
