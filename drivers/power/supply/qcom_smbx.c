@@ -573,14 +573,9 @@ static int smb_get_current_now(struct smb_chip *chip, int *val)
 	if (rc < 0)
 		return rc;
 
-	/*
-	 * SMB2 has no type-C status block to tell whether a sink is attached,
-	 * so it always uses the no-sink factor (5.0 uA/uV).
-	 */
-	if (chip->gen == SMB2) {
-		*val = DIV_ROUND_CLOSEST(*val * 100, 20);
+	/* SMB2 RRADC USB_IN_I already reports processed current in uA. */
+	if (chip->gen == SMB2)
 		return 0;
-	}
 
 	rc = regmap_read(chip->regmap, chip->base + SMB5_TYPE_C_SRC_STATUS,
 			 &stat);
