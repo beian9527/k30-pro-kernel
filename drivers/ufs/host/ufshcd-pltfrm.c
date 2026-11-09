@@ -132,7 +132,13 @@ int ufshcd_populate_vreg(struct device *dev, const char *name,
 
 	snprintf(prop_name, MAX_PROP_SIZE, "%s-supply", name);
 	if (!phandle_exists(np, prop_name, 0)) {
-		dev_info(dev, "%s: Unable to find %s regulator, assuming enabled\n",
+		/*
+		 * Boards such as sm8250 keep the HBA rail always-on and leave
+		 * the supply out of the DT on purpose; that is a valid
+		 * configuration, not something worth an info-level message on
+		 * every boot.
+		 */
+		dev_dbg(dev, "%s: Unable to find %s regulator, assuming enabled\n",
 				__func__, prop_name);
 		goto out;
 	}
