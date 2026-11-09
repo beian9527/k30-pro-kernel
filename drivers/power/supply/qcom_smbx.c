@@ -251,8 +251,6 @@ struct smb_init_register {
  * @name:		The platform device name
  * @base:		Base address for smb registers
  * @regmap:		Register map
- * @batt_info:		Battery data from DT
- * @batt_info_fallback:	Local battery description used when DT has none
  * @gen:		Charger generation (SMB2 / SMB5)
  * @icl_step_ua:	ICL register step size in uA
  * @icl_max_ua:		Maximum programmable input current in uA
@@ -271,13 +269,6 @@ struct smb_chip {
 	const char *name;
 	unsigned int base;
 	struct regmap *regmap;
-	struct power_supply_battery_info *batt_info;
-	/*
-	 * Kept inside @smb_chip so the fallback lives exactly as long as the
-	 * chip and can never be freed under a running status_change_work.
-	 */
-	struct power_supply_battery_info batt_info_fallback;
-
 	enum smb_generation gen;
 	unsigned int icl_step_ua;
 	unsigned int icl_max_ua;
@@ -1385,10 +1376,11 @@ static int smb_probe(struct platform_device *pdev)
 	const struct smb_variant *variant;
 	struct power_supply_config supply_config = {};
 	struct power_supply_desc *desc;
+	struct power_supply_battery_info *batt_info;
 	struct smb_chip *chip;
 	unsigned int fast_charge_max_ua, jeita;
-	bool have_batt_info, have_cc;
-	int rc, irq, vmax;
+	int charge_max_ua = -EINVAL, vmax = -EINVAL;
+	int rc, irq;
 
 	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
 	if (!chip)
@@ -1493,57 +1485,24 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to register status change work cleanup\n");
 
-	rc = power_supply_get_battery_info(chip->chg_psy, &chip->batt_info);
+	/* Only probe consumes battery metadata; copy the two limits and free it. */
+	rc = power_supply_get_battery_info(chip->chg_psy, &batt_info);
 	if (rc) {
-		/*
-		 * Not every board describes its battery: the monitored-battery
-		 * reference may be absent, the referenced node may not be a
-		 * simple-battery, or the description may be incomplete.  The
-		 * charger is usable without it, so substitute a local
-		 * description instead of failing probe.  That description is
-		 * embedded in @smb_chip, so it is released with the driver
-		 * data and cannot go away under a running work item.
-		 */
+		if (rc != -ENODEV && rc != -ENOENT)
+			return dev_err_probe(chip->dev, rc,
+					     "failed to read battery info\n");
+
 		dev_warn(chip->dev,
-			 "no battery info (%d); using conservative defaults\n",
-			 rc);
-
-		chip->batt_info = &chip->batt_info_fallback;
-
-		/*
-		 * constant_charge_current_max_ua feeds the DCP/AICL current
-		 * limit in smb_status_change_work(); zero there would program a
-		 * 0 A limit, so start from the driver's own conservative DCP
-		 * current.
-		 */
-		chip->batt_info->constant_charge_current_max_ua = DCP_CURRENT_UA;
-
-		/*
-		 * Negative values mean "unknown" - the same sentinel that
-		 * power_supply_get_battery_info() leaves in a partial
-		 * description - so the float-voltage logic below keeps the
-		 * bootloader setting instead of programming 0 V.
-		 */
-		chip->batt_info->voltage_min_design_uv = -1;
-		chip->batt_info->voltage_max_design_uv = -1;
-		chip->batt_info->constant_charge_voltage_max_uv = -1;
+			 "no battery info; keeping bootloader charge limits\n");
+	} else {
+		charge_max_ua = batt_info->constant_charge_current_max_ua;
+		vmax = batt_info->constant_charge_voltage_max_uv;
+		if (vmax < 0)
+			vmax = batt_info->voltage_max_design_uv;
+		power_supply_put_battery_info(chip->chg_psy, batt_info);
 	}
 
-	have_batt_info = rc == 0;
-
-	/* Not every board describes a constant-charge current. */
-	have_cc = chip->batt_info->constant_charge_current_max_ua > 0;
-	if (!have_cc)
-		chip->batt_info->constant_charge_current_max_ua = DCP_CURRENT_UA;
-
-	/*
-	 * A board may describe only the charge voltage, or neither.  Keep the
-	 * bootloader's float voltage instead of failing probe for boards that
-	 * do not fill in voltage-max-design.
-	 */
-	vmax = chip->batt_info->constant_charge_voltage_max_uv;
-	if (vmax < 0)
-		vmax = chip->batt_info->voltage_max_design_uv;
+	/* A missing voltage limit leaves the bootloader's float voltage intact. */
 	if (vmax < 0) {
 		dev_warn(chip->dev,
 			 "no battery float voltage; keeping bootloader setting\n");
@@ -1600,15 +1559,15 @@ static int smb_probe(struct platform_device *pdev)
 
 	/*
 	 * Program a fast-charge cap only when the battery actually describes
-	 * one.  Without battery info (have_batt_info == false) the bootloader
+	 * one.  Without a valid pack limit the bootloader
 	 * setting is kept instead of inheriting lmi's 1.95 A or a made-up
 	 * default; the DCP limit is still applied later by
 	 * smb_status_change_work() once a charger is detected.
 	 */
-	if (have_cc && have_batt_info) {
+	if (charge_max_ua > 0) {
 		unsigned int fast_ua, max_ua;
 
-		max_ua = chip->batt_info->constant_charge_current_max_ua;
+		max_ua = charge_max_ua;
 		fast_ua = min(fast_charge_max_ua, max_ua);
 		fast_ua -= fast_ua % chip->icl_step_ua;
 		if (fast_ua >= chip->icl_step_ua) {
