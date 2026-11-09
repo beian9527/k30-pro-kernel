@@ -479,13 +479,30 @@ Priority: optional
 Provides: linux-image
 ${CONFLICTS:+Conflicts: $CONFLICTS
 Replaces: $CONFLICTS
-}Depends: kmod, initramfs-tools, lmi-device-support
+}Pre-Depends: lmi-device-support (>= 1.2.49-1)
+Depends: kmod, initramfs-tools
 Description: Linux kernel for Redmi K30 Pro (SM8250 / lmi)
  Standard mainline kernel binary (EFI stub), DTB, and module metadata
  for Xiaomi Redmi K30 Pro / POCO F2 Pro.
 EOF
 
-# 5. Generate Debian maintainer scripts (postinst and postrm)
+# 5. Preserve the outgoing ABI's complete modules before dpkg removes them.
+# The initial pre-69 transition installs/configures support first; later image
+# packages enforce the helper's availability through Pre-Depends.
+cat > "${PKG_DIR}/DEBIAN/prerm" <<'EOF'
+#!/bin/sh
+set -e
+case "$1" in
+    remove|upgrade)
+        /usr/libexec/lmi-kernel-rollback capture "@KERNELRELEASE@"
+        ;;
+esac
+exit 0
+EOF
+sed -i "s|@KERNELRELEASE@|${KERNELRELEASE}|g" "${PKG_DIR}/DEBIAN/prerm"
+chmod 0755 "${PKG_DIR}/DEBIAN/prerm"
+
+# 6. Generate Debian maintainer scripts (postinst and postrm)
 cat > "${PKG_DIR}/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
