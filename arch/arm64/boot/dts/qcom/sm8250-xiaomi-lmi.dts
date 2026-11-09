@@ -539,17 +539,12 @@
 
 &mdss_dsi0 {
 	/*
-	 * sm8250.dtsi assigns BYTE0/PCLK0 to the DSI PHY PLLs at probe time, but
-	 * those PLLs are still off then; the DSI host reparents the source
-	 * clocks itself once the PHY is enabled
-	 * (dsi_link_clk_set_rate_6g_v2_9(): "DSI PHY PLLs have to be enabled to
-	 * allow reparenting to them, so cannot use assigned-clock-parents").
-	 * Delete the inherited pair here instead of patching the shared SoC
-	 * dtsi, so the other SM8250 boards keep the upstream description.
+	 * Keep the inherited BYTE0/PCLK0 parent assignments: this controller
+	 * uses dsi_link_clk_set_rate_6g(), which programs rates on the current
+	 * parents rather than reparenting them.  Do not depend on ABL's mux
+	 * state.  DISPCC keeps CLK_OPS_PARENT_ENABLE off, so setting these muxes
+	 * before the DSI clocks are prepared does not power-cycle the PHY PLL.
 	 */
-	/delete-property/ assigned-clocks;
-	/delete-property/ assigned-clock-parents;
-
 	vdda-supply = <&vreg_l9a_1p2>;
 	/* refgen-supply is already inherited from the sm8250.dtsi mdss_dsi0 node. */
 	status = "okay";
