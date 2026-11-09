@@ -199,7 +199,8 @@ qcom_pmic_typec_pdphy_pd_transmit_signal(struct pmic_typec_pdphy *pmic_typec_pdp
 	else
 		val |= TX_CONTROL_RETRY_COUNT(3);
 
-	if (type == TCPC_TX_CABLE_RESET || type == TCPC_TX_HARD_RESET)
+	/* Signal frame type 0 is Hard Reset, type 1 is Cable Reset. */
+	if (type == TCPC_TX_CABLE_RESET)
 		val |= TX_CONTROL_FRAME_TYPE(1);
 
 	ret = regmap_write(pmic_typec_pdphy->regmap,
