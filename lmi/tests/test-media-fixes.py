@@ -393,6 +393,147 @@ int main(void)
     run_c("AFE unsupported status success exemption", shim + mutant + main, negative=True)
 
 
+def afe_service_readiness():
+    core_source = (ROOT / "sound/soc/qcom/qdsp6/q6core.c").read_text()
+    afe_source = (ROOT / "sound/soc/qcom/qdsp6/q6afe.c").read_text()
+    structs = "\n".join(re.search(r"struct " + name + r" \{.*?\}(?: __packed)?;",
+                                  core_source, re.S).group() for name in
+                        ["avcs_svc_info", "avcs_cmdrsp_get_version", "avcs_svc_api_info",
+                         "avcs_cmdrsp_get_fwk_version", "q6core"])
+    definitions = "\n".join(re.findall(r"^#define (?:AVCS_\w+|\w*READY_TIMEOUT_MS)\s+.*$",
+                                        core_source, re.M))
+    callback = function(core_source, "q6core_callback")
+    query = function(core_source, "__q6core_is_adsp_ready")
+    ready = function(core_source, "q6core_is_adsp_ready")
+    probe = function(afe_source, "q6afe_probe")
+    shim = COMMON + r'''
+#define __packed __attribute__((packed))
+#define GFP_ATOMIC 0
+#define GFP_KERNEL 0
+#define EPROBE_DEFER 517
+#define ADSP_EUNSUPPORTED 3
+#define APR_BASIC_RSP_RESULT 0x110e8
+#define APR_MSG_TYPE_SEQ_CMD 0
+#define APR_PKT_VER 0
+#define APR_HDR_LEN(value) (value)
+#define APR_HDR_FIELD(type, len, ver) (len)
+#define msecs_to_jiffies(value) (value)
+#define time_after(left, right) ((long)((right) - (left)) < 0)
+#define struct_size(ptr, member, count) (sizeof(*(ptr)) + sizeof((ptr)->member[0]) * (count))
+#define dev_err(...) ((void)0)
+#define dev_err_probe(dev, error, ...) (error)
+typedef int wait_queue_head_t;
+struct mutex { bool held; };
+struct device { void *data; };
+struct apr_device { struct device dev; unsigned int svc_id; };
+struct apr_hdr { uint32_t hdr_field, pkt_size, src_port, dest_port, token, opcode; };
+struct apr_pkt { struct apr_hdr hdr; };
+struct apr_resp_pkt { struct apr_hdr hdr; void *payload; unsigned int payload_size; };
+struct aprv2_ibasic_rsp_result_t { uint32_t opcode, status; };
+#define APR_HDR_SIZE sizeof(struct apr_hdr)
+static unsigned long jiffies;
+static int mode, queries, callbacks, allocations, versions, populations;
+static void mutex_lock(struct mutex *lock) { assert(!lock->held); lock->held = true; }
+static void mutex_unlock(struct mutex *lock) { assert(lock->held); lock->held = false; }
+static void wake_up(wait_queue_head_t *wait) { callbacks++; }
+static void *dev_get_drvdata(struct device *dev) { return dev->data; }
+static void *kmemdup(const void *data, size_t size, int flags)
+{ void *copy = malloc(size); if (copy) memcpy(copy, data, size); return copy; }
+static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt);
+#define wait_event_timeout(wait, condition, timeout) ((void)&(wait), (void)(timeout), (condition) ? 1 : 0)
+'''
+    send = r'''
+static struct q6core *g_core;
+static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
+{
+    struct q6core *core = apr->dev.data;
+    assert(core->lock.held && !core->resp_received && !core->avcs_state);
+    assert(core->get_state_supported);
+    assert(!pkt->hdr.src_port && !pkt->hdr.dest_port && !pkt->hdr.token);
+    assert(pkt->hdr.opcode == AVCS_CMD_ADSP_EVENT_GET_STATE);
+    queries++;
+    jiffies += Q6_READY_TIMEOUT_MS;
+    if (mode == 6) return -ENOTCONN;
+    if (mode == 2 || (mode == 1 && queries < 4)) return 0;
+    uint32_t state = mode == 3 ? 0 : 1;
+    struct aprv2_ibasic_rsp_result_t basic = {
+        .opcode = AVCS_CMD_ADSP_EVENT_GET_STATE,
+        .status = mode == 4 ? ADSP_EUNSUPPORTED : mode == 5 ? 0x16 : 0
+    };
+    struct apr_resp_pkt response = {
+        .hdr.opcode = AVCS_CMDRSP_ADSP_EVENT_GET_STATE,
+        .payload = &state, .payload_size = sizeof(state)
+    };
+    if (mode == 4 || mode == 5 || mode == 9 || mode == 10) {
+        response.hdr.opcode = APR_BASIC_RSP_RESULT;
+        response.payload = &basic;
+        response.payload_size = mode == 10 ? sizeof(basic) - 1 : sizeof(basic);
+    }
+    if (mode == 7) response.payload_size = sizeof(state) - 1;
+    if (mode == 8) response.payload = NULL;
+    int result = q6core_callback(apr, &response);
+    assert(result == ((mode == 7 || mode == 8 || mode == 10) ? -EPROTO : 0));
+    return 0;
+}
+struct q6afe {
+    int ainfo, wait, port_list, port_list_lock, response_lock;
+    struct apr_device *apr;
+    struct device *dev;
+    struct mutex lock;
+};
+static void *devm_kzalloc(struct device *dev, size_t size, int flags)
+{ allocations++; return calloc(1, size); }
+static void q6core_get_svc_api_info(unsigned int id, int *info) { versions++; }
+static void mutex_init(struct mutex *lock) { lock->held = false; }
+static void spin_lock_init(int *lock) { *lock = 0; }
+static void init_waitqueue_head(int *wait) { *wait = 0; }
+#define INIT_LIST_HEAD(head) (*(head) = 0)
+static void dev_set_drvdata(struct device *dev, void *data) { dev->data = data; }
+static int devm_of_platform_populate(struct device *dev) { populations++; return 0; }
+'''
+    main = r'''
+int main(void)
+{
+    static struct apr_device afe_apr, core_apr;
+    static struct q6core core;
+    core.adev = &core_apr;
+    core_apr.dev.data = &core;
+    assert(q6afe_probe(&afe_apr) == -EPROBE_DEFER);
+    assert(!queries && !allocations && !versions && !populations);
+    g_core = &core;
+    for (mode = 0; mode <= 10; mode++) {
+        bool expected = mode == 0 || mode == 1 || mode == 4;
+        core.avcs_state = 1;
+        core.resp_received = true;
+        core.get_state_supported = false;
+        queries = callbacks = allocations = versions = populations = 0;
+        int result = q6afe_probe(&afe_apr);
+        if (result != (expected ? 0 : -EPROBE_DEFER)) return 1;
+        if (allocations != expected || versions != expected || populations != expected) return 2;
+        if (queries != (mode == 1 ? 4 : expected ? 1 : 30)) return 3;
+        assert(!core.lock.held);
+        if (expected) free(afe_apr.dev.data);
+    }
+    return 0;
+}
+'''
+    prefix = '\n'.join([shim, definitions, structs, callback, send])
+    run_c("AFE waits for AVCS static services before publishing clocks/DAIs",
+          prefix + query + ready + probe + main)
+    mutant = re.sub(r'\n\tif \(!q6core_is_adsp_ready\(\)\).*?;\n', '', probe, flags=re.S)
+    assert mutant != probe
+    run_c("AFE old PDR-UP-only startup races the unregistered DSP service",
+          prefix + query + ready + mutant + main, negative=True)
+    mutant = query.replace('if (rc <= 0 || !core->resp_received)\n\t\treturn false;',
+                           'if (rc <= 0 || !core->resp_received)\n\t\treturn true;')
+    assert mutant != query
+    run_c("Q6CORE timeout is not evidence of unsupported readiness",
+          prefix + mutant + ready + probe + main, negative=True)
+    mutant = query.replace('\tcore->avcs_state = 0;\n', '')
+    run_c("Q6CORE rejects stale ready state from an earlier transaction",
+          prefix + mutant + ready + probe + main, negative=True)
+
+
 def afe_vote_protocol():
     source = (ROOT / "sound/soc/qcom/qdsp6/q6afe.c").read_text()
     structs = "\n".join(re.search(r"struct " + name + r" \{.*?\} __packed;", source, re.S).group()
@@ -483,8 +624,8 @@ static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
     assert(pkt->hdr.token > AFE_CLK_TOKEN);
     const struct afe_cmd_remote_lpass_core_hw_vote_request *request = (void *)pkt + APR_HDR_SIZE;
     assert(request->hw_block_id == 2 && !strcmp(request->client_name, "client"));
-    if (mode == 1 || mode == 2 || mode == 3 || mode == 7) {
-        basic.status = mode == 1 ? 3 : 0;
+    if (mode == 1 || mode == 2 || mode == 3 || mode == 7 || mode == 9) {
+        basic.status = mode == 9 ? 0x16 : mode == 1 ? 3 : 0;
         response.hdr.opcode = APR_BASIC_RSP_RESULT;
         response.payload = &basic;
         response.payload_size = mode == 7 ? 7 : sizeof(basic);
@@ -514,7 +655,7 @@ int main(void)
     struct device child = { .parent = &apr.dev };
     apr.dev.data = &afe;
     int errors[] = { 0, -EINVAL, 0, -ETIMEDOUT, -ETIMEDOUT,
-                     -ENOTCONN, -EPROTO, -ETIMEDOUT, -ETIMEDOUT };
+                     -ENOTCONN, -EPROTO, -ETIMEDOUT, -ETIMEDOUT, -EINVAL };
     for (mode = 0; mode < (int)ARRAY_SIZE(errors); mode++) {
         u32 handle = 0xdeadbeef;
         wakes = sends = callback_ret = 0;
@@ -1429,6 +1570,7 @@ if __name__ == "__main__":
     gpu_regulators()
     panel_recovery()
     afe_clock_errors()
+    afe_service_readiness()
     afe_parts = afe_vote_protocol()
     afe_transaction_isolation(afe_parts)
     afe_port_lifetime()

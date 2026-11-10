@@ -76,6 +76,8 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
 	result = data->payload;
 	switch (hdr->opcode) {
 	case APR_BASIC_RSP_RESULT:{
+		if (!data->payload || data->payload_size < sizeof(*result))
+			return -EPROTO;
 		result = data->payload;
 		switch (result->opcode) {
 		case AVCS_GET_VERSIONS:
@@ -131,6 +133,8 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
 		break;
 	}
 	case AVCS_CMDRSP_ADSP_EVENT_GET_STATE:
+		if (!data->payload || data->payload_size < sizeof(core->avcs_state))
+			return -EPROTO;
 		core->get_state_supported = true;
 		core->avcs_state = result->opcode;
 
@@ -206,10 +210,12 @@ static int q6core_get_svc_versions(struct q6core *core)
 static bool __q6core_is_adsp_ready(struct q6core *core)
 {
 	struct apr_device *adev = core->adev;
-	struct apr_pkt pkt;
+	struct apr_pkt pkt = {};
 	int rc;
 
-	core->get_state_supported = false;
+	core->get_state_supported = true;
+	core->avcs_state = 0;
+	core->resp_received = false;
 
 	pkt.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
 				      APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
@@ -222,18 +228,11 @@ static bool __q6core_is_adsp_ready(struct q6core *core)
 
 	rc = wait_event_timeout(core->wait, (core->resp_received),
 				msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
-	if (rc > 0 && core->resp_received) {
-		core->resp_received = false;
+	if (rc <= 0 || !core->resp_received)
+		return false;
+	core->resp_received = false;
 
-		if (core->avcs_state)
-			return true;
-	}
-
-	/* assume that the adsp is up if we not support this command */
-	if (!core->get_state_supported)
-		return true;
-
-	return false;
+	return !core->get_state_supported || core->avcs_state;
 }
 
 /**

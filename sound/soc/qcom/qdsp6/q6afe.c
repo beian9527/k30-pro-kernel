@@ -2034,6 +2034,10 @@ static int q6afe_probe(struct apr_device *adev)
 	struct q6afe *afe;
 	struct device *dev = &adev->dev;
 
+	if (!q6core_is_adsp_ready())
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     "ADSP static services are not ready\n");
+
 	afe = devm_kzalloc(dev, sizeof(*afe), GFP_KERNEL);
 	if (!afe)
 		return -ENOMEM;
