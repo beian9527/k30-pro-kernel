@@ -1168,8 +1168,7 @@ out:
 }
 
 static int q6afe_set_param(struct q6afe *afe, struct q6afe_port *port,
-			   void *data, int param_id, int module_id, int psize,
-			   int token)
+			   void *data, int param_id, int module_id, int psize)
 {
 	struct afe_svc_cmd_set_param *param;
 	struct afe_port_param_data_v2 *pdata;
@@ -1193,7 +1192,6 @@ static int q6afe_set_param(struct q6afe *afe, struct q6afe_port *port,
 	pkt->hdr.pkt_size = pkt_size;
 	pkt->hdr.src_port = 0;
 	pkt->hdr.dest_port = 0;
-	pkt->hdr.token = token;
 	pkt->hdr.opcode = AFE_SVC_CMD_SET_PARAM;
 
 	param->payload_size = sizeof(*pdata) + psize;
@@ -1219,7 +1217,7 @@ static int q6afe_port_set_param(struct q6afe_port *port, void *data,
 				int param_id, int module_id, int psize)
 {
 	return q6afe_set_param(port->afe, port, data, param_id, module_id,
-			       psize, port->token);
+			       psize);
 }
 
 static int q6afe_port_set_param_v2(struct q6afe_port *port, void *data,
@@ -1309,7 +1307,7 @@ int q6afe_set_lpass_clock(struct device *dev, int clk_id, int attri,
 	cset.enable = !!freq;
 
 	ret = q6afe_set_param(afe, NULL, &cset, AFE_PARAM_ID_CLOCK_SET,
-			      AFE_MODULE_CLOCK_SET, sizeof(cset), AFE_CLK_TOKEN);
+			      AFE_MODULE_CLOCK_SET, sizeof(cset));
 	if (ret)
 		dev_err(afe->dev, "AFE set lpass clock (0x%x) failed %d\n",
 			clk_id, ret);

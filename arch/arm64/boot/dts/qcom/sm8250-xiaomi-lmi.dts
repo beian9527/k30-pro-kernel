@@ -28,18 +28,14 @@
  */
 /delete-node/ &slpi;
 /delete-node/ &slpi_mem;
+/delete-node/ &xbl_aop_mem;
+/delete-node/ &adsp_mem;
+/delete-node/ &spss_mem;
+/delete-node/ &cdsp_secure_heap;
 
 /* The SLPI SMP2P control edge has no users after removing the remoteproc. */
 &{/smp2p-slpi} {
 	status = "disabled";
-};
-
-/*
- * Reserve one extra MiB in front of xbl_aop (the tail of hyp_mem); only
- * the reg differs, the inherited node name is kept as-is.
- */
-&xbl_aop_mem {
-	reg = <0x0 0x80600000 0x0 0x00260000>;
 };
 
 / {
@@ -393,22 +389,30 @@
 	};
 };
 
-&adsp_mem {
-	reg = <0x0 0x8bb00000 0x0 0x02500000>;
-};
-
-&spss_mem {
-	reg = <0x0 0x8e000000 0x0 0x00100000>;
-};
-
-&cdsp_secure_heap {
-	reg = <0x0 0x8e100000 0x0 0x04600000>;
-};
-
 &{/reserved-memory} {
+	xbl_aop_mem: memory@80600000 {
+		reg = <0x0 0x80600000 0x0 0x00260000>;
+		no-map;
+	};
+
 	reserved_xbl_uefi_log: memory@80880000 {
 		no-map;
 		reg = <0x0 0x80880000 0x0 0x00014000>;
+	};
+
+	adsp_mem: memory@8bb00000 {
+		reg = <0x0 0x8bb00000 0x0 0x02500000>;
+		no-map;
+	};
+
+	spss_mem: memory@8e000000 {
+		reg = <0x0 0x8e000000 0x0 0x00100000>;
+		no-map;
+	};
+
+	cdsp_secure_heap: memory@8e100000 {
+		reg = <0x0 0x8e100000 0x0 0x04600000>;
+		no-map;
 	};
 
 	cont_splash_memory: memory@9c000000 {

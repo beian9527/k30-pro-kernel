@@ -28,6 +28,8 @@ properties:
   reg:
     maxItems: 1
 
+  rotation: true
+
   vddio-supply:
     description: I/O and logic voltage supply
 
@@ -66,6 +68,7 @@ examples:
             panel@0 {
                     compatible = "xiaomi,lmi-ams667uu01";
                     reg = <0>;
+                    rotation = <0>;
 
                     vddio-supply = <&vreg_l14a_1p8>;
                     vci-supply = <&vreg_l10c_3p0>;

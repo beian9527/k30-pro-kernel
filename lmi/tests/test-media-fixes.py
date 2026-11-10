@@ -354,7 +354,6 @@ def afe_clock_errors():
 #define AFE_API_VERSION_CLOCK_SET 1
 #define AFE_PARAM_ID_CLOCK_SET 0x10290
 #define AFE_MODULE_CLOCK_SET 0x1028f
-#define AFE_CLK_TOKEN 1024
 #define dev_err(...) ((void)0)
 struct device { struct device *parent; void *data; };
 struct q6afe { unsigned int status; };
@@ -364,10 +363,10 @@ static struct afe_clk_set sent;
 static int response, calls;
 static void *dev_get_drvdata(struct device *dev) { return dev->data; }
 static int q6afe_set_param(struct q6afe *afe, void *port, void *data,
-                          int param_id, int module_id, int psize, int token)
+                          int param_id, int module_id, int psize)
 {
     assert(param_id == AFE_PARAM_ID_CLOCK_SET && module_id == AFE_MODULE_CLOCK_SET);
-    assert(psize == sizeof(sent) && token == AFE_CLK_TOKEN && !port);
+    assert(psize == sizeof(sent) && !port);
     sent = *(struct afe_clk_set *)data; calls++; return response;
 }
 '''
