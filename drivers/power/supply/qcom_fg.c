@@ -260,7 +260,7 @@ static int qcom_fg_notifier_call(struct notifier_block *nb, unsigned long val,
 		 * A second notification lets current-based fallback settle after
 		 * a cable change without synchronously draining pending work.
 		 */
-		mod_delayed_work(system_wq, &chip->status_changed_work,
+		mod_delayed_work(system_percpu_wq, &chip->status_changed_work,
 				 msecs_to_jiffies(1000));
 	}
 
