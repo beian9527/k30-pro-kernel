@@ -69,10 +69,12 @@
 #define QCA_LAST_SEQUENCE_NUM		0xFFFF
 #define QCA_CRASHBYTE_PACKET_LEN	1096
 #define QCA_MEMDUMP_BYTE		0xFB
+#define QCA_SET_BAUDRATE_OP	0xfc48
 
 enum qca_flags {
 	QCA_IBS_DISABLED,
 	QCA_DROP_VENDOR_EVENT,
+	QCA_DROP_BAUDRATE_EVENT,
 	QCA_SUSPENDING,
 	QCA_MEMDUMP_COLLECTION,
 	QCA_HW_ERROR_EVENT,
@@ -1219,10 +1221,32 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct hci_uart *hu = hci_get_drvdata(hdev);
 	struct qca_data *qca = hu->priv;
+	struct hci_event_hdr *hdr = (void *)skb->data;
+
+	/* The baudrate request is sent directly through the transport queue.
+	 * Its completion must not complete an unrelated queued HCI command.
+	 */
+	if (hdr->evt == HCI_EV_CMD_COMPLETE &&
+	    hdr->plen == sizeof(struct hci_ev_cmd_complete) + 1 &&
+	    skb->len == HCI_EVENT_HDR_SIZE +
+			sizeof(struct hci_ev_cmd_complete) + 1) {
+		struct hci_ev_cmd_complete *ev = (void *)(skb->data +
+							HCI_EVENT_HDR_SIZE);
+
+		/* The QCA6390 ROM can acknowledge the raw request with
+		 * Unknown HCI Command; subsequent firmware setup verifies
+		 * communication at the new speed. Preserve other errors.
+		 */
+		if (le16_to_cpu(ev->opcode) == QCA_SET_BAUDRATE_OP &&
+		    (!skb->data[skb->len - 1] ||
+		     skb->data[skb->len - 1] == 0x01) &&
+		    test_and_clear_bit(QCA_DROP_BAUDRATE_EVENT, &qca->flags)) {
+			kfree_skb(skb);
+			return 0;
+		}
+	}
 
 	if (test_bit(QCA_DROP_VENDOR_EVENT, &qca->flags)) {
-		struct hci_event_hdr *hdr = (void *)skb->data;
-
 		/* For the WCN3990 the vendor command for a baudrate change
 		 * isn't sent as synchronous HCI command, because the
 		 * controller sends the corresponding vendor event with the
@@ -1528,6 +1552,10 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 		}
 
 		switch (soc_type) {
+		case QCA_QCA6390:
+			set_bit(QCA_DROP_BAUDRATE_EVENT, &qca->flags);
+			break;
+
 		case QCA_WCN3990:
 			reinit_completion(&qca->drop_ev_comp);
 			set_bit(QCA_DROP_VENDOR_EVENT, &qca->flags);
@@ -1540,8 +1568,10 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 		qca_baudrate = qca_get_baudrate_value(speed);
 		bt_dev_dbg(hu->hdev, "Set UART speed to %d", speed);
 		ret = qca_set_baudrate(hu->hdev, qca_baudrate);
-		if (ret)
+		if (ret) {
+			clear_bit(QCA_DROP_BAUDRATE_EVENT, &qca->flags);
 			goto error;
+		}
 
 		host_set_baudrate(hu, speed);
 
@@ -2062,6 +2092,7 @@ retry:
 	}
 
 out:
+	clear_bit(QCA_DROP_BAUDRATE_EVENT, &qca->flags);
 	if (ret) {
 		qca_power_off(hu);
 
