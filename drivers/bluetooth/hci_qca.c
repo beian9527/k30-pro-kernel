@@ -1507,10 +1507,11 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 		if (!speed)
 			return 0;
 
-		/* Disable flow control for wcn3990 to deassert RTS while
+		/* Disable flow control to deassert RTS while
 		 * changing the baudrate of chip and host.
 		 */
 		switch (soc_type) {
+		case QCA_QCA6390:
 		case QCA_WCN3950:
 		case QCA_WCN3988:
 		case QCA_WCN3990:
@@ -1546,6 +1547,7 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 
 error:
 		switch (soc_type) {
+		case QCA_QCA6390:
 		case QCA_WCN3950:
 		case QCA_WCN3988:
 		case QCA_WCN3990:
