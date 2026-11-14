@@ -245,6 +245,28 @@ static void fcc_cases(void)
     dev.property_error = 0; map.write_fault = FAST_CHARGE_CURRENT_CFG;
     assert(smb_set_fast_charge_current(&chip, 3000000) == -EIO);
 }
+static void float_voltage_cases(void)
+{
+    /* Hardware selector endpoints from the 7.3.4 stable SMB2 fix. */
+    reset(&pmi8998_variant);
+    assert(smb_set_float_voltage(&chip, 3487500) == 0);
+    assert(map.regs[FLOAT_VOLTAGE_CFG] == 0);
+    assert(smb_check_charge_config(&chip) == 0);
+    assert(smb_set_float_voltage(&chip, 4920000) == 0);
+    assert(map.regs[FLOAT_VOLTAGE_CFG] == 191);
+    assert(smb_check_charge_config(&chip) == 0);
+    map.regs[FLOAT_VOLTAGE_CFG] = 192;
+    assert(smb_check_charge_config(&chip) == -EINVAL);
+    reset(&pm8150b_variant);
+    assert(smb_set_float_voltage(&chip, 3600000) == 0);
+    assert(map.regs[FLOAT_VOLTAGE_CFG] == 0);
+    assert(smb_set_float_voltage(&chip, 4790000) == 0);
+    assert(map.regs[FLOAT_VOLTAGE_CFG] == 119);
+    assert(smb_set_float_voltage(&chip, 4790001) == -EINVAL);
+    assert(map.regs[FLOAT_VOLTAGE_CFG] == 119);
+    map.write_fault = FLOAT_VOLTAGE_CFG;
+    assert(smb_set_float_voltage(&chip, 4200000) == -EIO);
+}
 static void protection_cases(void)
 {
     const struct smb_variant *variants[] = { &pmi8998_variant, &pm8150b_variant };
@@ -393,6 +415,7 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     if (!strcmp(argv[1], "fcc")) fcc_cases();
+    else if (!strcmp(argv[1], "float-voltage")) float_voltage_cases();
     else if (!strcmp(argv[1], "protection")) protection_cases();
     else if (!strcmp(argv[1], "budget")) budget_cases();
     else if (!strcmp(argv[1], "apsd")) apsd_cases();
@@ -431,7 +454,7 @@ class PowerFixes(unittest.TestCase):
             pieces.append(declaration(source, "static const struct smb_init_register " + name))
         for name in ("pmi8998", "pm660", "pm8150b", "pm7250b"):
             pieces.append(declaration(source, "static const struct smb_variant " + name))
-        for name in ("smb_init_hw", "smb_set_fast_charge_current", "smb_check_charge_config",
+        for name in ("smb_init_hw", "smb_set_float_voltage", "smb_set_fast_charge_current", "smb_check_charge_config",
                      "smb_disable_charging"):
             pieces.append(function(source, name))
         pieces.append(function((ROOT / "drivers/power/supply/qcom_fg.c").read_text(),
@@ -451,6 +474,9 @@ class PowerFixes(unittest.TestCase):
 
     def test_fcc_bounds_and_missing_metadata(self):
         self.run_case("fcc")
+
+    def test_float_voltage_selectors_and_bounds(self):
+        self.run_case("float-voltage")
 
     def test_required_protection_and_read_failures(self):
         self.run_case("protection")

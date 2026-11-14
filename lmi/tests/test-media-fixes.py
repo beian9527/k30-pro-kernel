@@ -167,184 +167,199 @@ int main(void)
 
 def panel_recovery():
     source = (ROOT / "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c").read_text()
-    names = ["ams667uu01_power_on", "ams667uu01_power_off", "ams667uu01_esd_active",
-             "ams667uu01_esd_wait_locked", "ams667uu01_esd_recover",
-             "ams667uu01_prepare", "ams667uu01_unprepare", "ams667uu01_stop",
-             "ams667uu01_bl_update"]
+    names = ["ams667uu01_disable_supplies", "ams667uu01_power_on",
+             "ams667uu01_power_off", "ams667uu01_esd_active",
+             "ams667uu01_esd_recover", "ams667uu01_prepare",
+             "ams667uu01_enable", "ams667uu01_disable", "ams667uu01_unprepare",
+             "ams667uu01_stop", "ams667uu01_bl_update"]
     funcs = "\n".join(function(source, n) for n in names)
     shim = COMMON + r'''
 #include <pthread.h>
 #include <stddef.h>
 typedef uint16_t u16;
+#define BIT(n) (1UL << (n))
 #define container_of(p, type, member) ((type *)((char *)(p) - offsetof(type, member)))
 #define AMS667UU01_ESD_MAX_RECOVERIES 3
+#define AMS667UU01_ESD_ARM_RETRY_DELAY 10
 #define AMS667UU01_NUM_SUPPLIES 2
+#define DRM_MODE_LINK_STATUS_BAD 1
 #define usleep_range(...) ((void)0)
 #define dev_err(...) ((void)0)
-#define dev_dbg(...) ((void)0)
-#define dev_err_ratelimited(...) ((void)0)
+#define dev_warn(...) ((void)0)
 struct work_struct { int dummy; };
+struct delayed_work { struct work_struct work; bool queued; };
+#define to_delayed_work(p) container_of(p, struct delayed_work, work)
 struct mutex { pthread_mutex_t mutex; };
-struct completion { pthread_mutex_t mutex; pthread_cond_t cond; bool done; };
 struct mipi_dsi_device { int dev; void *data; };
 struct drm_panel { void *ctx; };
 struct backlight_device { void *data; u16 brightness; };
+struct regulator_bulk_data { int *consumer; const char *supply; };
+struct drm_crtc_state { bool active; };
+struct drm_crtc { struct drm_crtc_state *state; };
+struct drm_connector_state { struct drm_crtc *crtc; int link_status; };
+struct drm_device { int unused; };
+struct drm_connector { struct drm_device *dev; struct drm_connector_state *state; };
+struct drm_modeset_acquire_ctx { int unused; };
 struct ams667uu01 {
-    struct drm_panel panel;
-    struct mipi_dsi_device *dsi;
-    void *supplies;
-    struct mutex lock;
-    bool powered, enabled, stopping, recovering;
-    struct completion recovery_done;
-    u16 brightness;
-    void *esd_gpio;
-    int esd_irq;
-    bool esd_armed, esd_forced;
-    unsigned int esd_recoveries, esd_arm_retries;
-    struct work_struct esd_recover_work, esd_arm_work;
+    struct drm_panel panel; struct mipi_dsi_device *dsi;
+    struct regulator_bulk_data *supplies; struct mutex lock;
+    bool powered, enabled, stopping, recovering, recovery_requested;
+    unsigned long supplies_enabled; int last_error; u16 brightness;
+    struct drm_connector *connector; void *esd_gpio; int esd_irq;
+    bool esd_armed; unsigned int esd_recoveries, esd_arm_retries;
+    struct delayed_work esd_recover_work, esd_arm_work;
 };
 static pthread_mutex_t event_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t event_cond = PTHREAD_COND_INITIALIZER;
-static bool block_on, on_blocked, release_on, update_done, fail_latest;
-static unsigned int waiters;
-static int hardware_brightness, enables, disables, enable_error, scheduled, update_ret;
+static pthread_mutex_t kms_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local bool kms_held;
+static bool threaded, acquiring, allow_acquire, commit_paused, allow_commit;
+static bool commit_error, fail_latest;
+static int hardware_brightness, notifications, enable_error, disable_error;
+static int rail_refs[2], enable_calls, disable_calls;
+static void *system_dfl_wq;
 static void mutex_lock(struct mutex *m) { assert(!pthread_mutex_lock(&m->mutex)); }
 static void mutex_unlock(struct mutex *m) { assert(!pthread_mutex_unlock(&m->mutex)); }
-static void reinit_completion(struct completion *c)
-{ pthread_mutex_lock(&c->mutex); c->done = false; pthread_mutex_unlock(&c->mutex); }
-static void complete_all(struct completion *c)
-{ pthread_mutex_lock(&c->mutex); c->done = true; pthread_cond_broadcast(&c->cond);
-  pthread_mutex_unlock(&c->mutex); }
-static void wait_for_completion(struct completion *c)
-{
-    pthread_mutex_lock(&event_lock);
-    waiters++; pthread_cond_broadcast(&event_cond);
-    pthread_mutex_unlock(&event_lock);
-    pthread_mutex_lock(&c->mutex);
-    while (!c->done) pthread_cond_wait(&c->cond, &c->mutex);
-    pthread_mutex_unlock(&c->mutex);
-}
-static int regulator_bulk_enable(unsigned int n, void *supplies)
-{ if (enable_error) return enable_error; enables++; return 0; }
-static void regulator_bulk_disable(unsigned int n, void *supplies) { disables++; }
+static int regulator_enable(int *ref)
+{ enable_calls++; if (enable_error >= 0 && ref == &rail_refs[enable_error]) return -EIO; (*ref)++; return 0; }
+static int regulator_disable(int *ref)
+{ disable_calls++; if (disable_error >= 0 && ref == &rail_refs[disable_error]) return -EIO; assert(*ref > 0); (*ref)--; return 0; }
 static void ams667uu01_hw_reset(struct ams667uu01 *ctx) { }
 static void ams667uu01_assert_reset(struct ams667uu01 *ctx) { }
-static int ams667uu01_write_brightness(struct ams667uu01 *ctx, u16 brightness)
-{
-    if (fail_latest && brightness == 200) return -EIO;
-    hardware_brightness = brightness;
-    return 0;
-}
-static int ams667uu01_on(struct ams667uu01 *ctx, u16 brightness)
-{
-    int ret = ams667uu01_write_brightness(ctx, brightness);
-    pthread_mutex_lock(&event_lock);
-    if (block_on) {
-        on_blocked = true; pthread_cond_broadcast(&event_cond);
-        while (!release_on) pthread_cond_wait(&event_cond, &event_lock);
-    }
-    pthread_mutex_unlock(&event_lock);
-    return ret;
-}
+static int ams667uu01_write_brightness(struct ams667uu01 *ctx, u16 level)
+{ if (fail_latest) return -EIO; hardware_brightness = level; return 0; }
+static int ams667uu01_on(struct ams667uu01 *ctx, u16 level)
+{ return ams667uu01_write_brightness(ctx, level); }
 static int ams667uu01_off(struct ams667uu01 *ctx) { return 0; }
 static int gpiod_get_value_cansleep(void *gpio) { return 1; }
 static void ams667uu01_esd_disarm(struct ams667uu01 *ctx) { ctx->esd_armed = false; }
-static void ams667uu01_esd_schedule_arm(struct ams667uu01 *ctx) { scheduled++; }
+static void ams667uu01_esd_schedule_arm(struct ams667uu01 *ctx)
+{ ctx->esd_arm_work.queued = true; }
 static void synchronize_irq(int irq) { }
-static void cancel_work_sync(struct work_struct *work) { }
-static void cancel_delayed_work_sync(struct work_struct *work) { }
+static void cancel_delayed_work_sync(struct delayed_work *w) { w->queued = false; }
+static bool mod_delayed_work(void *q, struct delayed_work *w, unsigned long delay)
+{ w->queued = true; return true; }
 static struct ams667uu01 *to_ams667uu01(struct drm_panel *p) { return p->ctx; }
 static void *bl_get_data(struct backlight_device *bl) { return bl->data; }
 static void *mipi_dsi_get_drvdata(struct mipi_dsi_device *dsi) { return dsi->data; }
 static u16 backlight_get_brightness(struct backlight_device *bl) { return bl->brightness; }
+static void drm_connector_get(struct drm_connector *c) { }
+static void drm_connector_put(struct drm_connector *c) { }
+static void drm_dev_get(struct drm_device *d) { }
+static void drm_dev_put(struct drm_device *d) { }
+static bool drm_dev_enter(struct drm_device *d, int *idx) { *idx = 1; return true; }
+static void drm_dev_exit(int idx) { }
+static void drm_modeset_acquire_init(struct drm_modeset_acquire_ctx *a, int flags) { }
+static int drm_modeset_lock_all_ctx(struct drm_device *d, struct drm_modeset_acquire_ctx *a)
+{
+    if (threaded) {
+        pthread_mutex_lock(&event_lock); acquiring = true;
+        pthread_cond_broadcast(&event_cond);
+        while (!allow_acquire) pthread_cond_wait(&event_cond, &event_lock);
+        pthread_mutex_unlock(&event_lock);
+    }
+    assert(!pthread_mutex_lock(&kms_lock)); kms_held = true; return 0;
+}
+static int drm_modeset_backoff(struct drm_modeset_acquire_ctx *a) { return -EIO; }
+static void drm_modeset_drop_locks(struct drm_modeset_acquire_ctx *a)
+{ if (kms_held) { kms_held = false; assert(!pthread_mutex_unlock(&kms_lock)); } }
+static void drm_modeset_acquire_fini(struct drm_modeset_acquire_ctx *a) { }
+static void drm_kms_helper_connector_hotplug_event(struct drm_connector *c) { notifications++; }
+static struct ams667uu01 *commit_ctx;
+static int ams667uu01_esd_commit(struct drm_connector *c, struct drm_modeset_acquire_ctx *a);
 '''
     main = r'''
-static void *recover_thread(void *data)
-{ struct ams667uu01 *ctx = data; ams667uu01_esd_recover(&ctx->esd_recover_work); return NULL; }
-static void *update_thread(void *data)
+/* Replace the DRM transaction boundary, retaining every real lifecycle callback. */
+static int ams667uu01_esd_commit(struct drm_connector *c, struct drm_modeset_acquire_ctx *a)
 {
-    update_ret = ams667uu01_bl_update(data);
-    pthread_mutex_lock(&event_lock); update_done = true;
-    pthread_cond_broadcast(&event_cond); pthread_mutex_unlock(&event_lock);
-    return NULL;
-}
-static void *stop_thread(void *data) { ams667uu01_stop(data); return NULL; }
-static int one_cycle(int scenario)
-{
-    struct mipi_dsi_device dsi = {0};
-    struct ams667uu01 ctx = {
-        .dsi = &dsi, .powered = true, .enabled = true, .brightness = 100,
-        .esd_gpio = (void *)1, .esd_armed = true,
-        .lock = { PTHREAD_MUTEX_INITIALIZER },
-        .recovery_done = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false }
-    };
-    struct backlight_device bl = { &dsi, 200 };
-    pthread_t recover, update, stop;
-    ctx.panel.ctx = &ctx; dsi.data = &ctx;
-    block_on = true; on_blocked = release_on = update_done = false;
-    waiters = 0; hardware_brightness = 100;
-    enables = disables = enable_error = scheduled = update_ret = 0;
-    fail_latest = scenario == 3;
-    assert(!pthread_create(&recover, NULL, recover_thread, &ctx));
-    pthread_mutex_lock(&event_lock);
-    while (!on_blocked) pthread_cond_wait(&event_cond, &event_lock);
-    pthread_mutex_unlock(&event_lock);
-    assert(!pthread_create(&update, NULL, update_thread, &bl));
-    pthread_mutex_lock(&event_lock);
-    while (!waiters && !update_done) pthread_cond_wait(&event_cond, &event_lock);
-    bool returned_early = update_done;
-    pthread_mutex_unlock(&event_lock);
-    if (scenario == 1) {
-        assert(!pthread_create(&stop, NULL, stop_thread, &ctx));
-        pthread_mutex_lock(&event_lock);
-        while (waiters < 2) pthread_cond_wait(&event_cond, &event_lock);
+    struct ams667uu01 *ctx = commit_ctx;
+    assert(kms_held && ctx->recovering);
+    ams667uu01_disable(&ctx->panel); ams667uu01_unprepare(&ctx->panel);
+    if (threaded) {
+        pthread_mutex_lock(&event_lock); commit_paused = true;
+        pthread_cond_broadcast(&event_cond);
+        while (!allow_commit) pthread_cond_wait(&event_cond, &event_lock);
         pthread_mutex_unlock(&event_lock);
-    } else if (scenario == 2) {
-        mutex_lock(&ctx.lock); ctx.enabled = false; mutex_unlock(&ctx.lock);
     }
-    pthread_mutex_lock(&event_lock); release_on = true;
-    pthread_cond_broadcast(&event_cond); pthread_mutex_unlock(&event_lock);
-    assert(!pthread_join(recover, NULL)); assert(!pthread_join(update, NULL));
-    if (scenario == 1) assert(!pthread_join(stop, NULL));
-    if (returned_early || ctx.recovering) return 1;
-    if (scenario == 0 && (hardware_brightness != 200 || !ctx.powered || update_ret)) return 2;
-    if (scenario == 1 && (ctx.powered || ctx.enabled || update_ret != -ENODEV || disables != 2)) return 3;
-    if (scenario == 2) {
-        if (ctx.enabled || !ctx.powered || scheduled) return 4;
-        ams667uu01_unprepare(&ctx.panel);
-        if (ctx.powered || disables != 2) return 5;
-    }
-    if (scenario == 3 && (ctx.powered || ctx.enabled || disables != 2)) return 6;
-    pthread_mutex_destroy(&ctx.lock.mutex);
-    pthread_mutex_destroy(&ctx.recovery_done.mutex);
-    pthread_cond_destroy(&ctx.recovery_done.cond);
-    return 0;
+    if (commit_error) return -EIO;
+    ams667uu01_prepare(&ctx->panel); ams667uu01_enable(&ctx->panel);
+    return 0; /* DRM panel callbacks communicate failure through last_error. */
 }
+static void *recover_thread(void *data)
+{ struct ams667uu01 *ctx = data; ams667uu01_esd_recover(&ctx->esd_recover_work.work); return NULL; }
 int main(void)
 {
-    for (int scenario = 0; scenario < 4; scenario++) {
-        int ret = one_cycle(scenario);
-        if (ret) return ret;
-    }
-    /* Initial prepare failure never publishes power or enables ESD. */
+    struct drm_device drm = {0}; struct drm_crtc_state crtc_state = { true };
+    struct drm_crtc crtc = { &crtc_state };
+    struct drm_connector_state conn_state = { &crtc, 0 };
+    struct drm_connector connector = { &drm, &conn_state };
     struct mipi_dsi_device dsi = {0};
+    struct regulator_bulk_data supplies[] = { { &rail_refs[0], "io" }, { &rail_refs[1], "ci" } };
     struct ams667uu01 ctx = {
-        .dsi = &dsi, .lock = { PTHREAD_MUTEX_INITIALIZER },
-        .recovery_done = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false }
+        .dsi = &dsi, .supplies = supplies, .powered = true, .enabled = true,
+        .brightness = 100, .supplies_enabled = 3, .connector = &connector,
+        .esd_gpio = (void *)1, .esd_armed = true,
+        .lock = { PTHREAD_MUTEX_INITIALIZER },
     };
-    ctx.panel.ctx = &ctx; enable_error = -EIO; block_on = false;
-    if (ams667uu01_prepare(&ctx.panel) != -EIO || ctx.powered) return 7;
+    struct backlight_device bl = { &dsi, 200 }; pthread_t recover;
+    ctx.panel.ctx = &ctx; dsi.data = &ctx; commit_ctx = &ctx;
+    rail_refs[0] = rail_refs[1] = 1; enable_error = disable_error = -1;
+    hardware_brightness = 100; threaded = true;
+    assert(!pthread_create(&recover, NULL, recover_thread, &ctx));
+    pthread_mutex_lock(&event_lock);
+    while (!acquiring) pthread_cond_wait(&event_cond, &event_lock);
+    pthread_mutex_unlock(&event_lock);
+    /* An update while recovery awaits KMS locks must not wait on recovery. */
+    assert(!ams667uu01_bl_update(&bl) && hardware_brightness == 200);
+    pthread_mutex_lock(&event_lock); allow_acquire = true;
+    pthread_cond_broadcast(&event_cond);
+    while (!commit_paused) pthread_cond_wait(&event_cond, &event_lock);
+    pthread_mutex_unlock(&event_lock);
+    /* A request between power-off and prepare must be cached for the modeset. */
+    bl.brightness = 300; assert(ams667uu01_bl_update(&bl) == -EIO);
+    pthread_mutex_lock(&event_lock); allow_commit = true;
+    pthread_cond_broadcast(&event_cond); pthread_mutex_unlock(&event_lock);
+    assert(!pthread_join(recover, NULL)); threaded = false;
+    assert(hardware_brightness == 300 && ctx.powered && ctx.enabled);
+    assert(!ctx.recovering && !ctx.recovery_requested && !ctx.last_error);
+    assert(rail_refs[0] == 1 && rail_refs[1] == 1);
+    assert(ctx.esd_arm_work.queued);
+    /* A failed modeset has a finite budget and exposes link failure. */
+    commit_error = true; ctx.esd_recoveries = 0;
+    for (int i = 1; i <= 3; i++) {
+        ctx.esd_recover_work.queued = false;
+        ams667uu01_esd_recover(&ctx.esd_recover_work.work);
+        assert(ctx.esd_recoveries == (unsigned)i && ctx.last_error == -EIO);
+        assert(ctx.esd_recover_work.queued == (i < 3));
+    }
+    assert(!ctx.recovery_requested && conn_state.link_status == DRM_MODE_LINK_STATUS_BAD);
+    assert(notifications == 3 && !ctx.powered);
+    /* An outstanding regulator release is retried before acquiring any rail. */
+    rail_refs[0] = rail_refs[1] = 1; ctx.supplies_enabled = 3;
+    disable_error = 1; enable_calls = 0;
+    assert(ams667uu01_power_on(&ctx, 100) == -EIO && !enable_calls);
+    assert(ctx.supplies_enabled == 3 && rail_refs[0] == 1 && rail_refs[1] == 1);
+    disable_error = -1; enable_error = 1;
+    assert(ams667uu01_power_on(&ctx, 100) == -EIO);
+    assert(!ctx.supplies_enabled && !rail_refs[0] && !rail_refs[1]);
+    enable_error = -1; commit_error = false;
+    assert(!ams667uu01_prepare(&ctx.panel)); assert(!ams667uu01_enable(&ctx.panel));
+    ctx.esd_recover_work.queued = ctx.esd_arm_work.queued = true;
+    ams667uu01_stop(&ctx);
+    assert(ctx.stopping && !ctx.powered && !ctx.enabled && !ctx.connector);
+    assert(!ctx.esd_recover_work.queued && !ctx.esd_arm_work.queued);
+    assert(!ctx.supplies_enabled && !rail_refs[0] && !rail_refs[1]);
+    assert(ams667uu01_bl_update(&bl) == -ENODEV);
     return 0;
 }
 '''
-    run_c("Panel recovery caches latest brightness and serializes stop/blank/failure", shim + funcs + main)
-    # Reintroduce both halves of the original lost-update interleaving.
-    mutant = funcs.replace("\tams667uu01_esd_wait_locked(ctx);\n\tif (ctx->stopping) {",
-                           "\tif (ctx->stopping) {")
-    begin = mutant.index("\t/* A backlight request may have cached")
-    end = mutant.index("\tctx->powered = !ret;", begin)
-    mutant = mutant[:begin] + mutant[end:]
-    run_c("Panel original recovery lost-update race", shim + mutant + main, negative=True)
+    run_c("Panel KMS recovery serializes power and caches concurrent brightness; failures bound retries", shim + funcs + main)
+    mutant = funcs.replace("\tctx->brightness = brightness;", "")
+    run_c("Panel lost concurrent brightness request", shim + mutant + main, negative=True)
+    mutant = funcs.replace("ret = drm_modeset_lock_all_ctx(drm, &acquire_ctx);", "ret = 0;")
+    run_c("Panel recovery without KMS serialization", shim + mutant + main, negative=True)
+    mutant = funcs.replace("\tctx->stopping = true;", "")
+    run_c("Panel teardown without blocking new requests", shim + mutant + main, negative=True)
 
 
 def afe_clock_errors():
@@ -402,8 +417,9 @@ def afe_service_readiness():
                          "avcs_cmdrsp_get_fwk_version", "q6core"])
     definitions = "\n".join(re.findall(r"^#define (?:AVCS_\w+|\w*READY_TIMEOUT_MS)\s+.*$",
                                         core_source, re.M))
+    refs = function(core_source, "q6core_get") + function(core_source, "q6core_put")
     callback = function(core_source, "q6core_callback")
-    query = function(core_source, "__q6core_is_adsp_ready")
+    query = function(core_source, "q6core_query")
     ready = function(core_source, "q6core_is_adsp_ready")
     probe = function(afe_source, "q6afe_probe")
     shim = COMMON + r'''
@@ -411,6 +427,7 @@ def afe_service_readiness():
 #define GFP_ATOMIC 0
 #define GFP_KERNEL 0
 #define EPROBE_DEFER 517
+#define ENOTSUPP 524
 #define ADSP_EUNSUPPORTED 3
 #define APR_BASIC_RSP_RESULT 0x110e8
 #define APR_MSG_TYPE_SEQ_CMD 0
@@ -418,18 +435,32 @@ def afe_service_readiness():
 #define APR_HDR_LEN(value) (value)
 #define APR_HDR_FIELD(type, len, ver) (len)
 #define msecs_to_jiffies(value) (value)
-#define time_after(left, right) ((long)((right) - (left)) < 0)
+#define time_after_eq(left, right) ((long)((left) - (right)) >= 0)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define struct_size(ptr, member, count) (sizeof(*(ptr)) + sizeof((ptr)->member[0]) * (count))
 #define dev_err(...) ((void)0)
 #define dev_err_probe(dev, error, ...) (error)
+typedef uint32_t u32;
 typedef int wait_queue_head_t;
+typedef struct { bool held; } spinlock_t;
+#define spin_lock_irqsave(lock, flags) ((flags) = 0, assert(!(lock)->held), (lock)->held = true)
+#define spin_unlock_irqrestore(lock, flags) ((void)(flags), assert((lock)->held), (lock)->held = false)
+typedef int refcount_t;
+struct completion { int done; };
+static void refcount_inc(int *p) { ++*p; }
+static bool refcount_dec_and_test(int *p) { return --*p == 0; }
+static void complete(struct completion *c) { c->done++; }
+static spinlock_t q6core_lock, q6afe_callback_lock;
+static int q6core_token;
+static int atomic_inc_return(int *token) { return ++*token; }
 struct mutex { bool held; };
-struct device { void *data; };
+struct device { void *data, *of_node; };
 struct apr_device { struct device dev; unsigned int svc_id; };
-struct apr_hdr { uint32_t hdr_field, pkt_size, src_port, dest_port, token, opcode; };
+struct apr_hdr { u32 hdr_field, pkt_size, src_port, dest_port, token, opcode; };
 struct apr_pkt { struct apr_hdr hdr; };
 struct apr_resp_pkt { struct apr_hdr hdr; void *payload; unsigned int payload_size; };
-struct aprv2_ibasic_rsp_result_t { uint32_t opcode, status; };
+struct aprv2_ibasic_rsp_result_t { u32 opcode, status; };
 #define APR_HDR_SIZE sizeof(struct apr_hdr)
 static unsigned long jiffies;
 static int mode, queries, callbacks, allocations, versions, populations;
@@ -440,98 +471,100 @@ static void *dev_get_drvdata(struct device *dev) { return dev->data; }
 static void *kmemdup(const void *data, size_t size, int flags)
 { void *copy = malloc(size); if (copy) memcpy(copy, data, size); return copy; }
 static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt);
-#define wait_event_timeout(wait, condition, timeout) ((void)&(wait), (void)(timeout), (condition) ? 1 : 0)
+#define wait_event_timeout(wait, condition, timeout) do { (void)&(wait); (void)(timeout); (void)(condition); } while (0)
 '''
     send = r'''
-static struct q6core *g_core;
 static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
 {
     struct q6core *core = apr->dev.data;
-    assert(core->lock.held && !core->resp_received && !core->avcs_state);
-    assert(core->get_state_supported);
-    assert(!pkt->hdr.src_port && !pkt->hdr.dest_port && !pkt->hdr.token);
+    assert(core->lock.held && !core->completed && !core->avcs_state);
+    assert(core->waiting && pkt->hdr.token == core->token && pkt->hdr.token);
+    assert(!pkt->hdr.src_port && !pkt->hdr.dest_port);
     assert(pkt->hdr.opcode == AVCS_CMD_ADSP_EVENT_GET_STATE);
-    queries++;
-    jiffies += Q6_READY_TIMEOUT_MS;
+    queries++; jiffies += Q6_READY_TIMEOUT_MS;
     if (mode == 6) return -ENOTCONN;
     if (mode == 2 || (mode == 1 && queries < 4)) return 0;
-    uint32_t state = mode == 3 ? 0 : 1;
+    u32 state = mode == 3 ? 0 : 1;
     struct aprv2_ibasic_rsp_result_t basic = {
         .opcode = AVCS_CMD_ADSP_EVENT_GET_STATE,
         .status = mode == 4 ? ADSP_EUNSUPPORTED : mode == 5 ? 0x16 : 0
     };
     struct apr_resp_pkt response = {
-        .hdr.opcode = AVCS_CMDRSP_ADSP_EVENT_GET_STATE,
+        .hdr = { .opcode = AVCS_CMDRSP_ADSP_EVENT_GET_STATE, .token = pkt->hdr.token },
         .payload = &state, .payload_size = sizeof(state)
     };
-    if (mode == 4 || mode == 5 || mode == 9 || mode == 10) {
+    if (mode == 4 || mode == 5 || mode == 9 || mode == 10 || mode == 12) {
         response.hdr.opcode = APR_BASIC_RSP_RESULT;
         response.payload = &basic;
         response.payload_size = mode == 10 ? sizeof(basic) - 1 : sizeof(basic);
     }
     if (mode == 7) response.payload_size = sizeof(state) - 1;
     if (mode == 8) response.payload = NULL;
+    if (mode == 11) response.hdr.token--;
+    if (mode == 12) basic.opcode++;
     int result = q6core_callback(apr, &response);
     assert(result == ((mode == 7 || mode == 8 || mode == 10) ? -EPROTO : 0));
     return 0;
 }
 struct q6afe {
-    int ainfo, wait, port_list, port_list_lock, response_lock;
-    struct apr_device *apr;
-    struct device *dev;
-    struct mutex lock;
+    int ainfo, wait, port_list, late_votes, vote_work;
+    spinlock_t response_lock, port_list_lock;
+    struct apr_device *apr; struct device *dev; struct mutex lock;
 };
 static void *devm_kzalloc(struct device *dev, size_t size, int flags)
 { allocations++; return calloc(1, size); }
 static void q6core_get_svc_api_info(unsigned int id, int *info) { versions++; }
 static void mutex_init(struct mutex *lock) { lock->held = false; }
-static void spin_lock_init(int *lock) { *lock = 0; }
+static void spin_lock_init(spinlock_t *lock) { lock->held = false; }
 static void init_waitqueue_head(int *wait) { *wait = 0; }
 #define INIT_LIST_HEAD(head) (*(head) = 0)
+#define INIT_WORK(work, fn) (*(work) = 0)
 static void dev_set_drvdata(struct device *dev, void *data) { dev->data = data; }
-static int devm_of_platform_populate(struct device *dev) { populations++; return 0; }
+static int of_platform_populate(void *node, void *matches, void *lookup, struct device *dev)
+{ populations++; return 0; }
+static void q6afe_remove(struct apr_device *adev) { }
 '''
     main = r'''
 int main(void)
 {
     static struct apr_device afe_apr, core_apr;
     static struct q6core core;
-    core.adev = &core_apr;
+    core.adev = &core_apr; core.users = 1;
     core_apr.dev.data = &core;
     assert(q6afe_probe(&afe_apr) == -EPROBE_DEFER);
     assert(!queries && !allocations && !versions && !populations);
     g_core = &core;
-    for (mode = 0; mode <= 10; mode++) {
+    for (mode = 0; mode <= 12; mode++) {
         bool expected = mode == 0 || mode == 1 || mode == 4;
-        core.avcs_state = 1;
-        core.resp_received = true;
-        core.get_state_supported = false;
-        queries = callbacks = allocations = versions = populations = 0;
+        core.avcs_state = 1; core.completed = true;
+        queries = callbacks = allocations = versions = populations = 0; jiffies = 0;
         int result = q6afe_probe(&afe_apr);
         if (result != (expected ? 0 : -EPROBE_DEFER)) return 1;
         if (allocations != expected || versions != expected || populations != expected) return 2;
-        if (queries != (mode == 1 ? 4 : expected ? 1 : 30)) return 3;
-        assert(!core.lock.held);
+        int expected_queries = (mode == 1 ? 4 :
+            mode == 2 || mode == 3 || mode == 9 || mode == 11 || mode == 12 ? 30 : 1);
+        if (queries != expected_queries) return 3;
+        assert(!core.lock.held && !core.waiting && core.users == 1);
         if (expected) free(afe_apr.dev.data);
     }
     return 0;
 }
 '''
-    prefix = '\n'.join([shim, definitions, structs, callback, send])
-    run_c("AFE waits for AVCS static services before publishing clocks/DAIs",
+    prefix = '\n'.join([shim, definitions, structs, 'static struct q6core *g_core;', refs, callback, send])
+    run_c("AFE waits for token-matched AVCS static services before publishing clocks/DAIs",
           prefix + query + ready + probe + main)
     mutant = re.sub(r'\n\tif \(!q6core_is_adsp_ready\(\)\).*?;\n', '', probe, flags=re.S)
     assert mutant != probe
     run_c("AFE old PDR-UP-only startup races the unregistered DSP service",
           prefix + query + ready + mutant + main, negative=True)
-    mutant = query.replace('if (rc <= 0 || !core->resp_received)\n\t\treturn false;',
-                           'if (rc <= 0 || !core->resp_received)\n\t\treturn true;')
-    assert mutant != query
+    mutant = ready.replace('ret == -ENOTSUPP ||', 'ret == -ETIMEDOUT || ret == -ENOTSUPP ||')
     run_c("Q6CORE timeout is not evidence of unsupported readiness",
-          prefix + mutant + ready + probe + main, negative=True)
-    mutant = query.replace('\tcore->avcs_state = 0;\n', '')
-    run_c("Q6CORE rejects stale ready state from an earlier transaction",
-          prefix + mutant + ready + probe + main, negative=True)
+          prefix + query + mutant + probe + main, negative=True)
+    mutant = callback.replace(' ||\n\t    hdr->token != core->token', '')
+    assert mutant != callback
+    run_c("Q6CORE rejects stale ready responses from an earlier transaction",
+          '\n'.join([shim, definitions, structs, 'static struct q6core *g_core;', refs, mutant, send]) + query + ready + probe + main,
+          negative=True)
 
 
 def afe_vote_protocol():
@@ -540,12 +573,13 @@ def afe_vote_protocol():
                         for name in ["afe_cmd_remote_lpass_core_hw_vote_request",
                                      "afe_cmd_rsp_remote_lpass_core_hw_vote_request",
                                      "afe_cmd_remote_lpass_core_hw_devote_request"])
-    callback = function(source, "q6afe_complete_response") + function(source, "q6afe_callback")
+    callback = function(source, "q6afe_late_vote_response") + function(source, "q6afe_complete_response") + function(source, "q6afe_callback")
     helper = function(source, "afe_apr_send_pkt")
     vote = function(source, "q6afe_vote_lpass_core_hw")
-    unvote = function(source, "q6afe_unvote_lpass_core_hw")
+    unvote = function(source, "q6afe_unvote") + function(source, "q6afe_unvote_lpass_core_hw")
     shim = COMMON + r'''
 #include <sys/mman.h>
+#include <stddef.h>
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #include <unistd.h>
@@ -581,9 +615,28 @@ struct aprv2_ibasic_rsp_result_t { u32 opcode, status; };
 struct device { struct device *parent; void *data; };
 struct apr_device { struct device dev; };
 struct apr_hdr { u32 hdr_field, pkt_size, src_port, dest_port, token, opcode; };
-struct apr_pkt { struct apr_hdr hdr; };
+struct apr_pkt { struct apr_hdr hdr; unsigned char payload[]; };
 struct apr_resp_pkt { struct apr_hdr hdr; const void *payload; unsigned int payload_size; };
 #define APR_HDR_SIZE sizeof(struct apr_hdr)
+struct list_head { struct list_head *next, *prev; };
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define INIT_LIST_HEAD(head) ((head)->next = (head)->prev = (head))
+#define list_for_each_entry(pos, head, member) \
+    for (pos = container_of((head)->next, __typeof__(*pos), member); \
+         &(pos)->member != (head); pos = container_of(pos->member.next, __typeof__(*pos), member))
+static bool list_empty(struct list_head *head) { return head->next == head; }
+static void list_del(struct list_head *node)
+{ node->next->prev = node->prev; node->prev->next = node->next; }
+static void list_add_tail(struct list_head *node, struct list_head *head)
+{ node->prev = head->prev; node->next = head; head->prev->next = node; head->prev = node; }
+struct work_struct { int queued; };
+static bool schedule_work(struct work_struct *w) { w->queued++; return true; }
+struct q6afe_late_vote {
+    struct list_head node; u32 token, hw_block_id, client_handle; bool attempted;
+};
+static spinlock_t q6afe_callback_lock;
+static u32 q6afe_token = AFE_CLK_TOKEN;
+static u32 atomic_inc_return(u32 *p) { return ++*p; }
 struct q6afe {
     struct apr_device *apr;
     struct device *dev;
@@ -591,7 +644,9 @@ struct q6afe {
     spinlock_t response_lock;
     struct q6afe_port *active_port;
     u32 token, command_opcode, response_opcode;
-    bool waiting, completed;
+    bool waiting, completed, stopping;
+    struct list_head late_votes;
+    struct work_struct vote_work;
     struct aprv2_ibasic_rsp_result_t result;
     u32 vote_handle;
     wait_queue_head_t wait;
@@ -607,6 +662,16 @@ static struct q6afe_port *q6afe_find_port(struct q6afe *afe, unsigned int token)
 static void q6afe_port_free(void *ref) { }
 static void kref_put(int *ref, void (*fn)(void *)) { }
 static void *kzalloc(size_t size, int flags) { return allocation_error ? NULL : calloc(1, size); }
+static void kfree(void *p) { free(p); }
+#define kzalloc_obj(object) kzalloc(sizeof(object), GFP_KERNEL)
+/* Test scenarios below represent independent DSP service generations. */
+static void clear_late_votes(struct q6afe *afe)
+{
+    while (!list_empty(&afe->late_votes)) {
+        struct q6afe_late_vote *vote = container_of(afe->late_votes.next, struct q6afe_late_vote, node);
+        list_del(&vote->node); free(vote);
+    }
+}
 static int strscpy(char *dst, const char *src, size_t len)
 { size_t n = strlen(src); snprintf(dst, len, "%s", src); return n < len ? (int)n : -E2BIG; }
 static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt);
@@ -653,10 +718,11 @@ int main(void)
     struct apr_device apr = {0};
     struct q6afe afe = { .apr = &apr, .dev = &apr.dev };
     struct device child = { .parent = &apr.dev };
-    apr.dev.data = &afe;
+    apr.dev.data = &afe; INIT_LIST_HEAD(&afe.late_votes);
     int errors[] = { 0, -EINVAL, 0, -ETIMEDOUT, -ETIMEDOUT,
                      -ENOTCONN, -EPROTO, -ETIMEDOUT, -ETIMEDOUT, -EINVAL };
     for (mode = 0; mode < (int)ARRAY_SIZE(errors); mode++) {
+        clear_late_votes(&afe);
         u32 handle = 0xdeadbeef;
         wakes = sends = callback_ret = 0;
         int ret = q6afe_vote_lpass_core_hw(&child, 2, "client", &handle);
@@ -664,6 +730,29 @@ int main(void)
         if (handle != (ret ? 0U : 0x55aaU)) return 2;
         if ((mode == 4 || mode == 7) && callback_ret != -EPROTO) return 3;
     }
+    /* An unresolved timed-out vote blocks further resource acquisition. */
+    mode = 8; clear_late_votes(&afe);
+    u32 pending_handle = 1;
+    assert(q6afe_vote_lpass_core_hw(&child, 2, "client", &pending_handle) == -ETIMEDOUT);
+    assert(!pending_handle && !list_empty(&afe.late_votes));
+    int old_sends = sends;
+    assert(q6afe_vote_lpass_core_hw(&child, 2, "client", &pending_handle) == -EAGAIN);
+    assert(sends == old_sends);
+    struct q6afe_late_vote *late = container_of(afe.late_votes.next, struct q6afe_late_vote, node);
+    struct aprv2_ibasic_rsp_result_t failed = { AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST, 3 };
+    struct apr_resp_pkt late_response = { .hdr = { .token = late->token, .opcode = APR_BASIC_RSP_RESULT },
+                                        .payload = &failed, .payload_size = sizeof(failed) };
+    assert(!q6afe_callback(&apr, &late_response) && list_empty(&afe.late_votes));
+    /* A late successful vote keeps the resource handle for the reclaim worker. */
+    assert(q6afe_vote_lpass_core_hw(&child, 2, "client", &pending_handle) == -ETIMEDOUT);
+    late = container_of(afe.late_votes.next, struct q6afe_late_vote, node);
+    u32 late_handle = 0x77;
+    late_response.hdr.token = late->token;
+    late_response.hdr.opcode = AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
+    late_response.payload = &late_handle; late_response.payload_size = sizeof(late_handle);
+    assert(!q6afe_callback(&apr, &late_response));
+    assert(late->client_handle == late_handle && afe.vote_work.queued == 1);
+    clear_late_votes(&afe);
     /* All incomplete payload lengths are rejected before dereferencing. */
     struct apr_resp_pkt response = { .hdr.opcode = APR_BASIC_RSP_RESULT };
     for (unsigned int size = 0; size < 8; size++) {
@@ -882,7 +971,7 @@ def tfa_cache_contract():
     config = re.search(r"static const struct regmap_config tfa9874_regmap = \{.*?\n\};", source, re.S).group()
     funcs = "\n".join(function(source, n) for n in
                       ["tfa9874_unlock_protected_regs", "tfa9874_do_init_sequence", "tfa9874_write_init_sequence", "tfa9874_hw_reset",
-                       "tfa9874_suspend", "tfa9874_resume"])
+                       "tfa9874_power_down", "tfa9874_suspend", "tfa9874_resume"])
     shim = COMMON + r'''
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
@@ -1075,6 +1164,7 @@ def tfa_teardown_order():
     funcs = "\n".join(function(devres, n) for n in
                       ["devm_component_release", "devm_snd_soc_register_component"]) + funcs
     shim = COMMON + r'''
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define BIT(n) (1U << (n))
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((int)(intptr_t)(p))
@@ -1141,6 +1231,7 @@ static void snd_soc_unregister_component_by_driver(struct device *dev, const str
 { assert(component_bound && map.live && !powerdowns); component_bound = false; }
 static void regcache_cache_only(struct regmap *m, bool value) { m->cache_only = value; }
 static void regcache_cache_bypass(struct regmap *m, bool value) { m->bypass = value; }
+static void regcache_mark_dirty(struct regmap *m) { }
 static struct device *regmap_get_device(struct regmap *m) { return m->dev; }
 static int regmap_read(struct regmap *m, unsigned int reg, unsigned int *value)
 { assert(m->live); if (mode == 4) return -EIO; *value = mode == 5 ? 0 : 0xa74; return 0; }
@@ -1317,7 +1408,7 @@ int main(void)
     pthread_mutex_init(&afe.lock.mutex, NULL);
     pthread_mutex_init(&afe.response_lock.mutex, NULL);
     init_wait(&afe.wait); init_wait(&ports[0].wait); init_wait(&ports[1].wait);
-    apr.dev.data = &afe;
+    apr.dev.data = &afe; INIT_LIST_HEAD(&afe.late_votes);
     u32 handle;
     mode = 0;
     if (run_packet(&afe, NULL, AFE_SVC_CMD_SET_PARAM) != -ETIMEDOUT) return 1;
@@ -1329,6 +1420,7 @@ int main(void)
     if (q6afe_vote_lpass_core_hw(&child, 2, "client", &handle) != -ETIMEDOUT) return 5;
     stale_header = latest_header;
     mode = 4; if (run_packet(&afe, &ports[0], AFE_PORT_CMD_DEVICE_START)) return 6;
+    clear_late_votes(&afe); /* late handle was retained; next scenario is a fresh generation */
     stale_header = latest_header;
     mode = 5;
     if (q6afe_vote_lpass_core_hw(&child, 2, "client", &handle) || handle != 0xabcd) return 7;
@@ -1337,7 +1429,7 @@ int main(void)
     if (q6afe_vote_lpass_core_hw(&child, 2, "client", &handle) || handle != 0xabcd) return 9;
     mode = 8; if (q6afe_unvote_lpass_core_hw(&child, 2, handle) != -EINVAL) return 10;
     mode = 9; if (q6afe_unvote_lpass_core_hw(&child, 2, handle)) return 11;
-    afe.token = UINT32_MAX;
+    q6afe_token = UINT32_MAX;
     mode = 3;
     if (run_packet(&afe, NULL, AFE_SVC_CMD_SET_PARAM) || latest_header.token != AFE_CLK_TOKEN + 1)
         return 12;
