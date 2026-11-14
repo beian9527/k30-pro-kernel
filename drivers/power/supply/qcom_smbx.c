@@ -701,9 +701,6 @@ static int smb_set_float_voltage(struct smb_chip *chip, unsigned int voltage_uv)
 		return -EINVAL;
 
 	val_raw = (voltage_uv - min_uv) / step_uv;
-	/* Preserve the existing SMB2 encoding; SMB5 starts at raw zero. */
-	if (chip->gen == SMB2)
-		val_raw++;
 
 	return regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
 				  FLOAT_VOLTAGE_SETTING_MASK, val_raw);
@@ -1490,7 +1487,7 @@ static int smb_check_charge_config(struct smb_chip *chip)
 	rc = regmap_read(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG, &val);
 	if (rc)
 		return rc;
-	if ((chip->gen == SMB2 && (!val || val > 192)) ||
+	if ((chip->gen == SMB2 && val > 191) ||
 	    (chip->gen == SMB5 && val > 119))
 		return dev_err_probe(chip->dev, -EINVAL, "Invalid float voltage configuration\n");
 
