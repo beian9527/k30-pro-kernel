@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Exercise build/package gates with isolated Git trees and a small Kbuild shim.
+
+The real scripts, fragment merger, assertions, manifest and dpkg-deb run here;
+only compilation is substituted. Real Kconfig checks run separately.
+"""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+MAKE_SHIM = r'''#!/usr/bin/env python3
+import os
+from pathlib import Path
+import re
+import sys
+
+args = sys.argv[1:]
+if 'kernelversion' in args:
+    print('7.3.3')
+    sys.exit(0)
+out = Path(next(a[2:] for a in args if a.startswith('O=')))
+if 'defconfig' in args:
+    (out / '.config').write_text('CONFIG_LOCALVERSION=""\nCONFIG_EXTRA_FIRMWARE=""\n')
+elif 'olddefconfig' not in args:
+    suffix = re.search(r'^CONFIG_LOCALVERSION="(.*)"$',
+                       (out / '.config').read_text(), re.M)[1]
+    release = '7.3.3' + suffix
+    payloads = {
+        'include/config/kernel.release': release + '\n',
+        'include/generated/utsrelease.h': '#define UTS_RELEASE "' + release + '"\n',
+        'arch/arm64/boot/vmlinuz.efi': Path('source.txt').read_text() +
+            '\nbuild_version=' + os.environ.get('KBUILD_BUILD_VERSION', '<unset>'),
+        'arch/arm64/boot/dts/qcom/sm8250-xiaomi-lmi.dtb': 'fixture DTB\n',
+        'System.map': 'fixture symbols\n',
+        'modules.order': '',
+        'modules.builtin': '',
+    }
+    for name, data in payloads.items():
+        path = out / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data)
+'''
+
+
+class KernelBuildTests(unittest.TestCase):
+    def setUp(self):
+        self.workspace = tempfile.TemporaryDirectory(prefix='lmi-build-test-')
+        self.addCleanup(self.workspace.cleanup)
+        self.base = Path(self.workspace.name)
+        # Spaces in both directories also exercise the merger's input handling.
+        self.repo = self.base / 'kernel tree'
+        self.out = self.base / 'build output'
+        self.ledger = self.base / 'kernel-abi.ledger'
+        self.scripts = self.repo / 'lmi/scripts'
+        self.scripts.mkdir(parents=True)
+        for name in ('build-kernel.sh', 'package-deb.sh', 'source-state.sh',
+                     'kernel_ledger.py', 'payload_manifest.py', 'assert-fragments.py'):
+            shutil.copyfile(ROOT / 'lmi/scripts' / name, self.scripts / name)
+        merger = self.repo / 'scripts/kconfig/merge_config.sh'
+        merger.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / 'scripts/kconfig/merge_config.sh', merger)
+        server = '\n'.join('CONFIG_' + key + '=y' for key in (
+            'ZRAM', 'ZRAM_BACKEND_ZSTD', 'NF_TABLES', 'IPV6', 'BRIDGE', 'VETH',
+            'OVERLAY_FS', 'BLK_DEV_INITRD', 'CMDLINE_FROM_BOOTLOADER')) + '\n'
+        (self.scripts / 'sm8250-server.config').write_text(server)
+        (self.scripts / 'sm8250-xiaomi-lmi.config').write_text(
+            '# CONFIG_CMDLINE_FORCE is not set\n')
+        (self.repo / 'Kconfig').write_text('config CMDLINE_FORCE\n\tbool\n')
+        (self.repo / 'source.txt').write_text('registered source\n')
+        bin_dir = self.base / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'make').write_text(MAKE_SHIM)
+        (bin_dir / 'make').chmod(0o755)
+        self.env = os.environ.copy()
+        for key in ('KBUILD_BUILD_VERSION', 'LEDGER_FILE', 'SOURCE_DATE_EPOCH',
+                    'KCONFIG_CONFIG'):
+            self.env.pop(key, None)
+        self.env['PATH'] = str(bin_dir) + os.pathsep + self.env['PATH']
+        self.git('init', '-q')
+        self.git('add', '.')
+        self.git('-c', 'user.name=Build Test', '-c', 'user.email=test@example.invalid',
+                 '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture')
+        self.commit = self.git('rev-parse', 'HEAD').stdout.strip()
+        self.ok(self.build('--force-ledger-bypass', '--abi', '69', '--dry-run'))
+        self.register_config()
+
+    def git(self, *args):
+        return subprocess.run(['git', '-C', str(self.repo), *args], env=self.env,
+                              text=True, capture_output=True, check=True, timeout=15)
+
+    def ok(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def run_script(self, name, *args, env=None):
+        return subprocess.run(['bash', str(self.scripts / name), '-O', str(self.out),
+                               '--ledger', str(self.ledger), *args], env=env or self.env,
+                              text=True, capture_output=True, timeout=30)
+
+    def build(self, *args, **kwargs):
+        return self.run_script('build-kernel.sh', *args, **kwargs)
+
+    def package(self, *args):
+        return self.run_script('package-deb.sh', *args)
+
+    def register_config(self):
+        config = self.out / '.config'
+        hash69 = subprocess.run(
+            ['python3', str(self.scripts / 'kernel_ledger.py'), 'hash-config',
+             str(config), '--abi', '69'], text=True, capture_output=True,
+            check=True, timeout=5).stdout.strip()
+        # This fixture has no toolchain keys, so ABI 68 uses the same policy.
+        historical = self.base / 'historical.config'
+        historical.write_text(config.read_text().replace('-69-stable-lmi', '-68-stable-lmi'))
+        hash68 = subprocess.run(
+            ['python3', str(self.scripts / 'kernel_ledger.py'), 'hash-config',
+             str(historical), '--abi', '68'], text=True, capture_output=True,
+            check=True, timeout=5).stdout.strip()
+        self.ledger.write_text(
+            f'68 | 7.3.3-68-stable-lmi | {self.commit[:12]} | {hash68} | '
+            '2026-11-14 | superseded | historical fixture\n'
+            f'69 | 7.3.3-69-stable-lmi | {self.commit} | {hash69} | '
+            '2026-11-14 | current | fixture\n')
+
+    def stamp(self):
+        return dict(line.split('=', 1) for line in
+                    (self.out / '.build-complete').read_text().splitlines()
+                    if '=' in line and not line.startswith('#'))
+
+    def assert_rejected(self, result, message):
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(message, result.stderr)
+
+    def test_verified_build_package_and_build_version(self):
+        self.ok(self.build())
+        self.assertEqual(self.stamp()['verified'], '1')
+        image = self.out / 'arch/arm64/boot/vmlinuz.efi'
+        first = image.read_bytes()
+        self.assertIn(b'build_version=1', first)
+        self.ok(self.build())
+        self.assertEqual(first, image.read_bytes())
+        self.ok(self.build('--check-ledger'))
+        self.ok(self.package())
+        first_deb = next(self.out.glob('*.deb')).read_bytes()
+        self.ok(self.package())
+        self.assertEqual(first_deb, next(self.out.glob('*.deb')).read_bytes())
+        env = dict(self.env, KBUILD_BUILD_VERSION='7')
+        self.ok(self.build(env=env))
+        self.assertIn(b'build_version=7', image.read_bytes())
+
+    def test_debug_build_cannot_become_verified_by_restoring_source(self):
+        self.ok(self.build('--force-ledger-bypass'))
+        self.assertEqual(self.stamp()['verified'], '0')
+        source = self.repo / 'source.txt'
+        original = source.read_text()
+        source.write_text('unregistered debug source\n')
+        self.ok(self.build('--force-ledger-bypass'))
+        source.write_text(original)
+        self.assertEqual(self.git('status', '--porcelain').stdout, '')
+        self.assertEqual(self.stamp()['verified'], '0')
+        self.assert_rejected(self.package(), 'stamp is unverified')
+        self.assert_rejected(self.build('--check-ledger'), 'stamp is unverified')
+        self.ok(self.package('--force-ledger-bypass'))
+
+    def test_legacy_and_invalid_verification_states_are_rejected(self):
+        self.ok(self.build())
+        stamp = self.out / '.build-complete'
+        original = stamp.read_text()
+        for field in ('', 'verified=0\n', 'verified=2\n', 'verified=1\nverified=0\n'):
+            with self.subTest(field=field):
+                stamp.write_text(original.replace('verified=1\n', field))
+                self.assert_rejected(self.package(), 'stamp is unverified')
+                self.assert_rejected(self.build('--check-ledger'), 'stamp is unverified')
+
+    def test_historical_abbreviated_commit(self):
+        self.ok(self.build('--abi', '68'))
+        self.ok(self.build('--abi', '68', '--check-ledger'))
+        self.ok(self.package('--abi', '68'))
+        self.assertEqual(self.stamp()['kernelrelease'], '7.3.3-68-stable-lmi')
+
+    def test_unresolved_and_noncommit_ledger_objects(self):
+        self.ok(self.build())
+        original = self.ledger.read_text()
+        blob = self.git('rev-parse', 'HEAD:source.txt').stdout.strip()
+        for revision in ('f' * 40, blob):
+            with self.subTest(revision=revision):
+                self.ledger.write_text(original.replace(self.commit + ' |', revision + ' |'))
+                self.assert_rejected(self.build('--check-ledger'), 'unique commit')
+                self.assert_rejected(self.package(), 'unique commit')
+
+    def test_check_ledger_requires_completion_and_unchanged_payload(self):
+        self.ok(self.build())
+        stamp = self.out / '.build-complete'
+        original = stamp.read_bytes()
+        stamp.unlink()
+        self.assert_rejected(self.build('--check-ledger'), '.build-complete')
+        self.assert_rejected(self.build('--check-ledger', '--force-ledger-bypass'), '.build-complete')
+        stamp.write_bytes(original)
+        image = self.out / 'arch/arm64/boot/vmlinuz.efi'
+        original_image = image.read_bytes()
+        image.unlink()
+        self.assert_rejected(self.build('--check-ledger'), 'missing payload manifest input')
+        self.assert_rejected(self.build('--check-ledger', '--force-ledger-bypass'),
+                             'missing payload manifest input')
+        image.write_bytes(original_image + b'tampered')
+        self.assert_rejected(self.build('--check-ledger'), 'payload manifest mismatch')
+        self.assert_rejected(self.package(), 'payload manifest mismatch')
+
+        # A debug stamp mismatch must not hide a missing payload in check mode.
+        stamp.write_text(original.decode().replace('config_sha256=', 'unused_config_sha256='))
+        self.assert_rejected(self.build('--check-ledger', '--force-ledger-bypass'),
+                             'stale or mixed build artifacts')
+
+    def test_check_ledger_obeys_output_lock(self):
+        self.ok(self.build())
+        with (self.out / '.build.lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assert_rejected(self.build('--check-ledger'), 'already using')
+            self.assert_rejected(self.package(), 'already using')
+
+    def test_fragment_and_firmware_paths(self):
+        fragment = self.base / '自定义 fragment.config'
+        fragment.write_text('CONFIG_EXTRA_FIRMWARE="fixture.bin"\n')
+        firmware = self.base / '固件目录'
+        firmware.mkdir()
+        (firmware / 'fixture.bin').write_bytes(b'fixture firmware')
+        self.ok(self.build('--force-ledger-bypass', '--dry-run',
+                           '-c', str(fragment), '-f', str(firmware)))
+        self.assertIn('CONFIG_EXTRA_FIRMWARE_DIR=' + json.dumps(str(firmware), ensure_ascii=False),
+                      (self.out / '.config').read_text())
+        self.assertFalse(list(self.out.glob('.lmi-merge.*')))
+
+    def test_firmware_control_characters_are_rejected(self):
+        for character in ('\n', '\r', '\t', '\x7f'):
+            with self.subTest(character=repr(character)):
+                firmware = self.base / ('firmware' + character)
+                firmware.mkdir()
+                self.assert_rejected(
+                    self.build('--force-ledger-bypass', '--dry-run', '-f', str(firmware)),
+                    'unsupported control characters')
+                alias = self.base / ('firmware-link-' + str(ord(character)))
+                alias.symlink_to(firmware)
+                self.assert_rejected(
+                    self.build('--force-ledger-bypass', '--dry-run', '-f', str(alias)),
+                    'unsupported control characters')
+
+    def test_maintainer_hook_actions_and_environment(self):
+        for initrd in ('Yes', 'No'):
+            with self.subTest(initrd=initrd):
+                args = []
+                if initrd == 'No':
+                    fragment = self.base / 'no-initrd.config'
+                    fragment.write_text('# CONFIG_BLK_DEV_INITRD is not set\n')
+                    args = ['-c', str(fragment)]
+                    self.ok(self.build('--force-ledger-bypass', '--dry-run', *args))
+                    self.register_config()
+                self.ok(self.build(*args))
+                self.ok(self.package())
+                control = self.base / ('control-' + initrd)
+                subprocess.run(['dpkg-deb', '--control', str(next(self.out.glob('*.deb'))),
+                                str(control)], check=True, capture_output=True, timeout=10)
+                hooks = self.base / ('hooks-' + initrd)
+                log = self.base / ('hook-log-' + initrd)
+                env = dict(self.env, HOOK_LOG=str(log))
+                for script, action, ignored in (
+                    ('postinst', 'configure', ('abort-upgrade', 'abort-remove', 'abort-deconfigure')),
+                    ('postrm', 'remove', ('upgrade', 'failed-upgrade', 'abort-install', 'disappear')),
+                ):
+                    hookdir = hooks / (script + '.d')
+                    hookdir.mkdir(parents=True)
+                    recorder = hookdir / '10-record'
+                    recorder.write_text(
+                        '#!/usr/bin/env python3\nimport json, os, sys\n'
+                        'with open(os.environ["HOOK_LOG"], "a") as stream:\n'
+                        '    stream.write(json.dumps([os.environ["DEB_MAINT_PARAMS"], '
+                        'os.environ["INITRD"], os.environ["KERNELRELEASE"], sys.argv[1:]]) + "\\n")\n')
+                    recorder.chmod(0o755)
+                    maint = control / script
+                    subprocess.run(['sh', '-n', str(maint)], check=True, timeout=5)
+                    # Redirect hook paths only; no installed /boot or host hook is executed.
+                    maint.write_text(maint.read_text().replace('/etc/kernel', str(hooks)))
+                    before = log.read_text().splitlines() if log.exists() else []
+                    for skipped in ignored:
+                        subprocess.run(['sh', str(maint), skipped, 'old-version'], env=env,
+                                       check=True, capture_output=True, timeout=5)
+                    self.assertEqual(log.read_text().splitlines() if log.exists() else [], before)
+                    subprocess.run(['sh', str(maint), action, 'old-version'], env=env,
+                                   check=True, capture_output=True, timeout=5)
+                    lines = log.read_text().splitlines()
+                    self.assertEqual(len(lines), len(before) + 1)
+                    self.assertEqual(json.loads(lines[-1]), [
+                        action + ' old-version', initrd, '7.3.3-69-stable-lmi',
+                        ['7.3.3-69-stable-lmi', '/boot/vmlinuz-7.3.3-69-stable-lmi']])
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

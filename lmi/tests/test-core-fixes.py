@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""Inject transport and supplier failures into the actual core driver functions.
+
+Native stubs check resource ownership, lock order and bounded retry decisions.
+These offline checks do not replace DRM/DSI/PLL hardware fault injection.
+"""
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def function(path, name):
+    source = (ROOT / path).read_text()
+    start = re.search(r"^static [^\n]*\b" + name + r"\(", source, re.M).start()
+    opening = source.index("{", start)
+    depth, end = 1, opening + 1
+    while depth:
+        depth += (source[end] == "{") - (source[end] == "}")
+        end += 1
+    return source[start:end]
+
+
+COMMON = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+#define BIT(n) (1UL << (n))
+#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
+#define dev_err(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define dev_dbg(...) ((void)0)
+#define bt_dev_err(...) ((void)0)
+#define bt_dev_dbg(...) ((void)0)
+struct mutex { bool held; };
+static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
+static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+'''
+
+PANEL = r'''
+#define AMS667UU01_NUM_SUPPLIES 2
+#define AMS667UU01_ESD_MAX_RECOVERIES 3
+#define AMS667UU01_ESD_ARM_RETRY_DELAY 1000
+#define DRM_MODE_LINK_STATUS_BAD 1
+#define DRM_MODE_LINK_STATUS_GOOD 0
+struct regulator { int refs, fail_enable, fail_disable, enables; };
+struct regulator_bulk_data { struct regulator *consumer; const char *supply; };
+static int regulator_enable(struct regulator *r) {
+    if (r->fail_enable) return -EIO;
+    r->refs++; r->enables++; return 0;
+}
+static int regulator_disable(struct regulator *r) {
+    if (r->fail_disable) return -EIO;
+    assert(r->refs > 0); r->refs--; return 0;
+}
+struct work_struct { int unused; };
+struct delayed_work { struct work_struct work; };
+#define to_delayed_work(p) container_of(p, struct delayed_work, work)
+struct drm_crtc_state { bool active, mode_changed; };
+struct drm_crtc { struct drm_crtc_state *state; };
+struct drm_connector_state { struct drm_crtc *crtc; int link_status; };
+struct drm_device { int refs; };
+struct drm_connector {
+    struct drm_connector_state *state; struct drm_device *dev; int refs;
+};
+struct drm_modeset_acquire_ctx { int unused; };
+struct drm_panel { int unused; };
+struct mipi_dsi_device { int dev; void *ctx; };
+struct ams667uu01 {
+    struct drm_panel panel;
+    struct mipi_dsi_device *dsi;
+    struct regulator_bulk_data *supplies;
+    struct mutex lock;
+    bool powered, enabled, stopping, recovering, recovery_requested, esd_armed;
+    unsigned long supplies_enabled;
+    int last_error, esd_irq;
+    void *esd_gpio;
+    unsigned int esd_recoveries, esd_arm_retries;
+    u16 brightness;
+    struct delayed_work esd_recover_work, esd_arm_work;
+    struct drm_connector *connector;
+};
+static struct ams667uu01 *current;
+struct drm_plane { int unused; };
+struct drm_property_blob { int unused; };
+struct drm_plane_state { struct drm_property_blob *fb_damage_clips; };
+struct drm_atomic_commit {
+    struct drm_modeset_acquire_ctx *acquire_ctx;
+    struct drm_crtc_state crtc;
+    struct drm_connector_state connector;
+    struct drm_plane_state plane;
+};
+static struct drm_atomic_commit atomic_state;
+#define for_each_new_plane_in_state(s,p,ps,i) \
+    for (i = 0, p = NULL, ps = &(s)->plane; (void)p, i < 1; i++)
+#define for_each_new_connector_in_state(s,c,cs,i) \
+    for (i = 0, c = NULL, cs = &(s)->connector; (void)c, i < 1; i++)
+static int init_error, off_error, reset_count, brightness_error;
+static unsigned int recover_queued, arm_queued, last_delay, notifications, commits;
+static int gpio_value = 1, modeset_error, deadlocks;
+static bool kms_locked;
+static struct drm_atomic_commit *drm_atomic_commit_alloc(struct drm_device *d) {
+    assert(kms_locked);
+    memset(&atomic_state, 0, sizeof(atomic_state));
+    atomic_state.plane.fb_damage_clips = (void *)1;
+    return &atomic_state;
+}
+#define IS_ERR(p) false
+#define PTR_ERR(p) (-EIO)
+static void drm_atomic_commit_put(struct drm_atomic_commit *s) { }
+static struct drm_crtc_state *drm_atomic_get_crtc_state(struct drm_atomic_commit *s,
+                                                       struct drm_crtc *c) { return &s->crtc; }
+static int drm_atomic_add_affected_connectors(struct drm_atomic_commit *s,
+                                              struct drm_crtc *c) { return 0; }
+static int drm_atomic_add_affected_planes(struct drm_atomic_commit *s,
+                                          struct drm_crtc *c) { return 0; }
+static void drm_property_replace_blob(struct drm_property_blob **p, void *v) { *p = v; }
+static int drm_atomic_commit(struct drm_atomic_commit *s);
+
+static void *system_dfl_wq;
+static struct ams667uu01 *to_ams667uu01(struct drm_panel *p) {
+    return container_of(p, struct ams667uu01, panel);
+}
+static void usleep_range(int a, int b) { }
+static void ams667uu01_assert_reset(struct ams667uu01 *c) { reset_count++; }
+static void ams667uu01_hw_reset(struct ams667uu01 *c) { }
+static int ams667uu01_on(struct ams667uu01 *c, u16 b) { return init_error; }
+static int ams667uu01_off(struct ams667uu01 *c) { return off_error; }
+static int ams667uu01_write_brightness(struct ams667uu01 *c, u16 b) {
+    return brightness_error;
+}
+static void disable_irq_nosync(int irq) { }
+static int gpiod_get_value_cansleep(void *g) { return gpio_value; }
+static void mod_delayed_work(void *q, struct delayed_work *w, unsigned int d) {
+    if (w == &current->esd_recover_work) { recover_queued++; last_delay = d; }
+    else { assert(w == &current->esd_arm_work); arm_queued++; }
+}
+static void ams667uu01_esd_schedule_arm(struct ams667uu01 *c);
+static void drm_connector_get(struct drm_connector *c) { c->refs++; }
+static void drm_connector_put(struct drm_connector *c) { assert(c->refs > 0); c->refs--; }
+static void drm_dev_get(struct drm_device *d) { d->refs++; }
+static void drm_dev_put(struct drm_device *d) { assert(d->refs > 0); d->refs--; }
+static bool drm_dev_enter(struct drm_device *d, int *idx) { *idx = 0; return true; }
+static void drm_dev_exit(int idx) { }
+static void drm_modeset_acquire_init(struct drm_modeset_acquire_ctx *c, int flags) { }
+static int drm_modeset_lock_all_ctx(struct drm_device *d,
+                                    struct drm_modeset_acquire_ctx *a) {
+    assert(!current->lock.held && !current->recovering && !kms_locked);
+    if (deadlocks) { deadlocks--; return -EDEADLK; }
+    kms_locked = true; return 0;
+}
+static int drm_modeset_backoff(struct drm_modeset_acquire_ctx *a) {
+    kms_locked = false; return 0;
+}
+static void drm_modeset_drop_locks(struct drm_modeset_acquire_ctx *a) { kms_locked = false; }
+static void drm_modeset_acquire_fini(struct drm_modeset_acquire_ctx *a) { }
+static void drm_kms_helper_connector_hotplug_event(struct drm_connector *c) {
+    assert(!kms_locked && !current->lock.held); notifications++;
+}
+struct backlight_device { struct mipi_dsi_device *dsi; u16 brightness; };
+static void *bl_get_data(struct backlight_device *b) { return b->dsi; }
+static void *mipi_dsi_get_drvdata(struct mipi_dsi_device *d) { return d->ctx; }
+static u16 backlight_get_brightness(struct backlight_device *b) { return b->brightness; }
+'''
+
+PANEL_COMMIT = r'''
+static void ams667uu01_esd_schedule_arm(struct ams667uu01 *c) {
+    if (ams667uu01_esd_active(c))
+        mod_delayed_work(system_dfl_wq, &c->esd_arm_work, 1000);
+}
+static int drm_atomic_commit(struct drm_atomic_commit *s) {
+    assert(kms_locked && current->recovering && !current->lock.held);
+    assert(s->crtc.mode_changed && !s->plane.fb_damage_clips);
+    assert(s->connector.link_status == DRM_MODE_LINK_STATUS_GOOD);
+    commits++;
+    if (modeset_error) return modeset_error;
+    ams667uu01_disable(&current->panel);
+    if (!ams667uu01_unprepare(&current->panel)) {
+        if (!ams667uu01_prepare(&current->panel)) {
+            ams667uu01_enable(&current->panel);
+            struct backlight_device bl = {current->dsi, current->brightness};
+            ams667uu01_bl_update(&bl);
+        }
+    }
+    return 0; /* DRM does not propagate panel callback errors. */
+}
+'''
+
+PANEL_TEST = r'''
+int main(void) {
+    struct regulator rails[2] = {0};
+    struct regulator_bulk_data supplies[2] = {{&rails[0], "vddio"}, {&rails[1], "vci"}};
+    struct drm_crtc_state crtc_state = {.active = true};
+    struct drm_crtc crtc = {&crtc_state};
+    struct drm_connector_state conn_state = {&crtc, 0};
+    struct drm_device dev = {0};
+    struct drm_connector conn = {&conn_state, &dev, 0};
+    struct mipi_dsi_device dsi = {0};
+    struct ams667uu01 ctx = {.dsi = &dsi, .supplies = supplies,
+                            .connector = &conn, .esd_gpio = &ctx};
+    struct backlight_device bl = {&dsi, 1200};
+    current = &ctx; dsi.ctx = &ctx;
+
+    /* Second-rail enable failure must unwind the first rail. */
+    rails[1].fail_enable = 1;
+    assert(ams667uu01_prepare(&ctx.panel) == -EIO);
+    assert(!ctx.powered && !ctx.supplies_enabled && rails[0].refs == 0);
+    assert(ams667uu01_bl_update(&bl) == -EIO);
+
+    /* A failed rollback retains its exact reference, without re-enabling. */
+    rails[0].fail_disable = 1;
+    assert(ams667uu01_prepare(&ctx.panel) == -EIO);
+    assert(ctx.supplies_enabled == BIT(0) && rails[0].refs == 1);
+    int enables = rails[0].enables;
+    assert(ams667uu01_prepare(&ctx.panel) == -EIO);
+    assert(rails[0].enables == enables && rails[0].refs == 1);
+    rails[0].fail_disable = rails[1].fail_enable = 0;
+    assert(!ams667uu01_prepare(&ctx.panel));
+    assert(!ams667uu01_enable(&ctx.panel));
+    assert(rails[0].refs == 1 && rails[1].refs == 1);
+
+    /* A failed upper rail must leave the remaining shutdown order intact. */
+    rails[1].fail_disable = 1;
+    assert(ams667uu01_unprepare(&ctx.panel) == -EIO);
+    assert(ctx.supplies_enabled == (BIT(0) | BIT(1)));
+    assert(rails[0].refs == 1 && rails[1].refs == 1);
+    rails[1].fail_disable = 0;
+
+    /* Per-rail shutdown survives partial failure and retries the held rail. */
+    rails[0].fail_disable = 1;
+    assert(ams667uu01_unprepare(&ctx.panel) == -EIO);
+    assert(ctx.supplies_enabled == BIT(0));
+    assert(rails[0].refs == 1 && rails[1].refs == 0 && !ctx.powered);
+    rails[0].fail_disable = 0;
+    assert(!ams667uu01_prepare(&ctx.panel));
+    assert(rails[0].refs == 1 && rails[1].refs == 1);
+    assert(!ams667uu01_enable(&ctx.panel));
+
+    /* Failure after one recovery keeps retrying with no powered/enabled panel. */
+    init_error = -EIO; recover_queued = notifications = commits = 0;
+    for (unsigned int attempt = 1; attempt <= 3; attempt++) {
+        ams667uu01_esd_recover(&ctx.esd_recover_work.work);
+        assert(ctx.esd_recoveries == attempt && commits == attempt);
+        assert(!ctx.powered && !ctx.enabled && !ctx.recovering);
+        assert(ctx.last_error == -EIO && conn_state.link_status == DRM_MODE_LINK_STATUS_BAD);
+        assert(ams667uu01_bl_update(&bl) == -EIO);
+        assert(ctx.recovery_requested == (attempt < 3));
+        assert(recover_queued == (attempt < 3 ? attempt : 2));
+        if (attempt < 3) assert(last_delay == (1000U << (attempt - 1)));
+    }
+    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
+    assert(commits == 3 && notifications == 3 && !dev.refs && !conn.refs);
+
+    /* An external full modeset resets the fault and permits another incident. */
+    init_error = 0;
+    assert(!ams667uu01_prepare(&ctx.panel));
+    assert(!ams667uu01_enable(&ctx.panel));
+    assert(!ctx.last_error && !ctx.esd_recoveries);
+    deadlocks = 1;
+    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
+    assert(ctx.powered && ctx.enabled && !ctx.last_error && !ctx.recovery_requested);
+    assert(!ctx.recovering && !kms_locked && !dev.refs && !conn.refs);
+
+    /* Failed brightness restoration is a failed recovery, with a retry. */
+    ctx.esd_recoveries = 0; brightness_error = -EIO;
+    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
+    assert(ctx.last_error == -EIO && ctx.recovery_requested);
+    assert(ams667uu01_bl_update(&bl) == -EIO);
+    brightness_error = 0;
+    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
+    assert(!ctx.last_error && !ctx.recovery_requested);
+
+    /* A continuously asserted line cannot cause unlimited successful resets. */
+    ctx.esd_recoveries = 3;
+    unsigned int before = commits;
+    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
+    assert(commits == before && ctx.last_error == -EIO);
+
+    /* An external blank cancels a pending retry even if it was already queued. */
+    ctx.last_error = 0; ctx.esd_recoveries = 0;
+    ctx.recovery_requested = true;
+    ams667uu01_disable(&ctx.panel);
+    assert(!ctx.recovery_requested);
+    ams667uu01_unprepare(&ctx.panel);
+    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
+    assert(commits == before && !ctx.supplies_enabled);
+
+    /* A stale event after blanking, or shutdown, cannot power the panel up. */
+    crtc_state.active = false;
+    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
+    ctx.stopping = true;
+    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
+    assert(commits == before && !ctx.lock.held);
+    puts("panel: regulator rollback, partial disable, fault reporting, 3 retries, lock backoff and cancellation passed");
+}
+'''
+
+QCA = r'''
+#define HCI_EV_CMD_COMPLETE 14
+#define HCI_EV_VENDOR 255
+#define HCI_EVENT_HDR_SIZE 2
+#define QCA_SET_BAUDRATE_OP 0xfc48
+#define QCA_SSR_DUMP_HANDLE 0x0108
+#define CMD_TRANS_TIMEOUT 100
+#define msecs_to_jiffies(n) (n)
+enum { QCA_BAUDRATE_PENDING, QCA_DROP_VENDOR_EVENT };
+enum qca_speed_type { QCA_INIT_SPEED, QCA_OPER_SPEED };
+enum qca_btsoc_type { QCA_QCA6390, QCA_WCN3950, QCA_WCN3988, QCA_WCN3990,
+    QCA_WCN3991, QCA_WCN3998, QCA_WCN6750, QCA_WCN6855, QCA_WCN7850 };
+struct completion { bool done; };
+struct qca_data { unsigned long flags; struct completion baudrate_done, drop_ev_comp; int baudrate_status; };
+struct hci_dev { void *data; };
+struct hci_uart { struct qca_data *priv; struct hci_dev *hdev; };
+struct hci_event_hdr { u8 evt, plen; };
+struct hci_ev_cmd_complete { u8 ncmd; uint16_t opcode; } __attribute__((packed));
+struct sk_buff { unsigned int len; u8 data[8]; };
+static int forwarded, freed;
+static bool flow_disabled, speed_changed, wait_result = true;
+static int baudrate_send_error;
+static void *hci_get_drvdata(struct hci_dev *d) { return d->data; }
+static unsigned int le16_to_cpu(uint16_t v) { return v; }
+static int get_unaligned_be16(const u8 *p) { return p[0] * 256 + p[1]; }
+static bool test_bit(int bit, unsigned long *v) { return !!(*v & BIT(bit)); }
+static bool test_and_clear_bit(int bit, unsigned long *v) {
+    bool old = test_bit(bit, v); *v &= ~BIT(bit); return old;
+}
+static void clear_bit(int bit, unsigned long *v) { *v &= ~BIT(bit); }
+static void set_bit(int bit, unsigned long *v) { *v |= BIT(bit); }
+static void complete(struct completion *c) { c->done = true; }
+static void reinit_completion(struct completion *c) { c->done = false; }
+static void kfree_skb(struct sk_buff *s) { freed++; }
+static int hci_recv_frame(struct hci_dev *d, struct sk_buff *s) { forwarded++; return 0; }
+static int qca_controller_memdump_event(struct hci_dev *d, struct sk_buff *s) { return 0; }
+static enum qca_btsoc_type qca_soc_type(struct hci_uart *h) { return QCA_QCA6390; }
+static unsigned int qca_get_speed(struct hci_uart *h, enum qca_speed_type t) { return 3000000; }
+static unsigned int qca_get_baudrate_value(unsigned int s) { return 14; }
+static void hci_uart_set_flow_control(struct hci_uart *h, bool b) { flow_disabled = b; }
+static void host_set_baudrate(struct hci_uart *h, unsigned int s) { speed_changed = true; }
+static int bt_to_errno(int n) { return EIO; }
+static int qca_recv_event(struct hci_dev *d, struct sk_buff *s);
+static int response_status;
+static int qca_set_baudrate(struct hci_dev *d, unsigned int baud) {
+    assert(flow_disabled && !speed_changed);
+    if (baudrate_send_error) return baudrate_send_error;
+    if (wait_result) {
+        struct sk_buff s = {.len=6, .data={14, 4, 1, 0x48, 0xfc, response_status}};
+        qca_recv_event(d, &s);
+    }
+    return 0;
+}
+static bool wait_for_completion_timeout(struct completion *c, unsigned int t) {
+    assert(speed_changed && !flow_disabled);
+    return c->done;
+}
+'''
+
+QCA_TEST = r'''
+int main(void) {
+    struct qca_data qca = {0};
+    struct hci_dev hdev;
+    struct hci_uart hu = {&qca, &hdev}; hdev.data = &hu;
+    for (int status = 0; status < 256; status++) {
+        struct sk_buff s = {.len=6, .data={14,4,1,0x48,0xfc,status}};
+        set_bit(QCA_BAUDRATE_PENDING, &qca.flags);
+        reinit_completion(&qca.baudrate_done);
+        assert(!qca_recv_event(&hdev, &s));
+        assert(qca.baudrate_status == status && qca.baudrate_done.done);
+        assert(!test_bit(QCA_BAUDRATE_PENDING, &qca.flags) && !forwarded);
+    }
+    assert(freed == 256);
+    struct sk_buff malformed = {.len=5, .data={14,3,1,0x48,0xfc}};
+    set_bit(QCA_BAUDRATE_PENDING, &qca.flags);
+    qca_recv_event(&hdev, &malformed);
+    assert(qca.baudrate_status == -EPROTO && !forwarded);
+    struct sk_buff other = {.len=6, .data={14,4,1,0x03,0x0c,0}};
+    set_bit(QCA_BAUDRATE_PENDING, &qca.flags);
+    qca_recv_event(&hdev, &other);
+    assert(forwarded == 1 && test_bit(QCA_BAUDRATE_PENDING, &qca.flags));
+    clear_bit(QCA_BAUDRATE_PENDING, &qca.flags);
+    other.data[3] = 0x48; other.data[4] = 0xfc;
+    qca_recv_event(&hdev, &other);
+    assert(forwarded == 2);
+    for (int status = 0; status < 256; status++) {
+        flow_disabled = speed_changed = false; response_status = status;
+        int result = qca_set_speed(&hu, QCA_OPER_SPEED);
+        assert((result == 0) == (status == 0 || status == 1));
+        assert(speed_changed && !flow_disabled);
+    }
+    wait_result = false; speed_changed = false;
+    assert(qca_set_speed(&hu, QCA_OPER_SPEED) == -ETIMEDOUT);
+    assert(!flow_disabled && test_bit(QCA_BAUDRATE_PENDING, &qca.flags));
+    baudrate_send_error = -ENOMEM; speed_changed = false;
+    assert(qca_set_speed(&hu, QCA_OPER_SPEED) == -ENOMEM);
+    assert(!flow_disabled && !test_bit(QCA_BAUDRATE_PENDING, &qca.flags));
+    puts("qca: all 256 statuses, malformed/nonmatching/normal HCI responses, bounded wait and RTS cleanup passed");
+}
+'''
+
+CLOCK = r'''
+#define __init
+#define CLK_OPS_PARENT_ENABLE BIT(0)
+#define CLK_IGNORE_UNUSED BIT(1)
+#define lockdep_assert_held(p) ((void)0)
+#define trace_clk_disable(c) ((void)0)
+#define trace_clk_disable_complete(c) ((void)0)
+#define pr_debug(...) ((void)0)
+struct clk_hw { int unused; };
+struct clk_ops { void (*disable_unused)(struct clk_hw *); void (*disable)(struct clk_hw *); };
+struct clk_core { struct clk_core *children, *parent; unsigned long flags; unsigned int enable_count;
+    const struct clk_ops *ops; struct clk_hw *hw; const char *name; };
+#define hlist_for_each_entry(child, head, member) for (child = *(head); child; child = NULL)
+static int parent_error, parent_refs, disables;
+static void disable(struct clk_hw *h) { disables++; }
+static int clk_core_prepare_enable(struct clk_core *c) {
+    if (parent_error) return parent_error;
+    parent_refs++; return 0;
+}
+static void clk_core_disable_unprepare(struct clk_core *c) { assert(parent_refs > 0); parent_refs--; }
+static unsigned long clk_enable_lock(void) { return 0; }
+static void clk_enable_unlock(unsigned long f) { }
+static bool clk_core_is_enabled(struct clk_core *c) { return true; }
+'''
+
+CLOCK_TEST = r'''
+int main(void) {
+    struct clk_ops ops = {.disable = disable};
+    struct clk_core parent = {0}, child = {.parent = &parent, .ops = &ops,
+        .flags = CLK_OPS_PARENT_ENABLE};
+    parent_error = -EIO;
+    clk_disable_unused_subtree(&child);
+    assert(!disables && !parent_refs);
+    parent_error = 0;
+    clk_disable_unused_subtree(&child);
+    assert(disables == 1 && !parent_refs);
+    child.enable_count = 1;
+    clk_disable_unused_subtree(&child);
+    assert(disables == 1 && !parent_refs);
+    child.enable_count = 0; child.flags |= CLK_IGNORE_UNUSED;
+    clk_disable_unused_subtree(&child);
+    assert(disables == 1 && !parent_refs);
+    puts("clk: failed parent enable never disables/unprepares it; successful and skip paths balance references");
+}
+'''
+
+
+class CoreFixes(unittest.TestCase):
+    def compile_run(self, source):
+        cc = shutil.which("cc")
+        if not cc:
+            self.skipTest("native C compiler is required")
+        with tempfile.TemporaryDirectory(prefix="lmi-core-test-") as directory:
+            path = Path(directory) / "test.c"
+            path.write_text(COMMON + source)
+            subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                            "-Wno-unused-parameter", "-Wno-unused-function",
+                            str(path), "-o", str(path.with_suffix(""))], check=True)
+            subprocess.run([str(path.with_suffix(""))], check=True, timeout=10)
+
+    def test_panel_faults(self):
+        path = "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c"
+        names = ["ams667uu01_disable_supplies", "ams667uu01_power_on",
+                 "ams667uu01_power_off", "ams667uu01_esd_disarm",
+                 "ams667uu01_esd_active", "ams667uu01_prepare",
+                 "ams667uu01_enable", "ams667uu01_disable", "ams667uu01_unprepare",
+                 "ams667uu01_bl_update"]
+        self.compile_run(PANEL + "\n".join(function(path, n) for n in names)
+                         + PANEL_COMMIT + function(path, "ams667uu01_esd_commit")
+                         + function(path, "ams667uu01_esd_recover")
+                         + PANEL_TEST)
+
+    def test_raw_baudrate_status_and_speed(self):
+        path = "drivers/bluetooth/hci_qca.c"
+        self.compile_run(QCA + function(path, "qca_recv_event")
+                         + function(path, "qca_set_speed") + QCA_TEST)
+
+    def test_unused_clock_parent_failure(self):
+        self.compile_run(CLOCK + function("drivers/clk/clk.c", "clk_disable_unused_subtree")
+                         + CLOCK_TEST)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

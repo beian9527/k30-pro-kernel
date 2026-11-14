@@ -170,65 +170,7 @@ if ! grep -Fqx "#define UTS_RELEASE \"${KERNELRELEASE}\"" "${OUT_DIR}/include/ge
     exit 1
 fi
 
-# The completion stamp binds the packaged artifacts to the build that produced
-# them.  Without it a failed or interrupted build can leave an old vmlinuz next
-# to a freshly regenerated .config, and the ledger checks below would still pass.
-BUILD_STAMP="${OUT_DIR}/.build-complete"
-# Initialised up front: the stamp is optional under --force-ledger-bypass, and
-# `set -u` must not turn a missing stamp into an unbound-variable crash.
-STAMP_RELEASE=""
-STAMP_COMMIT=""
-STAMP_CONFIG=""
-STAMP_SCHEME=""
-STAMP_HASH_ABI=""
-CUR_COMMIT_STAMP=""
-CUR_CONFIG_STAMP=""
-if [ ! -s "$BUILD_STAMP" ]; then
-    if [ $BYPASS_LEDGER -eq 1 ]; then
-        echo "WARNING: missing build completion stamp; packaging unverified artifacts" >&2
-    else
-        echo "FATAL: ${BUILD_STAMP} is missing; run build-kernel.sh to completion first" >&2
-        exit 1
-    fi
-else
-    STAMP_RELEASE="$(awk -F= '$1 == "kernelrelease" { print $2 }' "$BUILD_STAMP")"
-    STAMP_COMMIT="$(awk -F= '$1 == "commit" { print $2 }' "$BUILD_STAMP")"
-    STAMP_CONFIG="$(awk -F= '$1 == "config_sha256" { print $2 }' "$BUILD_STAMP")"
-    CUR_COMMIT_STAMP="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
-    STAMP_SCHEME="$(awk -F= '$1 == "config_hash_scheme" { print $2 }' "$BUILD_STAMP")"
-    STAMP_HASH_ABI="$(awk -F= '$1 == "config_hash_abi" { print $2 }' "$BUILD_STAMP")"
-    if [ -z "$STAMP_HASH_ABI" ]; then
-        # 7.3.3-66-stable-lmi -> 66; the release always carries the ABI.
-        STAMP_HASH_ABI="${KERNELRELEASE#*-}"
-        STAMP_HASH_ABI="${STAMP_HASH_ABI%%-*}"
-    fi
-    # The expected token comes from the ledger module, never from a literal, so
-    # the build and the packager cannot drift apart (BLD-06).
-    REQUIRED_STAMP_SCHEME="$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-scheme --abi "$STAMP_HASH_ABI")"
-    if [ "$STAMP_SCHEME" != "$REQUIRED_STAMP_SCHEME" ]; then
-        echo "FATAL: build stamp has no ${REQUIRED_STAMP_SCHEME} config hash (scheme='${STAMP_SCHEME:-<missing>}')" >&2
-        echo "       Rebuild with the current build-kernel.sh; raw-hash stamps are obsolete." >&2
-        exit 1
-    fi
-    CUR_CONFIG_STAMP="$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-config "${OUT_DIR}/.config" --abi "$STAMP_HASH_ABI")"
-    if [ "$STAMP_RELEASE" != "$KERNELRELEASE" ] ||
-       [ "$STAMP_COMMIT" != "$CUR_COMMIT_STAMP" ] ||
-       [ "$STAMP_CONFIG" != "$CUR_CONFIG_STAMP" ]; then
-        echo "ERROR: build completion stamp does not match the current artifacts" >&2
-        echo "       stamp release: ${STAMP_RELEASE:-<missing>} / compiled: ${KERNELRELEASE}" >&2
-        echo "       stamp commit:  ${STAMP_COMMIT:-<missing>} / current:  ${CUR_COMMIT_STAMP}" >&2
-        echo "       stamp config:  ${STAMP_CONFIG:-<missing>} / current:  ${CUR_CONFIG_STAMP}" >&2
-        if [ $BYPASS_LEDGER -eq 1 ]; then
-            echo "WARNING: stale build stamp accepted via --force-ledger-bypass" >&2
-        else
-            echo "FATAL: refusing to package stale or mixed build artifacts" >&2
-            exit 1
-        fi
-    else
-        python3 "$REPO_ROOT/lmi/scripts/payload_manifest.py" verify "$OUT_DIR" "$KERNELRELEASE"
-        echo "  [OK] Build completion stamp verified"
-    fi
-fi
+lmi_check_build_complete "$REPO_ROOT" "$OUT_DIR" "$KERNELRELEASE" "$BYPASS_LEDGER"
 
 # Assertions against kernel-abi.ledger
 if [ -f "${LEDGER_FILE}" ] && [ -n "${LEDGER_KERNELRELEASE:-}" ]; then
@@ -251,10 +193,13 @@ if [ -f "${LEDGER_FILE}" ] && [ -n "${LEDGER_KERNELRELEASE:-}" ]; then
     # 2. Git commit check
     if [ -n "${LEDGER_COMMIT:-}" ]; then
         CUR_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
-        if [ -z "$CUR_COMMIT" ]; then
+        if ! RESOLVED_LEDGER_COMMIT="$(lmi_resolve_commit "$REPO_ROOT" "$LEDGER_COMMIT")"; then
+            lmi_source_state_error "$BYPASS_LEDGER" \
+                "ledger commit '$LEDGER_COMMIT' does not resolve to a unique commit" || exit 1
+        elif [ -z "$CUR_COMMIT" ]; then
             echo "FATAL: cannot verify kernel source commit against kernel-abi.ledger" >&2
             [ $BYPASS_LEDGER -eq 1 ] || exit 1
-        elif [ "$CUR_COMMIT" != "$LEDGER_COMMIT" ]; then
+        elif [ "$CUR_COMMIT" != "$RESOLVED_LEDGER_COMMIT" ]; then
             echo "ERROR: Git commit mismatch against kernel-abi.ledger (ABI ${LEDGER_ABI})!" >&2
             echo "       Current repo commit: ${CUR_COMMIT:0:12} (${CUR_COMMIT})" >&2
             echo "       Ledger recorded:     ${LEDGER_COMMIT}" >&2
@@ -503,13 +448,25 @@ sed -i "s|@KERNELRELEASE@|${KERNELRELEASE}|g" "${PKG_DIR}/DEBIAN/prerm"
 chmod 0755 "${PKG_DIR}/DEBIAN/prerm"
 
 # 6. Generate Debian maintainer scripts (postinst and postrm)
+INITRD=No
+if grep -q '^CONFIG_BLK_DEV_INITRD=y$' "${OUT_DIR}/.config"; then
+    INITRD=Yes
+fi
+
 cat > "${PKG_DIR}/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
 
-# Debian standard kernel hook execution
-# export KERNELRELEASE
+# Match scripts/package/builddeb's kernel hook environment.
+export DEB_MAINT_PARAMS="$*"
+export INITRD=@INITRD@
 export KERNELRELEASE="@KERNELRELEASE@"
+
+# Local ESP hooks do not interpret DEB_MAINT_PARAMS themselves.
+case "${1:-}" in
+    configure) ;;
+    *) exit 0 ;;
+esac
 
 if [ -d /etc/kernel/postinst.d ]; then
     run-parts --report --exit-on-error --arg="@KERNELRELEASE@" --arg="/boot/vmlinuz-@KERNELRELEASE@" /etc/kernel/postinst.d || exit $?
@@ -517,14 +474,23 @@ fi
 
 exit 0
 EOF
-sed -i "s|@KERNELRELEASE@|${KERNELRELEASE}|g" "${PKG_DIR}/DEBIAN/postinst"
+sed -i -e "s|@KERNELRELEASE@|${KERNELRELEASE}|g" \
+    -e "s|@INITRD@|${INITRD}|g" "${PKG_DIR}/DEBIAN/postinst"
 chmod 0755 "${PKG_DIR}/DEBIAN/postinst"
 
 cat > "${PKG_DIR}/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
 set -e
 
+export DEB_MAINT_PARAMS="$*"
+export INITRD=@INITRD@
 export KERNELRELEASE="@KERNELRELEASE@"
+
+# In particular, postrm upgrade must not remove or republish boot artifacts.
+case "${1:-}" in
+    remove|purge) ;;
+    *) exit 0 ;;
+esac
 
 if [ -d /etc/kernel/postrm.d ]; then
     run-parts --report --exit-on-error --arg="@KERNELRELEASE@" --arg="/boot/vmlinuz-@KERNELRELEASE@" /etc/kernel/postrm.d || exit $?
@@ -532,7 +498,8 @@ fi
 
 exit 0
 EOF
-sed -i "s|@KERNELRELEASE@|${KERNELRELEASE}|g" "${PKG_DIR}/DEBIAN/postrm"
+sed -i -e "s|@KERNELRELEASE@|${KERNELRELEASE}|g" \
+    -e "s|@INITRD@|${INITRD}|g" "${PKG_DIR}/DEBIAN/postrm"
 chmod 0755 "${PKG_DIR}/DEBIAN/postrm"
 
 # 6. Debian changelog (required by policy 12.7 for every binary package).

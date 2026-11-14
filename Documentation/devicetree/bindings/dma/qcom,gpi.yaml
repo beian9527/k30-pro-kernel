@@ -87,10 +87,12 @@ properties:
   qcom,gpi-ee-offset:
     $ref: /schemas/types.yaml#/definitions/uint32
     description:
-      Offset of this execution environment's GPI register block inside the
-      controller's register window.  When omitted, the offset described by
-      the SoC match data is used.
+      Offset subtracted from the standard GPI register offsets.  Register
+      addresses are the reg base plus the standard register offset minus
+      this value.  When omitted, the offset described by the SoC match data
+      is used.
     maximum: 0x20000
+    multipleOf: 4
 
   dma-coherent: true
 

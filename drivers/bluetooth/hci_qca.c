@@ -74,7 +74,7 @@
 enum qca_flags {
 	QCA_IBS_DISABLED,
 	QCA_DROP_VENDOR_EVENT,
-	QCA_DROP_BAUDRATE_EVENT,
+	QCA_BAUDRATE_PENDING,
 	QCA_SUSPENDING,
 	QCA_MEMDUMP_COLLECTION,
 	QCA_HW_ERROR_EVENT,
@@ -164,6 +164,8 @@ struct qca_data {
 	struct qca_memdump_info *qca_memdump;
 	unsigned long flags;
 	struct completion drop_ev_comp;
+	struct completion baudrate_done;
+	int baudrate_status;
 	wait_queue_head_t suspend_wait_q;
 	enum qca_memdump_states memdump_state;
 	struct mutex hci_memdump_lock;
@@ -611,6 +613,7 @@ static int qca_open(struct hci_uart *hu)
 
 	qca->hu = hu;
 	init_completion(&qca->drop_ev_comp);
+	init_completion(&qca->baudrate_done);
 
 	/* Assume we start with both sides asleep -- extra wakes OK */
 	qca->tx_ibs_state = HCI_IBS_TX_ASLEEP;
@@ -1223,24 +1226,20 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 	struct qca_data *qca = hu->priv;
 	struct hci_event_hdr *hdr = (void *)skb->data;
 
-	/* The baudrate request is sent directly through the transport queue.
-	 * Its completion must not complete an unrelated queued HCI command.
-	 */
+	/* Raw baudrate responses belong to the transport, regardless of status. */
 	if (hdr->evt == HCI_EV_CMD_COMPLETE &&
-	    hdr->plen == sizeof(struct hci_ev_cmd_complete) + 1 &&
-	    skb->len == HCI_EVENT_HDR_SIZE +
-			sizeof(struct hci_ev_cmd_complete) + 1) {
+	    skb->len >= HCI_EVENT_HDR_SIZE + sizeof(struct hci_ev_cmd_complete)) {
 		struct hci_ev_cmd_complete *ev = (void *)(skb->data +
 							HCI_EVENT_HDR_SIZE);
 
-		/* The QCA6390 ROM can acknowledge the raw request with
-		 * Unknown HCI Command; subsequent firmware setup verifies
-		 * communication at the new speed. Preserve other errors.
-		 */
 		if (le16_to_cpu(ev->opcode) == QCA_SET_BAUDRATE_OP &&
-		    (!skb->data[skb->len - 1] ||
-		     skb->data[skb->len - 1] == 0x01) &&
-		    test_and_clear_bit(QCA_DROP_BAUDRATE_EVENT, &qca->flags)) {
+		    test_and_clear_bit(QCA_BAUDRATE_PENDING, &qca->flags)) {
+			if (hdr->plen != sizeof(*ev) + 1 ||
+			    skb->len != HCI_EVENT_HDR_SIZE + sizeof(*ev) + 1)
+				qca->baudrate_status = -EPROTO;
+			else
+				qca->baudrate_status = skb->data[skb->len - 1];
+			complete(&qca->baudrate_done);
 			kfree_skb(skb);
 			return 0;
 		}
@@ -1553,7 +1552,9 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 
 		switch (soc_type) {
 		case QCA_QCA6390:
-			set_bit(QCA_DROP_BAUDRATE_EVENT, &qca->flags);
+			reinit_completion(&qca->baudrate_done);
+			qca->baudrate_status = -ETIMEDOUT;
+			set_bit(QCA_BAUDRATE_PENDING, &qca->flags);
 			break;
 
 		case QCA_WCN3990:
@@ -1569,7 +1570,7 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 		bt_dev_dbg(hu->hdev, "Set UART speed to %d", speed);
 		ret = qca_set_baudrate(hu->hdev, qca_baudrate);
 		if (ret) {
-			clear_bit(QCA_DROP_BAUDRATE_EVENT, &qca->flags);
+			clear_bit(QCA_BAUDRATE_PENDING, &qca->flags);
 			goto error;
 		}
 
@@ -1591,6 +1592,35 @@ error:
 
 		default:
 			break;
+		}
+
+		if (ret) {
+			clear_bit(QCA_DROP_VENDOR_EVENT, &qca->flags);
+			return ret;
+		}
+
+		if (soc_type == QCA_QCA6390) {
+			if (!wait_for_completion_timeout(&qca->baudrate_done,
+							 CMD_TRANS_TIMEOUT)) {
+				bt_dev_err(hu->hdev,
+					   "Baudrate opcode 0x%04x timed out after host switch",
+					   QCA_SET_BAUDRATE_OP);
+				return -ETIMEDOUT;
+			}
+
+			ret = qca->baudrate_status;
+			/*
+			 * This ROM reports Unknown HCI Command even though it
+			 * switches speed. The version query in setup must succeed
+			 * before accepting that compatibility response.
+			 */
+			if (ret && ret != 0x01) {
+				bt_dev_err(hu->hdev,
+					   "Baudrate opcode 0x%04x status %d after host switch",
+					   QCA_SET_BAUDRATE_OP, ret);
+				return ret < 0 ? ret : -bt_to_errno(ret);
+			}
+			ret = 0;
 		}
 
 		switch (soc_type) {
@@ -2066,6 +2096,16 @@ retry:
 			goto out;
 	}
 
+	if (soc_type == QCA_QCA6390 && qca->baudrate_status == 0x01 &&
+	    get_soc_ver(ver.soc_id, ver.rom_ver) != 0x02000200) {
+		bt_dev_err(hdev,
+			   "Baudrate opcode 0x%04x status 0x01 unsupported on ROM 0x%08x",
+			   QCA_SET_BAUDRATE_OP,
+			   get_soc_ver(ver.soc_id, ver.rom_ver));
+		ret = -EIO;
+		goto out;
+	}
+
 	/* Setup patch / NVM configurations */
 	ret = qca_uart_setup(hdev, qca_baudrate, soc_type, ver,
 			firmware_name, rampatch_name);
@@ -2092,9 +2132,9 @@ retry:
 	}
 
 out:
-	clear_bit(QCA_DROP_BAUDRATE_EVENT, &qca->flags);
 	if (ret) {
 		qca_power_off(hu);
+		clear_bit(QCA_BAUDRATE_PENDING, &qca->flags);
 
 		if (retries < MAX_INIT_RETRIES) {
 			bt_dev_warn(hdev, "Retry BT power ON:%d", retries);

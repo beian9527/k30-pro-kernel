@@ -15,7 +15,6 @@
 #include <sound/soc-dapm.h>
 #include <sound/tlv.h>
 #include <linux/of_clk.h>
-#include <linux/sort.h>
 #include <linux/clk-provider.h>
 
 #include "lpass-macro-common.h"
@@ -886,14 +885,6 @@ static const struct snd_kcontrol_new rx_int2_2_interp_mux =
 		SOC_DAPM_ENUM("rx_int2_2_interp", rx_int2_2_interp_enum);
 static const struct snd_kcontrol_new rx_mix_tx0_mux =
 		SOC_DAPM_ENUM("RX MIX TX0_MUX Mux", rx_mix_tx0_mux_enum);
-
-static int rx_reg_default_cmp(const void *a, const void *b)
-{
-	const struct reg_default *ra = a;
-	const struct reg_default *rb = b;
-
-	return (int)ra->reg - (int)rb->reg;
-}
 
 static const struct reg_default rx_defaults[] = {
 	/* RX Macro */
@@ -3866,8 +3857,7 @@ static int rx_macro_probe(struct platform_device *pdev)
 	 * combined array is not ordered by address. regmap binary-searches it,
 	 * so hand over a sorted copy instead of letting it warn and sort its own.
 	 */
-	sort(reg_defaults, def_count, sizeof(*reg_defaults),
-	     rx_reg_default_cmp, NULL);
+	regcache_sort_defaults(reg_defaults, def_count);
 
 	struct regmap_config *reg_config __free(kfree) = kmemdup(&rx_regmap_config,
 								 sizeof(*reg_config),

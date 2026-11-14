@@ -20,7 +20,6 @@
 #define TFA9874_SYS_CTRL1_MANSCONF	BIT(2)
 #define TFA9874_AUDIO_CTR		0x02
 #define TFA9874_AUDIO_CTR_AUDFS_MSK	GENMASK(3, 0)
-#define TFA9874_AUDIO_CTR_DPSA		BIT(7)
 #define TFA9874_REVISION		0x03
 #define TFA9874_REVISION_REV_MSK	GENMASK(7, 0)
 #define TFA9874_REVISION_ID		0x74
@@ -53,7 +52,31 @@ struct tfa9874 {
 	struct gpio_desc *reset_gpiod;
 	unsigned int revision;
 	bool initializing;
+	bool ready;
 };
+
+static int tfa9874_startup(struct snd_pcm_substream *substream,
+			   struct snd_soc_dai *dai)
+{
+	struct tfa9874 *tfa9874 = snd_soc_component_get_drvdata(dai->component);
+
+	return READ_ONCE(tfa9874->ready) ? 0 : -EIO;
+}
+
+static int tfa9874_trigger(struct snd_pcm_substream *substream, int cmd,
+			   struct snd_soc_dai *dai)
+{
+	struct tfa9874 *tfa9874 = snd_soc_component_get_drvdata(dai->component);
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		return READ_ONCE(tfa9874->ready) ? 0 : -EIO;
+	default:
+		return 0;
+	}
+}
 
 /* The lmi machine driver only ever runs this link at 48 kHz. */
 static int tfa9874_find_sample_rate(unsigned int rate)
@@ -148,7 +171,11 @@ static int tfa9874_hw_params(struct snd_pcm_substream *substream,
 				     struct snd_soc_dai *dai)
 {
 	struct snd_soc_component *component = dai->component;
+	struct tfa9874 *tfa9874 = snd_soc_component_get_drvdata(component);
 	int sr, ret;
+
+	if (!READ_ONCE(tfa9874->ready))
+		return -EIO;
 
 	if (params_width(params) != 16 || params_channels(params) != 2)
 		return -EINVAL;
@@ -168,6 +195,8 @@ static int tfa9874_hw_params(struct snd_pcm_substream *substream,
 }
 
 static const struct snd_soc_dai_ops tfa9874_dai_ops = {
+	.startup = tfa9874_startup,
+	.trigger = tfa9874_trigger,
 	.set_fmt = tfa9874_set_fmt,
 	.hw_params = tfa9874_hw_params,
 };
@@ -392,10 +421,6 @@ static int tfa9874_do_init_sequence(struct device *dev, struct regmap *regmap,
 	unsigned int sequence_len;
 	int ret;
 
-	ret = tfa9874_unlock_protected_regs(regmap);
-	if (ret)
-		return ret;
-
 	switch (revision) {
 	case 0x0a74:
 		sequence = tfa9874_init_0a74;
@@ -410,18 +435,15 @@ static int tfa9874_do_init_sequence(struct device *dev, struct regmap *regmap,
 		sequence_len = ARRAY_SIZE(tfa9874_init_0c74);
 		break;
 	default:
-		dev_warn(dev, "unknown TFA9874 revision %#x, using latest init sequence\n", revision);
-		sequence = tfa9874_init_0c74;
-		sequence_len = ARRAY_SIZE(tfa9874_init_0c74);
-		break;
+		dev_err(dev, "unsupported TFA9874 revision %#x\n", revision);
+		return -ENODEV;
 	}
 
-	ret = regmap_multi_reg_write(regmap, sequence, sequence_len);
+	ret = tfa9874_unlock_protected_regs(regmap);
 	if (ret)
 		return ret;
 
-	ret = regmap_update_bits(regmap, TFA9874_AUDIO_CTR,
-					 TFA9874_AUDIO_CTR_DPSA, 0);
+	ret = regmap_multi_reg_write(regmap, sequence, sequence_len);
 	if (ret)
 		return ret;
 
@@ -469,13 +491,32 @@ static void tfa9874_hw_reset(struct tfa9874 *tfa9874)
 	usleep_range(10000, 12000);
 }
 
+static void tfa9874_power_down(void *data)
+{
+	struct tfa9874 *tfa9874 = data;
+	int ret;
+
+	WRITE_ONCE(tfa9874->ready, false);
+	/* Bypass the cache so saved DAPM state is not replaced by shutdown. */
+	regcache_cache_only(tfa9874->regmap, false);
+	regcache_cache_bypass(tfa9874->regmap, true);
+	ret = regmap_write(tfa9874->regmap, TFA9874_SYS_CTRL,
+			   BIT(TFA9874_SYS_CTRL_PWDN));
+	regcache_cache_bypass(tfa9874->regmap, false);
+	if (ret)
+		dev_warn(regmap_get_device(tfa9874->regmap),
+			 "failed to power down amplifier: %d\n", ret);
+	if (tfa9874->reset_gpiod)
+		gpiod_set_value_cansleep(tfa9874->reset_gpiod, 1);
+	regcache_cache_only(tfa9874->regmap, true);
+	regcache_mark_dirty(tfa9874->regmap);
+}
+
 static int tfa9874_suspend(struct snd_soc_component *component)
 {
 	struct tfa9874 *tfa9874 = snd_soc_component_get_drvdata(component);
 
-	regcache_cache_only(tfa9874->regmap, true);
-	regcache_mark_dirty(tfa9874->regmap);
-
+	tfa9874_power_down(tfa9874);
 	return 0;
 }
 
@@ -494,35 +535,22 @@ static int tfa9874_resume(struct snd_soc_component *component)
 	ret = tfa9874_write_init_sequence(component->dev, tfa9874->regmap,
 					  tfa9874->revision);
 	if (ret) {
-		regcache_cache_only(tfa9874->regmap, true);
-		return ret;
+		dev_err(component->dev, "failed to restore registers: %d\n", ret);
+		goto err_power_down;
 	}
 
 	ret = regcache_sync(tfa9874->regmap);
 	if (ret) {
 		dev_err(component->dev, "failed to sync regcache: %d\n", ret);
-		regcache_cache_only(tfa9874->regmap, true);
+		goto err_power_down;
 	}
 
+	WRITE_ONCE(tfa9874->ready, true);
+	return 0;
+
+err_power_down:
+	tfa9874_power_down(tfa9874);
 	return ret;
-}
-
-static void tfa9874_power_down(void *data)
-{
-	struct tfa9874 *tfa9874 = data;
-	int ret;
-
-	/* The component has unregistered and can no longer issue DAPM writes. */
-	regcache_cache_only(tfa9874->regmap, false);
-	regcache_cache_bypass(tfa9874->regmap, true);
-	ret = regmap_write(tfa9874->regmap, TFA9874_SYS_CTRL,
-			   BIT(TFA9874_SYS_CTRL_PWDN));
-	regcache_cache_bypass(tfa9874->regmap, false);
-	if (ret)
-		dev_warn(regmap_get_device(tfa9874->regmap),
-			 "failed to power down amplifier: %d\n", ret);
-	if (tfa9874->reset_gpiod)
-		gpiod_set_value_cansleep(tfa9874->reset_gpiod, 1);
 }
 
 static int tfa9874_i2c_probe(struct i2c_client *i2c)
@@ -587,6 +615,7 @@ static int tfa9874_i2c_probe(struct i2c_client *i2c)
 	}
 
 	regcache_cache_bypass(tfa9874->regmap, false);
+	WRITE_ONCE(tfa9874->ready, true);
 
 	return devm_snd_soc_register_component(dev, &tfa9874_component,
 					       &tfa9874_dai, 1);
@@ -594,6 +623,11 @@ static int tfa9874_i2c_probe(struct i2c_client *i2c)
 err_bypass:
 	regcache_cache_bypass(tfa9874->regmap, false);
 	return ret;
+}
+
+static void tfa9874_i2c_shutdown(struct i2c_client *i2c)
+{
+	tfa9874_power_down(i2c_get_clientdata(i2c));
 }
 
 static const struct i2c_device_id tfa9874_i2c_id[] = {
@@ -614,6 +648,7 @@ static struct i2c_driver tfa9874_i2c_driver = {
 		.of_match_table = tfa9874_of_match,
 	},
 	.probe = tfa9874_i2c_probe,
+	.shutdown = tfa9874_i2c_shutdown,
 	.id_table = tfa9874_i2c_id,
 };
 module_i2c_driver(tfa9874_i2c_driver);

@@ -69,6 +69,10 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 					SNDRV_PCM_HW_PARAM_CHANNELS);
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_dai *codec_dai;
+	unsigned int tx_ch[SDW_MAX_PORTS], rx_ch[SDW_MAX_PORTS];
+	unsigned int tx_num, rx_num;
+	int i, ret;
 
 	if (!cpu_dai)
 		return -EINVAL;
@@ -76,13 +80,26 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	rate->min = rate->max = 48000;
 	channels->min = channels->max = 2;
 
-	/*
-	 * The WCD capture link must follow the TX decimator actually enabled by
-	 * DAPM, but this fixup runs before the codec hw_params, so the channel
-	 * map is not available yet.  Always force TX3 to mono.
-	 */
-	if (cpu_dai->id == TX_CODEC_DMA_TX_3)
-		channels->min = channels->max = 1;
+	/* The TX mixer selects the channel map before backend hw_params. */
+	if (cpu_dai->id == TX_CODEC_DMA_TX_3) {
+		for_each_rtd_codec_dais(rtd, i, codec_dai) {
+			tx_num = 0;
+			rx_num = 0;
+			ret = snd_soc_dai_get_channel_map(codec_dai, &tx_num, tx_ch,
+							  &rx_num, rx_ch);
+			if (ret == -ENOTSUPP)
+				continue;
+			if (ret)
+				return ret;
+			if (!tx_num)
+				continue;
+			if (tx_num < cpu_dai->driver->capture.channels_min ||
+			    tx_num > cpu_dai->driver->capture.channels_max)
+				return -EINVAL;
+			channels->min = tx_num;
+			channels->max = tx_num;
+		}
+	}
 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 
 	return 0;
@@ -227,6 +244,11 @@ static int sm8250_platform_probe(struct platform_device *pdev)
 	return devm_snd_soc_register_card(dev, card);
 }
 
+static void sm8250_platform_shutdown(struct platform_device *pdev)
+{
+	snd_soc_poweroff(&pdev->dev);
+}
+
 static const struct of_device_id snd_sm8250_dt_match[] = {
 	{ .compatible = "fairphone,fp4-sndcard", .data = "sm7225" },
 	{ .compatible = "fairphone,fp5-sndcard", .data = "qcm6490" },
@@ -242,9 +264,11 @@ MODULE_DEVICE_TABLE(of, snd_sm8250_dt_match);
 
 static struct platform_driver snd_sm8250_driver = {
 	.probe  = sm8250_platform_probe,
+	.shutdown = sm8250_platform_shutdown,
 	.driver = {
 		.name = "snd-sm8250",
 		.of_match_table = snd_sm8250_dt_match,
+		.pm = &snd_soc_pm_ops,
 	},
 };
 module_platform_driver(snd_sm8250_driver);

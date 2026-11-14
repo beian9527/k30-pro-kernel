@@ -801,8 +801,7 @@ int main(void)
 
 def va_teardown_order():
     source = (ROOT / "sound/soc/codecs/lpass-va-macro.c").read_text()
-    runtime = subprocess.run(["git", "show", "HEAD:drivers/base/power/runtime.c"],
-                             cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    runtime = (ROOT / "drivers/base/power/runtime.c").read_text()
     funcs = "\n".join(function(source, n) for n in ["va_macro_disable_clks", "va_macro_pds_exit"])
     funcs += "\n".join(function(runtime, n) for n in ["pm_runtime_disable_action", "devm_pm_runtime_enable"])
     probe = function(source, "va_macro_probe")

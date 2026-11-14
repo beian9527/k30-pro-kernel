@@ -176,21 +176,23 @@ static int qcom_fg_get_property(struct power_supply *psy,
 				break;
 		}
 
-		ret = qcom_fg_get_capacity(chip, &temp);
-		if (ret)
-			return ret;
-		if (temp == 100) {
-			val->intval = POWER_SUPPLY_STATUS_FULL;
-			break;
-		}
-
 		ret = qcom_fg_get_current(chip, &temp);
 		if (ret)
 			return ret;
-		if (temp > 0)
-			val->intval = POWER_SUPPLY_STATUS_CHARGING;
-		else if (temp < 0)
+		if (temp < 0) {
 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+			break;
+		}
+		if (temp > 0) {
+			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+			break;
+		}
+
+		ret = qcom_fg_get_capacity(chip, &temp);
+		if (ret)
+			return ret;
+		if (temp == 100)
+			val->intval = POWER_SUPPLY_STATUS_FULL;
 		else
 			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		break;

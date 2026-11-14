@@ -2214,12 +2214,13 @@ static int gpi_probe(struct platform_device *pdev)
 	}
 
 	/* The board override and match data must both fit the MMIO layout. */
-	ret = of_property_read_u32(gpi_dev->dev->of_node, "qcom,gpi-ee-offset",
-				   &ee_offset);
+	ret = of_property_read_variable_u32_array(gpi_dev->dev->of_node,
+						  "qcom,gpi-ee-offset",
+						  &ee_offset, 1, 1);
 	if (ret == -EINVAL) {
 		/* Property absent: fall back to the SoC match data. */
 		ee_offset = (uintptr_t)device_get_match_data(gpi_dev->dev);
-	} else if (ret) {
+	} else if (ret < 0) {
 		/* -ENODATA/-EOVERFLOW: the property exists but is malformed. */
 		return dev_err_probe(gpi_dev->dev, -EINVAL,
 				     "malformed qcom,gpi-ee-offset\n");

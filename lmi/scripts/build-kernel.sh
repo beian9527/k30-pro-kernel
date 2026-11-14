@@ -199,7 +199,6 @@ else
 	eval "$LEDGER_ENV"
 	# The parser prints the ledger field names; keep the historical shell
 	# variable names used throughout this script.
-	LEDGER_KERNELRELEASE="$LEDGER_RELEASE"
 	LEDGER_CONFIG_HASH="$LEDGER_CONFIG_SHA256"
 	CURRENT_ABI="$LEDGER_ABI"
 	EXPECTED_KERNELRELEASE="$LEDGER_RELEASE"
@@ -227,13 +226,16 @@ OUT_DIR="$(realpath -m -- "$OUT_DIR")"
 # Function to validate Git commit
 validate_git_commit() {
 	if [ -n "${LEDGER_COMMIT:-}" ]; then
-		local cur_commit
+		local cur_commit ledger_commit
 		cur_commit="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
-		if [ -z "$cur_commit" ]; then
+		if ! ledger_commit="$(lmi_resolve_commit "$REPO_ROOT" "$LEDGER_COMMIT")"; then
+			lmi_source_state_error "$BYPASS_LEDGER" \
+				"ledger commit '$LEDGER_COMMIT' does not resolve to a unique commit" || exit 1
+		elif [ -z "$cur_commit" ]; then
 			echo "FATAL: cannot verify kernel source commit against kernel-abi.ledger" >&2
 			[ $BYPASS_LEDGER -eq 1 ] || exit 1
 		else
-			if [ "$cur_commit" != "$LEDGER_COMMIT" ]; then
+			if [ "$cur_commit" != "$ledger_commit" ]; then
 				echo "ERROR: Git commit mismatch against kernel-abi.ledger (ABI ${CURRENT_ABI})!" >&2
 				echo "       Current repo commit: ${cur_commit:0:12} (${cur_commit})" >&2
 				echo "       Ledger recorded:     ${LEDGER_COMMIT}" >&2
@@ -281,6 +283,16 @@ validate_config_sha256() {
 # Ledger check only mode
 if [ $CHECK_LEDGER_ONLY -eq 1 ]; then
 	echo "== Ledger Validation Mode (ABI ${CURRENT_ABI}) =="
+	# Use the same lock as building and packaging before inspecting output.
+	if [ ! -d "$OUT_DIR" ]; then
+		echo "FATAL: build output directory does not exist: $OUT_DIR" >&2
+		exit 1
+	fi
+	exec 9>"$OUT_DIR/.build.lock"
+	if ! flock -n 9; then
+		echo "FATAL: another build or packaging run is already using $OUT_DIR" >&2
+		exit 1
+	fi
 	validate_git_commit
 	if [ -s "$OUT_DIR/.config" ]; then
 		validate_config_sha256
@@ -305,6 +317,8 @@ if [ $CHECK_LEDGER_ONLY -eq 1 ]; then
 		exit 1
 	fi
 	echo "  kernel.release: $ACTUAL_RELEASE"
+	# Even a debug ledger check must describe a completed, unchanged payload.
+	lmi_check_build_complete "$REPO_ROOT" "$OUT_DIR" "$ACTUAL_RELEASE" "$BYPASS_LEDGER" 1
 	lmi_check_source_state "$REPO_ROOT" "$BYPASS_LEDGER" "$INITIAL_SOURCE_COMMIT"
 	echo "== Ledger validation check passed =="
 	exit 0
@@ -318,6 +332,7 @@ fi
 # Reproducible build identity: derive from the commit, not the wall clock.
 export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-k30}"
 export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-k30-build}"
+export KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-1}"
 if [ -z "${KBUILD_BUILD_TIMESTAMP:-}" ]; then
 	KBUILD_BUILD_TIMESTAMP="$(git -C "$REPO_ROOT" log -1 --format=%cI)"
 	export KBUILD_BUILD_TIMESTAMP
@@ -377,8 +392,22 @@ echo "== merge lmi config fragments =="
 # only carries the upstream defconfig; a second copy there silently went stale
 # once already and must not come back.
 FRAGS=("$REPO_ROOT/lmi/scripts/sm8250-server.config" "$REPO_ROOT/lmi/scripts/sm8250-xiaomi-lmi.config" "${EXTRA_FRAGS[@]}")
-bash "$REPO_ROOT/scripts/kconfig/merge_config.sh" -m -O "$OUT_DIR" \
-	"$OUT_DIR/.config" "${FRAGS[@]}"
+# merge_config.sh splits its input list.  Give it only relative, numbered
+# names, including when the source or output directory itself has spaces.
+(
+	MERGE_DIR="$(mktemp -d "$OUT_DIR/.lmi-merge.XXXXXX")"
+	trap 'rm -rf "$MERGE_DIR"' EXIT
+	cp -- "$OUT_DIR/.config" "$MERGE_DIR/.config"
+	MERGE_FRAGS=()
+	for i in "${!FRAGS[@]}"; do
+		cp -- "${FRAGS[$i]}" "$MERGE_DIR/$i.config"
+		MERGE_FRAGS+=("$i.config")
+	done
+	cd "$MERGE_DIR"
+	KCONFIG_CONFIG=.config bash "$REPO_ROOT/scripts/kconfig/merge_config.sh" \
+		-m .config "${MERGE_FRAGS[@]}"
+	cp -- .config "$OUT_DIR/.config"
+)
 
 # Point EXTRA_FIRMWARE at the caller-provided staging directory.
 #
@@ -388,11 +417,19 @@ bash "$REPO_ROOT/scripts/kconfig/merge_config.sh" -m -O "$OUT_DIR" \
 # The value is written with Python instead of sed so quotes/backslashes in the
 # path cannot produce a truncated or unparsable string.
 if [ -n "$FW_DIR" ]; then
-	case "$FW_DIR" in
-	/*) ;;               # absolute paths are fine as explicit overrides
-	*) FW_DIR="$REPO_ROOT/$FW_DIR" ;;
-	esac
-	FW_DIR="$(realpath -m -- "$FW_DIR")"
+	# Kconfig strings do not support JSON control-character escapes.  Check
+	# before command substitution can strip trailing newlines, including in
+	# a symlink target resolved by realpath.
+	FW_DIR="$(python3 - "$REPO_ROOT" "$FW_DIR" <<'PY'
+import os
+import sys
+
+paths = (sys.argv[2], os.path.realpath(os.path.join(sys.argv[1], sys.argv[2])))
+if any(ord(c) < 32 or 127 <= ord(c) <= 159 for path in paths for c in path):
+    sys.exit("FATAL: firmware directory contains unsupported control characters")
+print(paths[1])
+PY
+)"
 	if [ ! -d "$FW_DIR" ]; then
 		echo "firmware dir not found: $FW_DIR" >&2
 		exit 1
@@ -403,7 +440,7 @@ import sys
 from pathlib import Path
 
 config, firmware_dir = Path(sys.argv[1]), sys.argv[2]
-setting = "CONFIG_EXTRA_FIRMWARE_DIR=" + json.dumps(firmware_dir)
+setting = "CONFIG_EXTRA_FIRMWARE_DIR=" + json.dumps(firmware_dir, ensure_ascii=False)
 lines, replaced = [], False
 for line in config.read_text(encoding="utf-8").splitlines():
     if line.startswith("CONFIG_EXTRA_FIRMWARE_DIR="):
@@ -568,6 +605,7 @@ python3 "$REPO_ROOT/lmi/scripts/payload_manifest.py" write "$OUT_DIR" "$KERNELRE
 # Completion stamp consumed by package-deb.sh.  It binds the packaged
 # artifacts to the exact commit and merged config that produced them.
 cat > "$OUT_DIR/.build-complete" <<EOF
+verified=$((1 - BYPASS_LEDGER))
 commit=$(git -C "$REPO_ROOT" rev-parse HEAD)
 kernelrelease=$KERNELRELEASE
 # The completion stamp records the normalized hash used by ABI 38+ ledger rows,
@@ -579,4 +617,4 @@ payload_manifest_sha256=$(sha256sum "$OUT_DIR/.payload-manifest.json" | awk '{pr
 built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 
-echo "== done: KERNELRELEASE $KERNELRELEASE verified =="
+echo "== done: KERNELRELEASE $KERNELRELEASE (verified=$((1 - BYPASS_LEDGER))) =="

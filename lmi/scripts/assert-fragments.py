@@ -9,24 +9,24 @@ from pathlib import Path
 
 def read_config(path):
     """Read a kernel .config file and extract configuration key=value pairs.
-    
+
     Args:
         path: Path to .config file
-        
+
     Returns:
         Dict mapping CONFIG_* keys to their values
-        
+
     Raises:
         OSError: If file cannot be read
     """
     if not Path(path).exists():
         raise OSError(f".config file not found: {path}")
-    
+
     try:
         content = Path(path).read_text(encoding='utf-8')
     except (OSError, UnicodeDecodeError) as e:
         raise OSError(f"failed to read .config file {path}: {e}")
-    
+
     values = {}
     for line in content.splitlines():
         match = re.fullmatch(r"(CONFIG_\w+)=(.*)", line)

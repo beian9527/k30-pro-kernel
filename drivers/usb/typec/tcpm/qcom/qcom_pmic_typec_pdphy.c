@@ -34,42 +34,21 @@
 #define FRAME_FILTER_EN_SOP		BIT(0)
 
 #define USB_PDPHY_TX_SIZE_REG		0x42
-#define TX_SIZE_MASK			0xF
 
 #define USB_PDPHY_TX_CONTROL_REG	0x44
 #define TX_CONTROL_RETRY_COUNT(n)	(((n) & 0x3) << 5)
 #define TX_CONTROL_FRAME_TYPE(n)        (((n) & 0x7) << 2)
-#define TX_CONTROL_FRAME_TYPE_CABLE_RESET	(0x1 << 2)
 #define TX_CONTROL_SEND_SIGNAL		BIT(1)
 #define TX_CONTROL_SEND_MSG		BIT(0)
 
 #define USB_PDPHY_RX_SIZE_REG		0x48
 
 #define USB_PDPHY_RX_ACKNOWLEDGE_REG	0x4B
-#define RX_BUFFER_TOKEN			BIT(0)
-
-#define USB_PDPHY_BIST_MODE_REG		0x4E
-#define BIST_MODE_MASK			0xF
-#define BIST_ENABLE			BIT(7)
-#define PD_MSG_BIST			0x3
-#define PD_BIST_TEST_DATA_MODE		0x8
 
 #define USB_PDPHY_TX_BUFFER_HDR_REG	0x60
 #define USB_PDPHY_TX_BUFFER_DATA_REG	0x62
 
 #define USB_PDPHY_RX_BUFFER_REG		0x80
-
-/* VDD regulator */
-#define VDD_PDPHY_VOL_MIN		2800000	/* uV */
-#define VDD_PDPHY_VOL_MAX		3300000	/* uV */
-#define VDD_PDPHY_HPM_LOAD		3000	/* uA */
-
-/* Message Spec Rev field */
-#define PD_MSG_HDR_REV(hdr)		(((hdr) >> 6) & 3)
-
-/* timers */
-#define RECEIVER_RESPONSE_TIME		15	/* tReceiverResponse */
-#define HARD_RESET_COMPLETE_TIME	5	/* tHardResetComplete */
 
 /* Interrupt numbers */
 #define PMIC_PDPHY_SIG_TX_IRQ		0x0
@@ -79,7 +58,6 @@
 #define PMIC_PDPHY_MSG_TX_FAIL_IRQ	0x4
 #define PMIC_PDPHY_MSG_TX_DISCARD_IRQ	0x5
 #define PMIC_PDPHY_MSG_RX_DISCARD_IRQ	0x6
-#define PMIC_PDPHY_FR_SWAP_IRQ		0x7
 
 
 struct pmic_typec_pdphy_irq_data {
@@ -98,7 +76,6 @@ struct pmic_typec_pdphy {
 	struct pmic_typec_pdphy_irq_data	*irq_data;
 
 	struct work_struct		reset_work;
-	struct work_struct		receive_work;
 	struct regulator		*vdd_pdphy;
 	spinlock_t			lock;		/* Register atomicity */
 };

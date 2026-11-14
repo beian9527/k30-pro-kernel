@@ -34,9 +34,7 @@
 /delete-node/ &cdsp_secure_heap;
 
 /* The SLPI SMP2P control edge has no users after removing the remoteproc. */
-&{/smp2p-slpi} {
-	status = "disabled";
-};
+/delete-node/ &{/smp2p-slpi};
 
 / {
 	model = "Xiaomi Redmi K30 Pro / POCO F2 Pro";
@@ -106,7 +104,6 @@
 	 * 34 MiB past this device's real bank0 end into ABL's carve-out.
 	 */
 	memory@80000000 {
-		device_type = "memory";
 		reg = <0x0 0x80000000 0x0 0x39900000>,
 		      <0x0 0xc0000000 0x1 0x40000000>,
 		      <0x2 0x00000000 0x1 0x80000000>;
@@ -395,7 +392,7 @@
 		no-map;
 	};
 
-	reserved_xbl_uefi_log: memory@80880000 {
+	memory@80880000 {
 		no-map;
 		reg = <0x0 0x80880000 0x0 0x00014000>;
 	};
@@ -415,41 +412,21 @@
 		no-map;
 	};
 
-	cont_splash_memory: memory@9c000000 {
+	memory@9c000000 {
 		no-map;
 		reg = <0x0 0x9c000000 0x0 0x02300000>;
-		label = "cont_splash_region";
 	};
 
 	/*
-	 * ABL/SDE carve-outs without a mainline consumer.  Keeping them is a
-	 * deliberate decision (TD-25), not an oversight:
-	 *
-	 *  - No consumer exists in this tree.  Nothing references the
-	 *    dfps_data_memory / disp_rdump_memory phandles, no node uses them
-	 *    as "memory-region" (the msm/mdss driver only reads memory-region
-	 *    for the Adreno zap-shader).  Bare no-map reservations preserve
-	 *    the firmware-owned ranges without claiming a Linux DMA pool.
-	 *  - Upstream mainline keeps the identical dfps carve-out as a bare
-	 *    no-map reservation with no consumer on other SoCs (sm6115.dtsi,
-	 *    sm6125.dtsi, sm6350.dtsi, sm6375.dtsi, agatti.dtsi), so "unused
-	 *    in Linux" alone is not grounds to hand the range back.
-	 *  - Both ranges sit inside Linux's own bank0 (0x80000000 +
-	 *    0x39900000 ends at 0xb9900000).  Dropping the nodes would not be
-	 *    a no-op: it would return 17 MiB to the page allocator, which the
-	 *    display firmware may still write.
-	 *
-	 * Deletion is gated on real-device evidence: MemTotal delta >= 17 MiB,
-	 * clean panel bring-up plus suspend/resume, no /proc/iomem conflict,
-	 * and proof that ABL/display firmware no longer touches these ranges.
+	 * Reserve the ABL/SDE DFPS and display ramdump buffers even without a
+	 * Linux consumer: display firmware may still write these RAM ranges.
 	 */
-	dfps_data_memory: memory@9e300000 {
+	memory@9e300000 {
 		no-map;
 		reg = <0x0 0x9e300000 0x0 0x00100000>;
-		label = "dfps_data_region";
 	};
 
-	ramoops: ramoops@b0000000 {
+	ramoops@b0000000 {
 		compatible = "ramoops";
 		no-map;
 		reg = <0x0 0xb0000000 0x0 0x00400000>;
@@ -460,10 +437,9 @@
 		max-reason = <3>;
 	};
 
-	disp_rdump_memory: memory@b0400000 {
+	memory@b0400000 {
 		no-map;
 		reg = <0x0 0xb0400000 0x0 0x01000000>;
-		label = "disp_rdump_region";
 	};
 };
 
@@ -824,6 +800,7 @@
 
 	connector {
 		compatible = "usb-c-connector";
+		vbus-supply = <&pm8150b_vbus>;
 		op-sink-microwatt = <18000000>;
 		/*
 		 * 18000 mW = 18 W, matching op-sink-microwatt.  With
@@ -865,6 +842,7 @@
 &pm8150b_charger {
 	status = "okay";
 	monitored-battery = <&battery>;
+	power-supplies = <&pm8150b_typec>;
 	/*
 	 * Battery CC limit is 3 A (see the battery node); without this the
 	 * driver keeps its conservative 1.95 A default.  The driver clamps
@@ -887,7 +865,6 @@
 
 &pm8150_rtc {
 	qcom,uefi-rtc-info;
-	status = "okay";
 };
 
 &pm8150_gpios {
@@ -1072,5 +1049,9 @@
 
 &crypto {
 	/* QCE is not enabled in kernel config; disable to avoid fw_devlink sync_state timeout */
+	status = "disabled";
+};
+
+&cryptobam {
 	status = "disabled";
 };

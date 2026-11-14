@@ -2,7 +2,11 @@
 // Copyright (c) 2011-2017, The Linux Foundation. All rights reserved.
 // Copyright (c) 2018, Linaro Limited
 
+#include <linux/atomic.h>
+#include <linux/completion.h>
+#include <linux/refcount.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/wait.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -52,187 +56,201 @@ struct avcs_cmdrsp_get_fwk_version {
 
 struct q6core {
 	struct apr_device *adev;
+	refcount_t users;
+	struct completion released;
 	wait_queue_head_t wait;
-	uint32_t avcs_state;
 	struct mutex lock;
-	bool resp_received;
-	uint32_t num_services;
+	/* Protect transaction state shared with the APR callback and teardown. */
+	spinlock_t response_lock;
+	bool dying;
+	bool waiting;
+	bool completed;
+	u32 token;
+	u32 command_opcode;
+	u32 response_opcode;
+	u32 status;
+	int result;
+	u32 avcs_state;
 	struct avcs_cmdrsp_get_fwk_version *fwk_version;
 	struct avcs_cmdrsp_get_version *svc_version;
-	bool fwk_version_supported;
-	bool get_state_supported;
-	bool get_version_supported;
 	bool is_version_requested;
 };
 
+/* Protect both publication and reference acquisition, including callbacks. */
+static DEFINE_SPINLOCK(q6core_lock);
 static struct q6core *g_core;
+/* Do not reuse the previous service instance's tokens after SSR. */
+static atomic_t q6core_token = ATOMIC_INIT(0);
+
+static struct q6core *q6core_get(struct apr_device *adev)
+{
+	struct q6core *core;
+	unsigned long flags;
+
+	spin_lock_irqsave(&q6core_lock, flags);
+	core = g_core;
+	if (core && (!adev || core->adev == adev))
+		refcount_inc(&core->users);
+	else
+		core = NULL;
+	spin_unlock_irqrestore(&q6core_lock, flags);
+
+	return core;
+}
+
+static void q6core_put(struct q6core *core)
+{
+	if (refcount_dec_and_test(&core->users))
+		complete(&core->released);
+}
 
 static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *data)
 {
-	struct q6core *core = dev_get_drvdata(&adev->dev);
+	struct q6core *core = q6core_get(adev);
 	const struct aprv2_ibasic_rsp_result_t *result;
 	const struct apr_hdr *hdr = &data->hdr;
+	unsigned long flags;
+	int ret = 0;
 
-	result = data->payload;
-	switch (hdr->opcode) {
-	case APR_BASIC_RSP_RESULT:{
-		if (!data->payload || data->payload_size < sizeof(*result))
-			return -EPROTO;
+	if (!core)
+		return 0;
+
+	spin_lock_irqsave(&core->response_lock, flags);
+	if (core->dying || !core->waiting || core->completed ||
+	    hdr->token != core->token)
+		goto out;
+
+	if (hdr->opcode == APR_BASIC_RSP_RESULT) {
+		if (data->payload_size < (int)sizeof(*result) || !data->payload) {
+			ret = -EPROTO;
+			goto done;
+		}
 		result = data->payload;
-		switch (result->opcode) {
-		case AVCS_GET_VERSIONS:
-			if (result->status == ADSP_EUNSUPPORTED)
-				core->get_version_supported = false;
-			core->resp_received = true;
-			break;
-		case AVCS_CMD_GET_FWK_VERSION:
-			if (result->status == ADSP_EUNSUPPORTED)
-				core->fwk_version_supported = false;
-			core->resp_received = true;
-			break;
-		case AVCS_CMD_ADSP_EVENT_GET_STATE:
-			if (result->status == ADSP_EUNSUPPORTED)
-				core->get_state_supported = false;
-			core->resp_received = true;
+		if (result->opcode != core->command_opcode)
+			goto out;
+		/* Successful ACKs precede the dedicated response payload. */
+		if (!result->status)
+			goto out;
+		core->status = result->status;
+		goto done;
+	}
+
+	if (hdr->opcode != core->response_opcode)
+		goto out;
+
+	switch (hdr->opcode) {
+	case AVCS_CMDRSP_GET_FWK_VERSION: {
+		const struct avcs_cmdrsp_get_fwk_version *fwk;
+		size_t len;
+
+		if (data->payload_size < (int)sizeof(*fwk) || !data->payload) {
+			ret = -EPROTO;
 			break;
 		}
-		break;
-	}
-	case AVCS_CMDRSP_GET_FWK_VERSION: {
-		struct avcs_cmdrsp_get_fwk_version *fwk;
-
 		fwk = data->payload;
-
-		core->fwk_version = kmemdup(data->payload,
-					    struct_size(fwk, svc_api_info,
-							fwk->num_services),
-					    GFP_ATOMIC);
+		if (fwk->num_services > (data->payload_size - sizeof(*fwk)) /
+					sizeof(fwk->svc_api_info[0])) {
+			ret = -EPROTO;
+			break;
+		}
+		len = struct_size(fwk, svc_api_info, fwk->num_services);
+		core->fwk_version = kmemdup(fwk, len, GFP_ATOMIC);
 		if (!core->fwk_version)
-			return -ENOMEM;
-
-		core->fwk_version_supported = true;
-		core->resp_received = true;
-
+			ret = -ENOMEM;
 		break;
 	}
 	case AVCS_GET_VERSIONS_RSP: {
-		struct avcs_cmdrsp_get_version *v;
+		const struct avcs_cmdrsp_get_version *v;
+		size_t len;
 
+		if (data->payload_size < (int)sizeof(*v) || !data->payload) {
+			ret = -EPROTO;
+			break;
+		}
 		v = data->payload;
-
-		core->svc_version = kmemdup(data->payload,
-					    struct_size(v, svc_api_info,
-							v->num_services),
-					    GFP_ATOMIC);
+		if (v->num_services > (data->payload_size - sizeof(*v)) /
+				      sizeof(v->svc_api_info[0])) {
+			ret = -EPROTO;
+			break;
+		}
+		len = struct_size(v, svc_api_info, v->num_services);
+		core->svc_version = kmemdup(v, len, GFP_ATOMIC);
 		if (!core->svc_version)
-			return -ENOMEM;
-
-		core->get_version_supported = true;
-		core->resp_received = true;
-
+			ret = -ENOMEM;
 		break;
 	}
 	case AVCS_CMDRSP_ADSP_EVENT_GET_STATE:
-		if (!data->payload || data->payload_size < sizeof(core->avcs_state))
-			return -EPROTO;
-		core->get_state_supported = true;
-		core->avcs_state = result->opcode;
-
-		core->resp_received = true;
+		if (data->payload_size < (int)sizeof(core->avcs_state) || !data->payload) {
+			ret = -EPROTO;
+			break;
+		}
+		memcpy(&core->avcs_state, data->payload, sizeof(core->avcs_state));
 		break;
 	default:
-		dev_err(&adev->dev, "Message id from adsp core svc: 0x%x\n",
-			hdr->opcode);
-		break;
+		goto out;
 	}
 
-	if (core->resp_received)
-		wake_up(&core->wait);
-
-	return 0;
+done:
+	core->result = ret;
+	WRITE_ONCE(core->completed, true);
+	wake_up(&core->wait);
+out:
+	spin_unlock_irqrestore(&core->response_lock, flags);
+	q6core_put(core);
+	return ret;
 }
 
-static int q6core_get_fwk_versions(struct q6core *core)
+/* Caller holds core->lock, serializing requests and version cache access. */
+static int q6core_query(struct q6core *core, u32 command, u32 response)
 {
-	struct apr_device *adev = core->adev;
-	struct apr_pkt pkt;
-	int rc;
-
-	pkt.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
-				      APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
-	pkt.hdr.pkt_size = APR_HDR_SIZE;
-	pkt.hdr.opcode = AVCS_CMD_GET_FWK_VERSION;
-
-	rc = apr_send_pkt(adev, &pkt);
-	if (rc < 0)
-		return rc;
-
-	rc = wait_event_timeout(core->wait, (core->resp_received),
-				msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
-	if (rc > 0 && core->resp_received) {
-		core->resp_received = false;
-
-		if (!core->fwk_version_supported)
-			return -ENOTSUPP;
-		else
-			return 0;
-	}
-
-
-	return rc;
-}
-
-static int q6core_get_svc_versions(struct q6core *core)
-{
-	struct apr_device *adev = core->adev;
-	struct apr_pkt pkt;
-	int rc;
-
-	pkt.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
-				      APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
-	pkt.hdr.pkt_size = APR_HDR_SIZE;
-	pkt.hdr.opcode = AVCS_GET_VERSIONS;
-
-	rc = apr_send_pkt(adev, &pkt);
-	if (rc < 0)
-		return rc;
-
-	rc = wait_event_timeout(core->wait, (core->resp_received),
-				msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
-	if (rc > 0 && core->resp_received) {
-		core->resp_received = false;
-		return 0;
-	}
-
-	return rc;
-}
-
-static bool __q6core_is_adsp_ready(struct q6core *core)
-{
-	struct apr_device *adev = core->adev;
 	struct apr_pkt pkt = {};
-	int rc;
-
-	core->get_state_supported = true;
-	core->avcs_state = 0;
-	core->resp_received = false;
+	unsigned long flags;
+	int ret;
 
 	pkt.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
-				      APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
+					APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
 	pkt.hdr.pkt_size = APR_HDR_SIZE;
-	pkt.hdr.opcode = AVCS_CMD_ADSP_EVENT_GET_STATE;
+	pkt.hdr.opcode = command;
 
-	rc = apr_send_pkt(adev, &pkt);
-	if (rc < 0)
-		return false;
+	spin_lock_irqsave(&core->response_lock, flags);
+	if (core->dying) {
+		spin_unlock_irqrestore(&core->response_lock, flags);
+		return -ENODEV;
+	}
+	core->token = atomic_inc_return(&q6core_token);
+	if (!core->token)
+		core->token = atomic_inc_return(&q6core_token);
+	pkt.hdr.token = core->token;
+	core->command_opcode = command;
+	core->response_opcode = response;
+	core->status = 0;
+	core->result = 0;
+	core->avcs_state = 0;
+	core->waiting = true;
+	WRITE_ONCE(core->completed, false);
+	spin_unlock_irqrestore(&core->response_lock, flags);
 
-	rc = wait_event_timeout(core->wait, (core->resp_received),
-				msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
-	if (rc <= 0 || !core->resp_received)
-		return false;
-	core->resp_received = false;
+	ret = apr_send_pkt(core->adev, &pkt);
+	if (ret >= 0)
+		wait_event_timeout(core->wait, READ_ONCE(core->completed) ||
+				   READ_ONCE(core->dying),
+				   msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
 
-	return !core->get_state_supported || core->avcs_state;
+	spin_lock_irqsave(&core->response_lock, flags);
+	core->waiting = false;
+	if (core->dying) {
+		ret = -ENODEV;
+	} else if (ret >= 0) {
+		if (!core->completed)
+			ret = -ETIMEDOUT;
+		else if (core->status)
+			ret = core->status == ADSP_EUNSUPPORTED ? -ENOTSUPP : -EINVAL;
+		else
+			ret = core->result;
+	}
+	spin_unlock_irqrestore(&core->response_lock, flags);
+
+	return ret;
 }
 
 /**
@@ -245,24 +263,32 @@ static bool __q6core_is_adsp_ready(struct q6core *core)
  */
 int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 {
-	int i;
-	int ret = -ENOTSUPP;
+	struct q6core *core;
+	int i, ret = -ENOTSUPP;
 
-	if (!g_core || !ainfo)
-		return 0;
+	if (!ainfo)
+		return -EINVAL;
+	core = q6core_get(NULL);
+	if (!core)
+		return -ENODEV;
 
-	mutex_lock(&g_core->lock);
-	if (!g_core->is_version_requested) {
-		if (q6core_get_fwk_versions(g_core) == -ENOTSUPP)
-			q6core_get_svc_versions(g_core);
-		g_core->is_version_requested = true;
+	mutex_lock(&core->lock);
+	if (!core->is_version_requested) {
+		ret = q6core_query(core, AVCS_CMD_GET_FWK_VERSION,
+				   AVCS_CMDRSP_GET_FWK_VERSION);
+		if (ret == -ENOTSUPP)
+			ret = q6core_query(core, AVCS_GET_VERSIONS, AVCS_GET_VERSIONS_RSP);
+		if (ret && ret != -ENOTSUPP)
+			goto out;
+		core->is_version_requested = true;
 	}
 
-	if (g_core->fwk_version_supported) {
-		for (i = 0; i < g_core->fwk_version->num_services; i++) {
+	ret = -ENOTSUPP;
+	if (core->fwk_version) {
+		for (i = 0; i < core->fwk_version->num_services; i++) {
 			struct avcs_svc_api_info *info;
 
-			info = &g_core->fwk_version->svc_api_info[i];
+			info = &core->fwk_version->svc_api_info[i];
 			if (svc_id != info->service_id)
 				continue;
 
@@ -271,11 +297,11 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 			ret = 0;
 			break;
 		}
-	} else if (g_core->get_version_supported) {
-		for (i = 0; i < g_core->svc_version->num_services; i++) {
+	} else if (core->svc_version) {
+		for (i = 0; i < core->svc_version->num_services; i++) {
 			struct avcs_svc_info *info;
 
-			info = &g_core->svc_version->svc_api_info[i];
+			info = &core->svc_version->svc_api_info[i];
 			if (svc_id != info->service_id)
 				continue;
 
@@ -285,9 +311,9 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 			break;
 		}
 	}
-
-	mutex_unlock(&g_core->lock);
-
+out:
+	mutex_unlock(&core->lock);
+	q6core_put(core);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6core_get_svc_api_info);
@@ -299,55 +325,80 @@ EXPORT_SYMBOL_GPL(q6core_get_svc_api_info);
  */
 bool q6core_is_adsp_ready(void)
 {
-	unsigned long  timeout;
-	bool ret = false;
+	struct q6core *core = q6core_get(NULL);
+	unsigned long timeout;
+	bool ready = false;
+	int ret;
 
-	if (!g_core)
+	if (!core)
 		return false;
 
-	mutex_lock(&g_core->lock);
+	mutex_lock(&core->lock);
 	timeout = jiffies + msecs_to_jiffies(ADSP_STATE_READY_TIMEOUT_MS);
 	for (;;) {
-		if (__q6core_is_adsp_ready(g_core)) {
-			ret = true;
+		ret = q6core_query(core, AVCS_CMD_ADSP_EVENT_GET_STATE,
+				   AVCS_CMDRSP_ADSP_EVENT_GET_STATE);
+		if (ret == -ENOTSUPP || (!ret && core->avcs_state)) {
+			ready = true;
 			break;
 		}
-
-		if (!time_after(timeout, jiffies)) {
-			ret = false;
+		if ((ret && ret != -ETIMEDOUT) || time_after_eq(jiffies, timeout))
 			break;
-		}
 	}
-
-	mutex_unlock(&g_core->lock);
-	return ret;
+	mutex_unlock(&core->lock);
+	q6core_put(core);
+	return ready;
 }
 EXPORT_SYMBOL_GPL(q6core_is_adsp_ready);
 
 static int q6core_probe(struct apr_device *adev)
 {
-	g_core = kzalloc_obj(*g_core);
-	if (!g_core)
+	struct q6core *core;
+	unsigned long flags;
+
+	core = kzalloc(sizeof(*core), GFP_KERNEL);
+	if (!core)
 		return -ENOMEM;
 
-	dev_set_drvdata(&adev->dev, g_core);
+	mutex_init(&core->lock);
+	spin_lock_init(&core->response_lock);
+	refcount_set(&core->users, 1);
+	init_completion(&core->released);
+	init_waitqueue_head(&core->wait);
+	core->adev = adev;
 
-	mutex_init(&g_core->lock);
-	g_core->adev = adev;
-	init_waitqueue_head(&g_core->wait);
+	spin_lock_irqsave(&q6core_lock, flags);
+	if (g_core) {
+		spin_unlock_irqrestore(&q6core_lock, flags);
+		kfree(core);
+		return -EBUSY;
+	}
+	dev_set_drvdata(&adev->dev, core);
+	g_core = core;
+	spin_unlock_irqrestore(&q6core_lock, flags);
 	return 0;
 }
 
 static void q6core_exit(struct apr_device *adev)
 {
-	struct q6core *core = dev_get_drvdata(&adev->dev);
+	struct q6core *core;
+	unsigned long flags;
 
-	if (core->fwk_version_supported)
-		kfree(core->fwk_version);
-	if (core->get_version_supported)
-		kfree(core->svc_version);
-
+	spin_lock_irqsave(&q6core_lock, flags);
+	core = dev_get_drvdata(&adev->dev);
 	g_core = NULL;
+	dev_set_drvdata(&adev->dev, NULL);
+	spin_unlock_irqrestore(&q6core_lock, flags);
+
+	spin_lock_irqsave(&core->response_lock, flags);
+	WRITE_ONCE(core->dying, true);
+	wake_up(&core->wait);
+	spin_unlock_irqrestore(&core->response_lock, flags);
+
+	q6core_put(core);
+	wait_for_completion(&core->released);
+	kfree(core->fwk_version);
+	kfree(core->svc_version);
 	kfree(core);
 }
 

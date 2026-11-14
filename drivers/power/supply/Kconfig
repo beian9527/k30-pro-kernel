@@ -1187,6 +1187,11 @@ config BATTERY_QCOM_FG
 	help
 	  Say Y here to enable the Qualcomm PMIC fuel gauge driver for
 	  the Gen4 gauge found in PM8150B and related PMICs.
+	  It reports battery capacity, current, voltage and temperature,
+	  and obtains charging status from a firmware-linked charger.
+
+	  To compile this driver as a module, choose M here. The module
+	  will be called qcom_fg.
 
 config FUEL_GAUGE_MM8013
 	tristate "Mitsumi MM8013 fuel gauge driver"

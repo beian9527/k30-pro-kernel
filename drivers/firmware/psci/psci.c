@@ -167,14 +167,12 @@ int psci_set_osi_mode(bool enable)
 			PSCI_1_0_SUSPEND_MODE_PC;
 
 	err = invoke_psci_fn(PSCI_1_0_FN_SET_SUSPEND_MODE, suspend_mode, 0, 0);
-	if (err == PSCI_RET_DENIED)
+	if (!enable && err == PSCI_RET_DENIED)
 		/*
-		 * Qualcomm ABL advertises SET_SUSPEND_MODE in PSCI_FEATURES but
-		 * then denies the call from the non-secure world. PC mode is
-		 * already the default, so this is a firmware policy decision and
-		 * not a kernel bug worth reporting at info level.
+		 * Some firmware denies selecting the default PC mode. Keep
+		 * OSI failures visible, since they prevent OS-initiated suspend.
 		 */
-		pr_debug("firmware denied %s mode\n", enable ? "OSI" : "PC");
+		pr_debug("firmware denied PC mode: %d\n", err);
 	else if (err < 0)
 		pr_info(FW_BUG "failed to set %s mode: %d\n",
 				enable ? "OSI" : "PC", err);

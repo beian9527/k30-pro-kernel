@@ -40,11 +40,16 @@ properties:
 
   monitored-battery: true
 
+  power-supplies:
+    maxItems: 1
+    description: USB Type-C/PD source supply providing the effective input budget.
+
   qcom,fast-charge-current-max-microamp:
     description:
       Board fast-charge current limit, further capped by the monitored battery's
-      constant-charge-current-max-microamp. If absent, a conservative 1950000 uA
-      limit is used when the battery describes its maximum charge current.
+      constant-charge-current-max-microamp and the charger's hardware range.
+      If absent, the limit is 1000000 uA on SMB2 or 1950000 uA on SMB5. Without
+      a battery current limit, the board limit cannot raise this default.
     minimum: 25000
 
 required:
@@ -66,6 +71,9 @@ allOf:
             - qcom,pm8150b-charger
     then:
       properties:
+        qcom,fast-charge-current-max-microamp:
+          minimum: 50000
+          maximum: 8000000
         interrupts:
           maxItems: 3
         interrupt-names:
@@ -75,6 +83,8 @@ allOf:
             - const: usbin-icl-change
     else:
       properties:
+        qcom,fast-charge-current-max-microamp:
+          maximum: 4500000
         interrupts:
           minItems: 4
         interrupt-names:

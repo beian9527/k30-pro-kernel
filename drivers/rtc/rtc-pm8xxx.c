@@ -269,7 +269,7 @@ static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
 
 	offset = secs - raw_secs;
 
-	if (offset == rtc_dd->offset)
+	if (rtc_dd->has_offset && offset == rtc_dd->offset)
 		return 0;
 
 	/*

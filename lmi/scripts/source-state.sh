@@ -45,6 +45,12 @@ lmi_check_source_state() {
 # by the other.
 LMI_RELEASE_RE='^[0-9]+\.[0-9]+\.[0-9]+(-([1-9][0-9]*-)?stable-lmi|-lmi[1-9][0-9]*)$'
 
+# Historical ledger rows may carry an abbreviated object name.  Git must
+# resolve it unambiguously to a commit before callers compare it with HEAD.
+lmi_resolve_commit() {
+	git -C "$1" rev-parse --verify "${2}^{commit}" 2>/dev/null
+}
+
 # Locate configs/kernel-abi.ledger: an explicit path wins, otherwise look
 # next to the kernel checkout (integration repository layout) and inside it.
 lmi_locate_ledger() {
@@ -61,4 +67,81 @@ lmi_locate_ledger() {
 		fi
 	done
 	return 1
+}
+
+# Shared completion/payload checks for packaging and --check-ledger.
+# STAMP_* and CUR_CONFIG_STAMP remain available for the final packaging check.
+lmi_check_build_complete() {
+	local repo="$1" out="$2" release="$3" bypass="$4" require_complete="${5:-0}"
+
+	# The completion stamp binds the packaged artifacts to the build that produced
+	# them.  Without it a failed or interrupted build can leave an old vmlinuz next
+	# to a freshly regenerated .config, and the ledger checks below would still pass.
+	BUILD_STAMP="${out}/.build-complete"
+	# A debug package may lack a stamp; --check-ledger still requires completion.
+	# Initialise outputs so a missing stamp cannot cause an unbound-variable crash.
+	STAMP_RELEASE=""
+	STAMP_COMMIT=""
+	STAMP_CONFIG=""
+	STAMP_SCHEME=""
+	STAMP_HASH_ABI=""
+	CUR_COMMIT_STAMP=""
+	CUR_CONFIG_STAMP=""
+	if [ ! -s "$BUILD_STAMP" ]; then
+		if [ "$bypass" -eq 1 ] && [ "$require_complete" -eq 0 ]; then
+			echo "WARNING: missing build completion stamp; packaging unverified artifacts" >&2
+		else
+			echo "FATAL: ${BUILD_STAMP} is missing; run build-kernel.sh to completion first" >&2
+			return 1
+		fi
+	else
+		local verified
+		verified="$(awk -F= '$1 == "verified" { print $2 }' "$BUILD_STAMP")"
+		if [ "$verified" != 1 ]; then
+			if [ "$bypass" -eq 1 ]; then
+				echo "WARNING: build stamp is unverified; packaging/checking debug artifacts" >&2
+			else
+				echo "FATAL: build stamp is unverified or predates verification tracking" >&2
+				echo "       Rebuild without --force-ledger-bypass before validating or packaging." >&2
+				return 1
+			fi
+		fi
+		STAMP_RELEASE="$(awk -F= '$1 == "kernelrelease" { print $2 }' "$BUILD_STAMP")"
+		STAMP_COMMIT="$(awk -F= '$1 == "commit" { print $2 }' "$BUILD_STAMP")"
+		STAMP_CONFIG="$(awk -F= '$1 == "config_sha256" { print $2 }' "$BUILD_STAMP")"
+		CUR_COMMIT_STAMP="$(git -C "$repo" rev-parse HEAD 2>/dev/null || true)"
+		STAMP_SCHEME="$(awk -F= '$1 == "config_hash_scheme" { print $2 }' "$BUILD_STAMP")"
+		STAMP_HASH_ABI="$(awk -F= '$1 == "config_hash_abi" { print $2 }' "$BUILD_STAMP")"
+		if [ -z "$STAMP_HASH_ABI" ]; then
+			# 7.3.3-66-stable-lmi -> 66; the release always carries the ABI.
+			STAMP_HASH_ABI="${release#*-}"
+			STAMP_HASH_ABI="${STAMP_HASH_ABI%%-*}"
+		fi
+		# The expected token comes from the ledger module, never from a literal, so
+		# the build and the packager cannot drift apart (BLD-06).
+		REQUIRED_STAMP_SCHEME="$(python3 "$repo/lmi/scripts/kernel_ledger.py" hash-scheme --abi "$STAMP_HASH_ABI")"
+		if [ "$STAMP_SCHEME" != "$REQUIRED_STAMP_SCHEME" ]; then
+			echo "FATAL: build stamp has no ${REQUIRED_STAMP_SCHEME} config hash (scheme='${STAMP_SCHEME:-<missing>}')" >&2
+			echo "       Rebuild with the current build-kernel.sh; raw-hash stamps are obsolete." >&2
+			return 1
+		fi
+		CUR_CONFIG_STAMP="$(python3 "$repo/lmi/scripts/kernel_ledger.py" hash-config "${out}/.config" --abi "$STAMP_HASH_ABI")"
+		if [ "$STAMP_RELEASE" != "$release" ] ||
+		   [ "$STAMP_COMMIT" != "$CUR_COMMIT_STAMP" ] ||
+		   [ "$STAMP_CONFIG" != "$CUR_CONFIG_STAMP" ]; then
+			echo "ERROR: build completion stamp does not match the current artifacts" >&2
+			echo "       stamp release: ${STAMP_RELEASE:-<missing>} / compiled: ${release}" >&2
+			echo "       stamp commit:  ${STAMP_COMMIT:-<missing>} / current:  ${CUR_COMMIT_STAMP}" >&2
+			echo "       stamp config:  ${STAMP_CONFIG:-<missing>} / current:  ${CUR_CONFIG_STAMP}" >&2
+			if [ "$bypass" -eq 1 ] && [ "$require_complete" -eq 0 ]; then
+				echo "WARNING: stale build stamp accepted via --force-ledger-bypass" >&2
+			else
+				echo "FATAL: refusing to package stale or mixed build artifacts" >&2
+				return 1
+			fi
+		else
+			python3 "$repo/lmi/scripts/payload_manifest.py" verify "$out" "$release" || return 1
+			echo "  [OK] Build completion stamp verified"
+		fi
+	fi
 }

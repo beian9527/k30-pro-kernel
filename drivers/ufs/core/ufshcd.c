@@ -6532,10 +6532,6 @@ static bool ufshcd_is_wb_buf_lifetime_available(struct ufs_hba *hba)
 	}
 
 	if (lifetime == UFS_WB_EXCEED_LIFETIME) {
-		/*
-		 * Permanent property of the fitted UFS device, not a fault:
-		 * report it once per boot at info level and keep WB disabled.
-		 */
 		dev_info_ratelimited(hba->dev,
 				     "%s: WriteBooster disabled, buffer lifetime exhausted 0x%02X\n",
 				     __func__, lifetime);
@@ -8570,14 +8566,19 @@ static void ufshcd_wb_probe(struct ufs_hba *hba, const u8 *desc_buf)
 	 */
 	if (!(dev_info->wspecversion >= 0x310 ||
 	      dev_info->wspecversion == 0x220 ||
-	     (hba->dev_quirks & UFS_DEVICE_QUIRK_SUPPORT_EXTENDED_FEATURES)))
+	     (hba->dev_quirks & UFS_DEVICE_QUIRK_SUPPORT_EXTENDED_FEATURES))) {
+		dev_dbg(hba->dev, "WriteBooster unsupported by UFS version 0x%x\n",
+			dev_info->wspecversion);
 		goto wb_disabled;
+	}
 
 	ext_ufs_feature = get_unaligned_be32(desc_buf +
 					DEVICE_DESC_PARAM_EXT_UFS_FEATURE_SUP);
 
-	if (!(ext_ufs_feature & UFS_DEV_WRITE_BOOSTER_SUP))
+	if (!(ext_ufs_feature & UFS_DEV_WRITE_BOOSTER_SUP)) {
+		dev_dbg(hba->dev, "WriteBooster not advertised by device\n");
 		goto wb_disabled;
+	}
 
 	/*
 	 * WB may be supported but not configured while provisioning. The spec
@@ -8594,8 +8595,10 @@ static void ufshcd_wb_probe(struct ufs_hba *hba, const u8 *desc_buf)
 
 	if (dev_info->wb_buffer_type == WB_BUF_MODE_SHARED) {
 		if (!get_unaligned_be32(desc_buf +
-				   DEVICE_DESC_PARAM_WB_SHARED_ALLOC_UNITS))
+				   DEVICE_DESC_PARAM_WB_SHARED_ALLOC_UNITS)) {
+			dev_dbg(hba->dev, "WriteBooster shared buffer not allocated\n");
 			goto wb_disabled;
+		}
 	} else {
 		for (lun = 0; lun < UFS_UPIU_MAX_WB_LUN_ID; lun++) {
 			d_lu_wb_buf_alloc = 0;
@@ -8610,8 +8613,10 @@ static void ufshcd_wb_probe(struct ufs_hba *hba, const u8 *desc_buf)
 			}
 		}
 
-		if (!d_lu_wb_buf_alloc)
+		if (!d_lu_wb_buf_alloc) {
+			dev_dbg(hba->dev, "WriteBooster dedicated buffer not allocated\n");
 			goto wb_disabled;
+		}
 	}
 
 	if (!ufshcd_is_wb_buf_lifetime_available(hba))
@@ -8620,9 +8625,6 @@ static void ufshcd_wb_probe(struct ufs_hba *hba, const u8 *desc_buf)
 	return;
 
 wb_disabled:
-	/* Do not let "WB worn out" look like "device has no WB support". */
-	dev_info_once(hba->dev,
-		      "WriteBooster disabled: no dedicated buffer or buffer lifetime exhausted\n");
 	hba->caps &= ~UFSHCD_CAP_WB_EN;
 }
 
