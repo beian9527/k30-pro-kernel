@@ -964,7 +964,7 @@ static unsigned int retry_delay;
 static bool mod_delayed_work(void *queue, struct delayed_work *w, unsigned int delay)
 { w->work.queued++; retry_delay = delay; return true; }
 struct q6afe_late_vote {
-    struct list_head node; u32 token, hw_block_id, client_handle; bool attempted; unsigned int retry_ms;
+    struct list_head node; u32 token, hw_block_id, client_handle; bool owned, busy, released, attempted; unsigned int retry_ms;
 };
 static spinlock_t q6afe_callback_lock;
 static u32 q6afe_token = AFE_CLK_TOKEN;
@@ -985,6 +985,8 @@ struct q6afe {
 };
 struct q6afe_port { struct aprv2_ibasic_rsp_result_t result; wait_queue_head_t wait; int refcount; };
 static int wakes, mode, sends, callback_ret, allocation_error;
+static int remote_votes;
+static u32 next_handle;
 static unsigned char *guard_payload;
 static void *dev_get_drvdata(struct device *dev) { return dev->data; }
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
@@ -1014,13 +1016,15 @@ static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
     struct q6afe *afe = dev_get_drvdata(&apr->dev);
     struct apr_resp_pkt response = { .hdr.token = pkt->hdr.token };
     struct aprv2_ibasic_rsp_result_t basic = { .opcode = pkt->hdr.opcode };
-    u32 handle = mode == 6 ? 0 : 0x55aa;
+    u32 handle = mode == 6 ? 0 : mode >= 20 ? ++next_handle : 0x55aa;
     sends++; assert(afe->lock.held);
     if (mode == 5) return -ENOTCONN;
     if (pkt->hdr.opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST) {
-        if (mode == 11) return -EAGAIN;
+        if (mode == 11 || mode == 21) return -EAGAIN;
         if (mode == 12) return 0;
-        basic.status = mode == 13 ? 3 : 0;
+        if (mode >= 20 && mode != 23) remote_votes--;
+        if (mode == 22) return 0;
+        basic.status = mode == 13 || mode == 23 ? 3 : 0;
         response.hdr.opcode = APR_BASIC_RSP_RESULT;
         response.payload = &basic; response.payload_size = sizeof(basic);
         callback_ret = q6afe_callback(apr, &response);
@@ -1040,6 +1044,7 @@ static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
         assert(!afe->result.opcode && !wakes); /* ack alone has no handle */
     }
     if (mode == 8) return 0;
+    if (mode >= 20) remote_votes++;
     response.hdr.opcode = AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
     response.payload = guard_payload;
     memcpy(guard_payload, &handle, sizeof(handle));
@@ -1144,6 +1149,7 @@ int main(void)
         "struct apr_resp_pkt { struct apr_hdr hdr; char pad1[4096 - sizeof(struct apr_hdr)]; "
         "const void *payload; char pad2[4096 - sizeof(void *)]; int payload_size; };")
     order_shim = order_shim.replace("static unsigned char *guard_payload;", "")
+    order_shim = order_shim.replace("static int remote_votes;", "").replace("static u32 next_handle;", "")
     order_shim = order_shim.replace("static u32 q6afe_token = AFE_CLK_TOKEN;", "")
     order_shim = order_shim.replace("static int wakes, mode, sends, callback_ret, allocation_error;",
                                     "static int wakes, allocation_error;")
@@ -1216,6 +1222,57 @@ int main(void)
 '''
     run_c("AFE reclaim retries only unsent ENOMEM/EAGAIN with backoff; no duplicate unvote",
           shim + structs + callback + send + helper + vote + unvote + worker + reclaim_main)
+    owner_main = r'''
+int main(void)
+{
+    struct apr_device apr = {0};
+    struct q6afe afe = { .apr = &apr, .dev = &apr.dev };
+    struct device child = { .parent = &apr.dev };
+    static unsigned char payload[4]; guard_payload = payload;
+    apr.dev.data = &afe; INIT_LIST_HEAD(&afe.late_votes);
+    for (int fault = 21; fault <= 23; fault++) {
+        mode = 20; remote_votes = 0;
+        u32 handle;
+        assert(!q6afe_vote_lpass_core_hw(&child, 2, "client", &handle));
+        assert(remote_votes == 1 && !list_empty(&afe.late_votes));
+        mode = fault;
+        int expected = fault == 21 ? -EAGAIN : fault == 22 ? -ETIMEDOUT : -EINVAL;
+        assert(q6afe_unvote_lpass_core_hw(&child, 2, handle) == expected);
+        int old_sends = sends;
+        u32 replacement;
+        assert(q6afe_vote_lpass_core_hw(&child, 2, "client", &replacement) == -EAGAIN);
+        assert(sends == old_sends && !replacement);
+        struct q6afe_late_vote *pending = container_of(afe.late_votes.next, struct q6afe_late_vote, node);
+        assert(pending->client_handle == handle && !pending->owned && !pending->busy);
+        mode = 20;
+        if (fault == 21) {
+            q6afe_reclaim_votes(&afe.vote_work.work);
+            assert(!remote_votes && list_empty(&afe.late_votes));
+        } else if (fault == 22) {
+            q6afe_reclaim_votes(&afe.vote_work.work);
+            assert(sends == old_sends && !remote_votes); /* No duplicate devote. */
+            struct aprv2_ibasic_rsp_result_t basic = { AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST, 0 };
+            struct apr_resp_pkt rsp = { .hdr = { .opcode = APR_BASIC_RSP_RESULT, .token = pending->token },
+                                       .payload = &basic, .payload_size = sizeof(basic) };
+            assert(!q6afe_callback(&apr, &rsp));
+            q6afe_reclaim_votes(&afe.vote_work.work);
+            assert(list_empty(&afe.late_votes) && sends == old_sends);
+        } else {
+            q6afe_reclaim_votes(&afe.vote_work.work);
+            assert(sends == old_sends && remote_votes == 1);
+            clear_late_votes(&afe); /* A service restart invalidates this resource. */
+            continue;
+        }
+        assert(!q6afe_vote_lpass_core_hw(&child, 2, "client", &replacement));
+        assert(replacement != handle && remote_votes == 1);
+        assert(!q6afe_unvote_lpass_core_hw(&child, 2, replacement));
+        assert(!remote_votes && list_empty(&afe.late_votes));
+    }
+    return 0;
+}
+'''
+    run_c("AFE ordinary unvote keeps ownership across transport/rejection/lost ACK; late ACK reconciles",
+          shim + structs + callback + send + helper + vote + unvote + worker + owner_main)
     return shim, structs, callback, helper, vote, unvote
 
 
@@ -1711,6 +1768,7 @@ int main(void)
 def afe_transaction_isolation(parts):
     shim, structs, callback, helper, vote, unvote = parts
     shim = shim.replace(", callback_ret", "").replace("static unsigned char *guard_payload;", "")
+    shim = shim.replace("static int remote_votes;", "").replace("static u32 next_handle;", "")
     shim = shim.replace('#include <sys/mman.h>', '#include <sys/mman.h>\n#include <pthread.h>\n#include <time.h>')
     shim = shim.replace('#define READ_ONCE(x) (x)', '#define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)')
     shim = shim.replace('#define WRITE_ONCE(x, v) ((x) = (v))', '#define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)')
@@ -1857,10 +1915,16 @@ int main(void)
     mode = 5;
     if (q6afe_vote_lpass_core_hw(&child, 2, "client", &handle) || handle != 0xabcd) return 7;
     mode = 6; if (run_packet(&afe, &ports[1], AFE_PORT_CMD_DEVICE_START)) return 8;
+    clear_late_votes(&afe); /* Independent vote scenario. */
     mode = 7;
     if (q6afe_vote_lpass_core_hw(&child, 2, "client", &handle) || handle != 0xabcd) return 9;
     mode = 8; if (q6afe_unvote_lpass_core_hw(&child, 2, handle) != -EINVAL) return 10;
-    mode = 9; if (q6afe_unvote_lpass_core_hw(&child, 2, handle)) return 11;
+    mode = 9;
+    int unvote_sends = sends;
+    assert(q6afe_unvote_lpass_core_hw(&child, 2, handle) == -EINVAL && sends == unvote_sends);
+    clear_late_votes(&afe); /* Rejected revoke requires service reset. */
+    assert(!q6afe_vote_lpass_core_hw(&child, 2, "client", &handle));
+    if (q6afe_unvote_lpass_core_hw(&child, 2, handle)) return 11;
     q6afe_token = UINT32_MAX;
     mode = 3;
     if (run_packet(&afe, NULL, AFE_SVC_CMD_SET_PARAM) || latest_header.token != AFE_CLK_TOKEN + 1)

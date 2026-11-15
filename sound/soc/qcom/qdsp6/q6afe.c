@@ -392,6 +392,9 @@ struct q6afe_late_vote {
 	u32 token;
 	u32 hw_block_id;
 	u32 client_handle;
+	bool owned;
+	bool busy;
+	bool released;
 	bool attempted;
 	unsigned int retry_ms;
 };
@@ -1040,8 +1043,16 @@ static void q6afe_late_vote_response(struct q6afe *afe, const struct apr_hdr *hd
 	struct q6afe_late_vote *vote;
 
 	list_for_each_entry(vote, &afe->late_votes, node) {
-		if (vote->token != hdr->token || vote->client_handle)
+		if (vote->token != hdr->token)
 			continue;
+		if (vote->client_handle) {
+			if (hdr->opcode == APR_BASIC_RSP_RESULT &&
+			    opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST && !status) {
+				vote->released = true;
+				mod_delayed_work(system_wq, &afe->vote_work, 0);
+			}
+			break;
+		}
 		if (hdr->opcode == AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST &&
 		    client_handle) {
 			vote->client_handle = client_handle;
@@ -1159,7 +1170,7 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 			    struct q6afe_port *port, uint32_t rsp_opcode,
 			    uint32_t *client_handle, bool *sent)
 {
-	struct q6afe_late_vote *vote = NULL;
+	struct q6afe_late_vote *vote = NULL, *entry;
 	wait_queue_head_t *wait;
 	struct aprv2_ibasic_rsp_result_t *result;
 	unsigned long flags;
@@ -1190,10 +1201,19 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	}
 
 	spin_lock_irqsave(&afe->response_lock, flags);
-	if (afe->stopping || (vote && !list_empty(&afe->late_votes))) {
-		ret = afe->stopping ? -ENODEV : -EAGAIN;
+	if (afe->stopping) {
+		ret = -ENODEV;
 		spin_unlock_irqrestore(&afe->response_lock, flags);
 		goto unlock;
+	}
+	if (vote) {
+		list_for_each_entry(entry, &afe->late_votes, node) {
+			if (!entry->owned) {
+				ret = -EAGAIN;
+				spin_unlock_irqrestore(&afe->response_lock, flags);
+				goto unlock;
+			}
+		}
 	}
 	/* Keep transaction tokens separate from the virtual port indices. */
 	do {
@@ -1202,6 +1222,15 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	pkt->hdr.token = afe->token;
 	if (vote)
 		vote->token = afe->token;
+	if (pkt->hdr.opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST) {
+		const struct afe_cmd_remote_lpass_core_hw_devote_request *cfg;
+
+		cfg = (const void *)pkt->payload;
+		list_for_each_entry(entry, &afe->late_votes, node)
+			if (entry->hw_block_id == cfg->hw_block_id &&
+			    entry->client_handle == cfg->client_handle && entry->busy)
+				entry->token = afe->token;
+	}
 	afe->command_opcode = pkt->hdr.opcode;
 	afe->response_opcode = rsp_opcode;
 	afe->active_port = port;
@@ -1253,6 +1282,10 @@ out:
 			ret = -EPROTO;
 		} else if (client_handle) {
 			*client_handle = afe->vote_handle;
+			vote->client_handle = afe->vote_handle;
+			vote->owned = true;
+			list_add_tail(&vote->node, &afe->late_votes);
+			vote = NULL;
 		}
 	}
 	spin_unlock_irqrestore(&afe->response_lock, flags);
@@ -2085,10 +2118,40 @@ static int q6afe_unvote(struct q6afe *afe, u32 hw_block_id, u32 client_handle,
 int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 			       uint32_t client_handle)
 {
+	struct q6afe *afe = dev_get_drvdata(dev->parent);
+	struct q6afe_late_vote *vote, *pending = NULL;
+	unsigned long flags;
 	bool sent;
+	int ret;
 
-	return q6afe_unvote(dev_get_drvdata(dev->parent), hw_block_id,
-			    client_handle, &sent);
+	spin_lock_irqsave(&afe->response_lock, flags);
+	list_for_each_entry(vote, &afe->late_votes, node) {
+		if (vote->owned && vote->hw_block_id == hw_block_id &&
+		    vote->client_handle == client_handle) {
+			vote->owned = false;
+			vote->busy = true;
+			vote->attempted = true;
+			pending = vote;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&afe->response_lock, flags);
+	if (!pending)
+		return -EINVAL;
+
+	ret = q6afe_unvote(afe, hw_block_id, client_handle, &sent);
+	spin_lock_irqsave(&afe->response_lock, flags);
+	pending->busy = false;
+	if (!ret || pending->released) {
+		list_del(&pending->node);
+		kfree(pending);
+	} else if (!sent && !afe->stopping) {
+		pending->attempted = false;
+		mod_delayed_work(system_wq, &afe->vote_work, msecs_to_jiffies(100));
+	}
+	spin_unlock_irqrestore(&afe->response_lock, flags);
+
+	return ret;
 }
 EXPORT_SYMBOL(q6afe_unvote_lpass_core_hw);
 
@@ -2097,7 +2160,7 @@ static void q6afe_reclaim_votes(struct work_struct *work)
 	struct q6afe *afe = container_of(to_delayed_work(work), struct q6afe, vote_work);
 	struct q6afe_late_vote *vote, *pending;
 	unsigned long flags;
-	bool sent;
+	bool sent, released;
 	int ret;
 
 	for (;;) {
@@ -2105,8 +2168,12 @@ static void q6afe_reclaim_votes(struct work_struct *work)
 		spin_lock_irqsave(&afe->response_lock, flags);
 		if (!afe->stopping) {
 			list_for_each_entry(vote, &afe->late_votes, node) {
-				if (vote->client_handle && !vote->attempted) {
+				if (!vote->owned && !vote->busy &&
+				    (vote->released ||
+				     (vote->client_handle && !vote->attempted))) {
+					vote->busy = true;
 					vote->attempted = true;
+					released = vote->released;
 					pending = vote;
 					break;
 				}
@@ -2116,10 +2183,21 @@ static void q6afe_reclaim_votes(struct work_struct *work)
 		if (!pending)
 			return;
 
-		ret = q6afe_unvote(afe, pending->hw_block_id,
-				   pending->client_handle, &sent);
+		if (released) {
+			ret = 0;
+		} else {
+			ret = q6afe_unvote(afe, pending->hw_block_id,
+					   pending->client_handle, &sent);
+		}
+		spin_lock_irqsave(&afe->response_lock, flags);
+		pending->busy = false;
+		if (!ret || pending->released) {
+			list_del(&pending->node);
+			spin_unlock_irqrestore(&afe->response_lock, flags);
+			kfree(pending);
+			continue;
+		}
 		if (ret && !sent && ret != -ENODEV) {
-			spin_lock_irqsave(&afe->response_lock, flags);
 			pending->attempted = false;
 			pending->retry_ms = pending->retry_ms ?
 				min(pending->retry_ms * 2, 1000U) : 100;
@@ -2129,16 +2207,14 @@ static void q6afe_reclaim_votes(struct work_struct *work)
 			spin_unlock_irqrestore(&afe->response_lock, flags);
 			return;
 		}
+		spin_unlock_irqrestore(&afe->response_lock, flags);
 		if (ret) {
 			/* A submitted request must not be blindly repeated. */
 			dev_err(afe->dev, "late vote reclaim failed: %d; DSP restart required\n",
 				ret);
 			continue;
 		}
-		spin_lock_irqsave(&afe->response_lock, flags);
-		list_del(&pending->node);
-		spin_unlock_irqrestore(&afe->response_lock, flags);
-		kfree(pending);
+
 	}
 }
 
