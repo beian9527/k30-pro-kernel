@@ -27,6 +27,7 @@
 
 #include <linux/export.h>
 #include <linux/dma-fence.h>
+#include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/media-bus-format.h>
 
@@ -2230,27 +2231,50 @@ void drm_atomic_helper_async_commit(struct drm_device *dev,
 }
 EXPORT_SYMBOL(drm_atomic_helper_async_commit);
 
-/**
- * drm_atomic_helper_commit - commit validated state object
- * @dev: DRM device
- * @state: the driver state object
- * @nonblock: whether nonblocking behavior is requested.
- *
- * This function commits a with drm_atomic_helper_check() pre-validated state
- * object. This can still fail when e.g. the framebuffer reservation fails. This
- * function implements nonblocking commits, using
- * drm_atomic_helper_setup_commit() and related functions.
- *
- * Committing the actual hardware state is done through the
- * &drm_mode_config_helper_funcs.atomic_commit_tail callback, or its default
- * implementation drm_atomic_helper_commit_tail().
- *
- * RETURNS:
- * Zero for success or -errno.
- */
-int drm_atomic_helper_commit(struct drm_device *dev,
-			     struct drm_atomic_commit *state,
-			     bool nonblock)
+struct drm_atomic_helper_fence_wait {
+	unsigned long deadline;
+	bool (*cancelled)(void *data);
+	void *data;
+};
+
+static int drm_atomic_helper_wait_for_fences_timeout(struct drm_device *dev,
+					struct drm_atomic_commit *state,
+					const struct drm_atomic_helper_fence_wait *wait)
+{
+	struct drm_plane *plane;
+	struct drm_plane_state *plane_state;
+	unsigned long now, timeout;
+	long ret;
+	int i;
+
+	set_fence_deadline(dev, state);
+	for_each_new_plane_in_state(state, plane, plane_state, i) {
+		while (plane_state->fence) {
+			if (wait->cancelled && wait->cancelled(wait->data))
+				return -ECANCELED;
+			now = jiffies;
+			if (time_after_eq(now, wait->deadline))
+				return -ETIMEDOUT;
+			timeout = min(wait->deadline - now, msecs_to_jiffies(20));
+			ret = dma_fence_wait_timeout(plane_state->fence, true, timeout);
+			if (ret < 0)
+				return ret;
+			if (ret) {
+				dma_fence_put(plane_state->fence);
+				plane_state->fence = NULL;
+			}
+		}
+	}
+
+	if (wait->cancelled && wait->cancelled(wait->data))
+		return -ECANCELED;
+	return 0;
+}
+
+static int drm_atomic_helper_commit_internal(struct drm_device *dev,
+					     struct drm_atomic_commit *state,
+					     bool nonblock,
+					     const struct drm_atomic_helper_fence_wait *wait)
 {
 	int ret;
 
@@ -2276,7 +2300,10 @@ int drm_atomic_helper_commit(struct drm_device *dev,
 		return ret;
 
 	if (!nonblock) {
-		ret = drm_atomic_helper_wait_for_fences(dev, state, true);
+		if (wait)
+			ret = drm_atomic_helper_wait_for_fences_timeout(dev, state, wait);
+		else
+			ret = drm_atomic_helper_wait_for_fences(dev, state, true);
 		if (ret)
 			goto err;
 	}
@@ -2323,7 +2350,72 @@ err:
 	drm_atomic_helper_unprepare_planes(dev, state);
 	return ret;
 }
+
+/**
+ * drm_atomic_helper_commit - commit validated state object
+ * @dev: DRM device
+ * @state: the driver state object
+ * @nonblock: whether nonblocking behavior is requested.
+ *
+ * This function commits a with drm_atomic_helper_check() pre-validated state
+ * object. This can still fail when e.g. the framebuffer reservation fails. This
+ * function implements nonblocking commits, using
+ * drm_atomic_helper_setup_commit() and related functions.
+ *
+ * Committing the actual hardware state is done through the
+ * &drm_mode_config_helper_funcs.atomic_commit_tail callback, or its default
+ * implementation drm_atomic_helper_commit_tail().
+ *
+ * RETURNS:
+ * Zero for success or -errno.
+ */
+int drm_atomic_helper_commit(struct drm_device *dev,
+			     struct drm_atomic_commit *state, bool nonblock)
+{
+	return drm_atomic_helper_commit_internal(dev, state, nonblock, NULL);
+}
 EXPORT_SYMBOL(drm_atomic_helper_commit);
+
+/**
+ * drm_atomic_helper_commit_with_fence_timeout - cancellable kernel recovery commit
+ * @state: new atomic state, with modeset locks held
+ * @timeout: total fence wait budget in jiffies
+ * @cancelled: optional cancellation predicate, called without driver locks
+ * @data: cancellation predicate data
+ *
+ * For kernel recovery on drivers using drm_atomic_helper_commit(). Validate
+ * and prepare the update as usual, but bound all pre-swap fence waits by one
+ * deadline and check cancellation at least every 20 ms while waiting. Failure
+ * unprepares the planes before returning, without swapping the current state.
+ * The caller still owns @state and must release it, including fence references.
+ * Normal commit sequencing and the driver's commit tail remain unchanged.
+ *
+ * Return: zero on success, -ETIMEDOUT or -ECANCELED before state swap, or another
+ * negative errno from validation, preparation or commit sequencing.
+ */
+int drm_atomic_helper_commit_with_fence_timeout(struct drm_atomic_commit *state,
+				unsigned long timeout,
+				bool (*cancelled)(void *data), void *data)
+{
+	const struct drm_atomic_helper_fence_wait wait = {
+		.deadline = jiffies + timeout,
+		.cancelled = cancelled,
+		.data = data,
+	};
+	int ret;
+
+	if (state->dev->mode_config.funcs->atomic_commit != drm_atomic_helper_commit)
+		return -EOPNOTSUPP;
+
+	ret = drm_atomic_check_only(state);
+	if (ret)
+		return ret;
+	if (state->async_update)
+		return -EOPNOTSUPP;
+
+	return drm_atomic_helper_commit_internal(state->dev, state, false, &wait);
+}
+EXPORT_SYMBOL_GPL(drm_atomic_helper_commit_with_fence_timeout);
 
 /**
  * DOC: implementing nonblocking commit

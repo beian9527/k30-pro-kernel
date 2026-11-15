@@ -267,13 +267,13 @@ static void drm_modeset_drop_locks(struct drm_modeset_acquire_ctx *a)
 static void drm_modeset_acquire_fini(struct drm_modeset_acquire_ctx *a) { }
 static void drm_kms_helper_connector_hotplug_event(struct drm_connector *c) { notifications++; }
 static struct ams667uu01 *commit_ctx;
-static int ams667uu01_esd_commit(struct drm_connector *c, struct drm_modeset_acquire_ctx *a);
+static int ams667uu01_esd_commit(struct ams667uu01 *ctx, struct drm_connector *c, struct drm_modeset_acquire_ctx *a);
 '''
     main = r'''
 /* Replace the DRM transaction boundary, retaining every real lifecycle callback. */
-static int ams667uu01_esd_commit(struct drm_connector *c, struct drm_modeset_acquire_ctx *a)
+static int ams667uu01_esd_commit(struct ams667uu01 *ctx, struct drm_connector *c, struct drm_modeset_acquire_ctx *a)
 {
-    struct ams667uu01 *ctx = commit_ctx;
+    assert(ctx == commit_ctx);
     assert(kms_held && ctx->recovering);
     ams667uu01_disable(&ctx->panel); ams667uu01_unprepare(&ctx->panel);
     if (threaded) {

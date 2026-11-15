@@ -44,6 +44,7 @@
 
 /* Maximum recovery attempts for a single ESD fault. */
 #define AMS667UU01_ESD_MAX_RECOVERIES		3
+#define AMS667UU01_ESD_FENCE_TIMEOUT		msecs_to_jiffies(1000)
 /* Panel settle time before trusting the ESD line after display-on */
 #define AMS667UU01_ESD_ARM_DELAY		msecs_to_jiffies(1000)
 /*
@@ -370,8 +371,16 @@ static void ams667uu01_esd_schedule_arm(struct ams667uu01 *ctx)
 	mod_delayed_work(system_dfl_wq, &ctx->esd_arm_work, AMS667UU01_ESD_ARM_DELAY);
 }
 
+static bool ams667uu01_recovery_cancelled(void *data)
+{
+	struct ams667uu01 *ctx = data;
+
+	return READ_ONCE(ctx->stopping) || !READ_ONCE(ctx->monitoring);
+}
+
 /* Force a complete modeset and resend every plane on the affected CRTC. */
-static int ams667uu01_esd_commit(struct drm_connector *connector,
+static int ams667uu01_esd_commit(struct ams667uu01 *ctx,
+				 struct drm_connector *connector,
 				 struct drm_modeset_acquire_ctx *acquire_ctx)
 {
 	struct drm_atomic_commit *state;
@@ -408,7 +417,8 @@ static int ams667uu01_esd_commit(struct drm_connector *connector,
 		conn_state->link_status = DRM_MODE_LINK_STATUS_GOOD;
 
 	/* The blocking commit drains pending updates before disabling hardware. */
-	ret = drm_atomic_commit(state);
+	ret = drm_atomic_helper_commit_with_fence_timeout(state,
+			AMS667UU01_ESD_FENCE_TIMEOUT, ams667uu01_recovery_cancelled, ctx);
 out:
 	drm_atomic_commit_put(state);
 	return ret;
@@ -480,7 +490,7 @@ retry:
 		 ctx->esd_recoveries, AMS667UU01_ESD_MAX_RECOVERIES);
 	mutex_unlock(&ctx->lock);
 
-	ret = ams667uu01_esd_commit(connector, &acquire_ctx);
+	ret = ams667uu01_esd_commit(ctx, connector, &acquire_ctx);
 
 	mutex_lock(&ctx->lock);
 	ctx->recovering = false;

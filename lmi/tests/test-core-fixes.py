@@ -54,6 +54,8 @@ static int panel_errors;
 #define AMS667UU01_NUM_SUPPLIES 2
 #define AMS667UU01_ESD_MAX_RECOVERIES 3
 #define AMS667UU01_ESD_ARM_RETRY_DELAY 1000
+#define AMS667UU01_ESD_FENCE_TIMEOUT 1000
+#define READ_ONCE(x) (x)
 #define DRM_MODE_LINK_STATUS_BAD 1
 #define DRM_MODE_LINK_STATUS_GOOD 0
 struct regulator { int refs, fail_enable, fail_disable, enables, fail_disable_once; };
@@ -142,6 +144,7 @@ static int drm_atomic_add_affected_planes(struct drm_atomic_commit *s,
                                           struct drm_crtc *c) { return 0; }
 static void drm_property_replace_blob(struct drm_property_blob **p, void *v) { *p = v; }
 static int drm_atomic_commit(struct drm_atomic_commit *s);
+static int drm_atomic_helper_commit_with_fence_timeout(struct drm_atomic_commit *s, unsigned long t, bool (*cancel)(void *), void *data) { return cancel(data) ? -ECANCELED : drm_atomic_commit(s); }
 
 static void *system_dfl_wq;
 static struct ams667uu01 *to_ams667uu01(struct drm_panel *p) {
@@ -591,7 +594,7 @@ class CoreFixes(unittest.TestCase):
                  "ams667uu01_enable", "ams667uu01_disable", "ams667uu01_unprepare",
                  "ams667uu01_bl_update"]
         self.compile_run(PANEL + "\n".join(function(path, n) for n in names)
-                         + PANEL_COMMIT + function(path, "ams667uu01_esd_commit")
+                         + PANEL_COMMIT + function(path, "ams667uu01_recovery_cancelled") + function(path, "ams667uu01_esd_commit")
                          + function(path, "ams667uu01_esd_recover")
                          + PANEL_TEST)
 
