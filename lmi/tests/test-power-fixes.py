@@ -33,6 +33,18 @@ def declaration(source, prefix):
     return source[start:source.index("\n};", start) + 3]
 
 
+def macro(source, name):
+    lines = iter(source.splitlines(keepends=True))
+    for line in lines:
+        if line.startswith("#define " + name + "("):
+            result = line
+            while line.rstrip().endswith("\\"):
+                line = next(lines)
+                result += line
+            return result
+    raise ValueError(name)
+
+
 STUBS = r'''
 #include <assert.h>
 #include <errno.h>
@@ -40,6 +52,7 @@ STUBS = r'''
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 typedef uint8_t u8;
@@ -52,16 +65,24 @@ typedef int irqreturn_t;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define min_t(t, a, b) min((t)(a), (t)(b))
-#define round_down(v, s) ((v) - (v) % (s))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define msecs_to_jiffies(v) (v)
-static int errors, warnings;
-static void dev_err(void *dev, const char *fmt, ...) { errors++; }
+static int errors, warnings, infos;
+static char last_error[256], last_info[256];
+static void dev_err(void *dev, const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(last_error, sizeof(last_error), fmt, ap); va_end(ap); errors++;
+}
 static void dev_warn(void *dev, const char *fmt, ...) { warnings++; }
 static void dev_dbg(void *dev, const char *fmt, ...) { }
-static void dev_info(void *dev, const char *fmt, ...) { }
+static void dev_info(void *dev, const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(last_info, sizeof(last_info), fmt, ap); va_end(ap); infos++;
+}
 static int dev_err_probe(void *dev, int rc, const char *fmt, ...) { return rc; }
 #define dev_err_ratelimited dev_err
 struct device { bool board, supplier; u32 board_ua; int property_error; };
@@ -82,13 +103,13 @@ static bool mod_delayed_work(void *q, struct delayed_work *w, unsigned int delay
 { return schedule_delayed_work(w, delay); }
 static void disable_delayed_work_sync(struct delayed_work *w) { w->disabled = true; }
 struct regmap {
-    unsigned int regs[0x1000], reads[0x1000], writes[0x1000];
-    int read_fault, write_fault;
+    unsigned int regs[0x2000], reads[0x2000], writes[0x2000];
+    int read_fault, write_fault, read_errno;
 };
 static int regmap_read(struct regmap *m, unsigned int addr, unsigned int *val)
 {
     assert(addr < ARRAY_SIZE(m->regs)); m->reads[addr]++;
-    if ((int)addr == m->read_fault) return -EIO;
+    if ((int)addr == m->read_fault) return m->read_errno;
     *val = m->regs[addr]; return 0;
 }
 static int regmap_write(struct regmap *m, unsigned int addr, unsigned int val)
@@ -156,9 +177,15 @@ static int power_supply_get_property_from_supplier(struct power_supply *psy,
 static void power_supply_changed(struct power_supply *psy) { notifications++; }
 static void *power_supply_get_drvdata(struct power_supply *psy) { return psy->drv_data; }
 static int charger_status, charger_error;
+static bool charger_live;
+struct smb_chip;
+static int smb_get_prop_status(struct smb_chip *chip, int *val);
 static int power_supply_get_property(struct power_supply *p,
                   enum power_supply_property prop, union power_supply_propval *val)
-{ val->intval = charger_status; return charger_error; }
+{
+    if (charger_live) return smb_get_prop_status(p->drv_data, &val->intval);
+    val->intval = charger_status; return charger_error;
+}
 struct qcom_fg_chip { struct device *dev; struct power_supply *chg_psy; };
 static int fg_soc, fg_ua, fg_current_error, fg_capacity_error;
 static int qcom_fg_get_capacity(struct qcom_fg_chip *c, int *val)
@@ -187,6 +214,7 @@ static void reset(const struct smb_variant *v)
 {
     memset(&map, 0, sizeof(map)); memset(&dev, 0, sizeof(dev));
     memset(&chip, 0, sizeof(chip)); map.read_fault = map.write_fault = -1;
+    map.read_errno = -EIO;
     chip.dev = &dev; chip.regmap = &map; chip.variant = v; chip.gen = v->gen;
     chip.icl_step_ua = v->icl_step_ua; chip.icl_max_ua = v->icl_max_ua;
     chip.ready = true; chip.chg_psy = &psy; psy.drv_data = &chip;
@@ -198,7 +226,8 @@ static void reset(const struct smb_variant *v)
     map.regs[SMB5_JEITA_HARD_THRESHOLD_CFG] = 0x10;
     map.regs[SMB5_JEITA_HARD_THRESHOLD_CFG + 2] = 0x60;
     source_online = 1; source_ua = 3000000; source_type = POWER_SUPPLY_USB_TYPE_C;
-    source_error = 0; queued = last_delay = errors = warnings = notifications = 0;
+    source_error = 0; queued = last_delay = errors = warnings = infos = notifications = 0;
+    last_error[0] = last_info[0] = '\0'; charger_live = false;
 }
 static void work(void) { smb_status_change_work(&chip.status_change_work.work); }
 static int limit(void)
@@ -244,6 +273,27 @@ static void fcc_cases(void)
     assert(smb_set_fast_charge_current(&chip, 3000000) == -EIO);
     dev.property_error = 0; map.write_fault = FAST_CHARGE_CURRENT_CFG;
     assert(smb_set_fast_charge_current(&chip, 3000000) == -EIO);
+}
+static void fcc_step_cases(void)
+{
+    const struct smb_variant *variants[] = {
+        &pmi8998_variant, &pm660_variant, &pm8150b_variant, &pm7250b_variant,
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(variants); i++) {
+        const struct smb_variant *v = variants[i];
+        unsigned int step = v->fcc_step_ua;
+        unsigned int limits[] = { step, 2 * step, 3 * step - 1, 3000000, 3024999 };
+        reset(v); dev.board = true;
+        for (size_t j = 0; j < ARRAY_SIZE(limits); j++) {
+            dev.board_ua = limits[j];
+            assert(smb_set_fast_charge_current(&chip, INT_MAX) == 0);
+            assert(map.regs[FAST_CHARGE_CURRENT_CFG] == limits[j] / step);
+        }
+        unsigned int old = map.regs[FAST_CHARGE_CURRENT_CFG];
+        dev.board_ua = step - 1;
+        assert(smb_set_fast_charge_current(&chip, INT_MAX) == -EINVAL);
+        assert(map.regs[FAST_CHARGE_CURRENT_CFG] == old);
+    }
 }
 static void float_voltage_cases(void)
 {
@@ -351,19 +401,185 @@ static void apsd_cases(void)
 }
 static void health_cases(void)
 {
-    int val;
+    int val = -1;
     reset(&pm8150b_variant);
     assert(smb5_get_prop_health(&chip, &val) == 0 && val == POWER_SUPPLY_HEALTH_GOOD);
+    assert(map.reads[BATTERY_CHARGER_STATUS_2] == 1);
     assert(map.reads[BATTERY_CHARGER_STATUS_7] == 1);
-    map.regs[BATTERY_CHARGER_STATUS_7] = SMB5_CHARGER_ERROR_STATUS_BAT_OV_BIT;
+    map.regs[BATTERY_CHARGER_STATUS_2] = BIT(1);
     for (int i = 0; i < 5; i++) {
         assert(smb5_get_prop_health(&chip, &val) == 0 && val == POWER_SUPPLY_HEALTH_OVERVOLTAGE);
     }
-    assert(map.reads[BATTERY_CHARGER_STATUS_7] == 6 && errors == 0);
+    assert(map.reads[BATTERY_CHARGER_STATUS_2] == 6);
+    assert(map.reads[BATTERY_CHARGER_STATUS_7] == 1 && errors == 0);
+    map.regs[BATTERY_CHARGER_STATUS_2] = 0;
     map.read_fault = BATTERY_CHARGER_STATUS_7;
     assert(smb5_get_prop_health(&chip, &val) == -EIO);
     map.write_fault = CHARGING_ENABLE_CMD; errors = 0;
     smb_disable_charging(&chip); assert(errors == 1);
+}
+static void ov_cases(void)
+{
+    const struct smb_variant *variants[] = { &pmi8998_variant, &pm8150b_variant };
+    for (size_t i = 0; i < ARRAY_SIZE(variants); i++) {
+        reset(variants[i]); chip.base = 0x1000;
+        unsigned int status2 = chip.base + BATTERY_CHARGER_STATUS_2;
+        unsigned int status7 = chip.base + BATTERY_CHARGER_STATUS_7;
+        unsigned int ov_bit = chip.gen == SMB2 ? BIT(5) : BIT(1);
+        assert(status2 == 0x1007 && status7 == 0x100d);
+        int val = -1;
+        /* Numeric register vectors are independent of the driver's OV macros. */
+        map.regs[status2] = ov_bit;
+        assert(smbx_bat_ov_status(&chip) == 1);
+        assert(smb_get_prop_health(&chip, &val) == 0 && val == POWER_SUPPLY_HEALTH_OVERVOLTAGE);
+        smb_handle_batt_overvoltage(0, &chip);
+        assert(errors == 1 && infos == 0 && notifications == 1);
+        assert(!strcmp(last_error, "battery overvoltage detected\n"));
+        if (chip.gen == SMB5) {
+            map.regs[status7] = BIT(1); /* Temperature AFP is not OV. */
+            assert(smb_get_prop_health(&chip, &val) == 0 && val == POWER_SUPPLY_HEALTH_OVERVOLTAGE);
+            map.regs[status2] = 0;
+            assert(smbx_bat_ov_status(&chip) == 0);
+            assert(smb_get_prop_health(&chip, &val) == 0 && val == POWER_SUPPLY_HEALTH_GOOD);
+            map.regs[status2] = ov_bit;
+            map.regs[status7] = BIT(3) | BIT(2) | BIT(1);
+        } else {
+            map.regs[status2] |= BIT(0) | BIT(1);
+        }
+        assert(smb_get_prop_health(&chip, &val) == 0 && val == POWER_SUPPLY_HEALTH_OVERVOLTAGE);
+        map.regs[status2] = 0; map.regs[status7] = 0;
+        assert(smbx_bat_ov_status(&chip) == 0);
+        assert(smb_get_prop_health(&chip, &val) == 0 && val == POWER_SUPPLY_HEALTH_GOOD);
+        smb_handle_batt_overvoltage(0, &chip);
+        assert(errors == 1 && infos == 1 && notifications == 2);
+        assert(!strcmp(last_info, "battery overvoltage cleared\n"));
+        for (int bit = 0; bit < 4; bit++) {
+            unsigned int addr = chip.gen == SMB2 ? status2 : status7;
+            unsigned int shift = chip.gen == SMB2 ? 0 : 2;
+            int expected[] = { POWER_SUPPLY_HEALTH_COLD, POWER_SUPPLY_HEALTH_OVERHEAT,
+                               POWER_SUPPLY_HEALTH_COOL, POWER_SUPPLY_HEALTH_WARM };
+            map.regs[addr] = BIT(bit + shift);
+            assert(smb_get_prop_health(&chip, &val) == 0 && val == expected[bit]);
+        }
+        map.regs[status2] = 0; map.regs[status7] = 0;
+        int failures[] = { -EIO, -ETIMEDOUT };
+        for (size_t j = 0; j < ARRAY_SIZE(failures); j++) {
+            map.read_fault = status2; map.read_errno = failures[j]; val = -1;
+            assert(smbx_bat_ov_status(&chip) == failures[j]);
+            assert(smb_get_prop_health(&chip, &val) == failures[j] && val == -1);
+            smb_handle_batt_overvoltage(0, &chip);
+            assert(infos == 1 && notifications == 2);
+            assert(strstr(last_error, "Couldn't read battery OV status rc="));
+            if (chip.gen == SMB5) {
+                map.read_fault = status7; val = -1;
+                assert(smb_get_prop_health(&chip, &val) == failures[j] && val == -1);
+                /* A known OV takes priority without an unnecessary temperature read. */
+                map.regs[status2] = ov_bit;
+                assert(smb_get_prop_health(&chip, &val) == 0 && val == POWER_SUPPLY_HEALTH_OVERVOLTAGE);
+                map.regs[status2] = 0;
+            }
+        }
+    }
+}
+static void recharge_cases(void)
+{
+    const struct smb_variant *variants[] = { &pmi8998_variant, &pm8150b_variant };
+    for (size_t i = 0; i < ARRAY_SIZE(variants); i++) {
+        /* Exercise every inherited byte, including unknown/reserved SMB5 bits. */
+        for (unsigned int initial = 0; initial <= 0xff; initial++) {
+            reset(variants[i]);
+            map.regs[0x51] = initial; map.regs[0x6b] = initial;
+            assert(probe_disable_charging(&chip) == 0);
+            if (chip.gen == SMB5) assert(map.regs[0x51] == initial);
+            else assert(map.regs[0x51] == (initial & ~BIT(7)));
+            assert(smb_init_hw(&chip, chip.variant->init_seq, chip.variant->init_seq_len) == 0);
+            if (chip.gen == SMB5) {
+                assert((map.regs[0x51] & 0x06) == 0x06);
+                assert((map.regs[0x51] & 0xf8) == (initial & 0xf8));
+                assert((map.regs[0x51] & BIT(0)) == BIT(0));
+                assert(map.regs[0x7d] == 0xfa);
+                assert((map.regs[0x6b] & 0x0c) == 0); /* SOC: one sample. */
+                assert((map.regs[0x6b] & ~0x0cU) == (initial & ~0x0cU));
+            } else {
+                assert(map.regs[0x51] == 1);
+                assert((map.regs[0x7d] & 0x06) == 0x02);
+                assert(map.regs[0x6b] == initial);
+            }
+            assert(map.regs[CHARGING_ENABLE_CMD] == 0);
+        }
+        unsigned int addrs[] = { 0x51, 0x7d, 0x6b };
+        for (size_t j = 0; j < ARRAY_SIZE(addrs); j++) {
+            if (chip.gen == SMB2 && addrs[j] == 0x6b) continue;
+            reset(variants[i]); map.write_fault = addrs[j];
+            assert(smb_init_hw(&chip, chip.variant->init_seq, chip.variant->init_seq_len) == -EIO);
+        }
+    }
+}
+static void status_cases(const struct smb_variant *v)
+{
+    const int smb2_expected[] = {
+        POWER_SUPPLY_STATUS_CHARGING, POWER_SUPPLY_STATUS_CHARGING,
+        POWER_SUPPLY_STATUS_CHARGING, POWER_SUPPLY_STATUS_CHARGING,
+        POWER_SUPPLY_STATUS_CHARGING, POWER_SUPPLY_STATUS_FULL,
+        POWER_SUPPLY_STATUS_FULL, POWER_SUPPLY_STATUS_NOT_CHARGING,
+    };
+    const int smb5_expected[] = {
+        POWER_SUPPLY_STATUS_NOT_CHARGING, POWER_SUPPLY_STATUS_CHARGING,
+        POWER_SUPPLY_STATUS_CHARGING, POWER_SUPPLY_STATUS_CHARGING,
+        POWER_SUPPLY_STATUS_CHARGING, POWER_SUPPLY_STATUS_FULL,
+        POWER_SUPPLY_STATUS_NOT_CHARGING, POWER_SUPPLY_STATUS_NOT_CHARGING,
+    };
+    reset(v);
+    struct qcom_fg_chip fg = { .chg_psy = &psy };
+    struct power_supply battery = { .drv_data = &fg };
+    union power_supply_propval val;
+    const int *expected = chip.gen == SMB2 ? smb2_expected : smb5_expected;
+    unsigned int path = SMB_POWER_PATH_STATUS(&chip);
+    for (unsigned int state = 0; state < 8; state++) {
+        map.regs[BATTERY_CHARGER_STATUS_1] = 0x40 | state;
+        map.regs[path] = P_PATH_USE_USBIN_BIT | P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT;
+        int status = -1;
+        assert(smb_get_prop_status(&chip, &status) == 0 && status == expected[state]);
+        charger_live = true;
+        for (fg_soc = 0; fg_soc <= 100; fg_soc += 100) {
+            /* A valid charger status wins even over contradicting FG current. */
+            for (fg_ua = -100000; fg_ua <= 100000; fg_ua += 100000) {
+                assert(qcom_fg_get_property(&battery, POWER_SUPPLY_PROP_STATUS, &val) == 0);
+                assert(val.intval == expected[state]);
+            }
+        }
+        map.regs[BATTERY_CHARGER_STATUS_2] = chip.gen == SMB2 ? BIT(5) : BIT(1);
+        assert(smb_get_prop_status(&chip, &status) == 0 && status == POWER_SUPPLY_STATUS_NOT_CHARGING);
+        map.regs[BATTERY_CHARGER_STATUS_2] = 0;
+        map.regs[path] = 0;
+        assert(smb_get_prop_status(&chip, &status) == 0 && status == POWER_SUPPLY_STATUS_DISCHARGING);
+    }
+    map.regs[path] = P_PATH_USE_USBIN_BIT | P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT;
+    unsigned int faults[] = { path, BATTERY_CHARGER_STATUS_1, BATTERY_CHARGER_STATUS_2 };
+    for (size_t i = 0; i < ARRAY_SIZE(faults); i++) {
+        int status = -1;
+        map.read_fault = faults[i]; map.read_errno = -ETIMEDOUT;
+        assert(smb_get_prop_status(&chip, &status) == -ETIMEDOUT && status == -1);
+    }
+}
+static void pause_status(void)
+{
+    reset(&pm8150b_variant);
+    struct qcom_fg_chip fg = { .chg_psy = &psy };
+    struct power_supply battery = { .drv_data = &fg };
+    union power_supply_propval val;
+    map.regs[SMB_POWER_PATH_STATUS(&chip)] =
+        P_PATH_USE_USBIN_BIT | P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT;
+    map.regs[BATTERY_CHARGER_STATUS_1] = 6;
+    charger_live = true; fg_soc = 1; fg_ua = -100000;
+    assert(qcom_fg_get_property(&battery, POWER_SUPPLY_PROP_STATUS, &val) == 0);
+    switch (val.intval) {
+    case POWER_SUPPLY_STATUS_CHARGING: puts("Charging"); break;
+    case POWER_SUPPLY_STATUS_FULL: puts("Full"); break;
+    case POWER_SUPPLY_STATUS_NOT_CHARGING: puts("Not charging"); break;
+    case POWER_SUPPLY_STATUS_DISCHARGING: puts("Discharging"); break;
+    default: assert(false);
+    }
 }
 static void fg_cases(void)
 {
@@ -415,11 +631,17 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     if (!strcmp(argv[1], "fcc")) fcc_cases();
+    else if (!strcmp(argv[1], "fcc-step")) fcc_step_cases();
     else if (!strcmp(argv[1], "float-voltage")) float_voltage_cases();
     else if (!strcmp(argv[1], "protection")) protection_cases();
     else if (!strcmp(argv[1], "budget")) budget_cases();
     else if (!strcmp(argv[1], "apsd")) apsd_cases();
     else if (!strcmp(argv[1], "health")) health_cases();
+    else if (!strcmp(argv[1], "ov")) ov_cases();
+    else if (!strcmp(argv[1], "recharge")) recharge_cases();
+    else if (!strcmp(argv[1], "status-smb2")) status_cases(&pmi8998_variant);
+    else if (!strcmp(argv[1], "status-smb5")) status_cases(&pm8150b_variant);
+    else if (!strcmp(argv[1], "pause-status")) pause_status();
     else if (!strcmp(argv[1], "fg")) fg_cases();
     else if (!strcmp(argv[1], "rtc")) rtc_cases();
     else return 2;
@@ -437,19 +659,32 @@ class PowerFixes(unittest.TestCase):
         cls.addClassCleanup(cls.workspace.cleanup)
         source = SMB.read_text()
         pieces = [STUBS, declaration(source, "enum smb_generation {")]
+        math = (ROOT / "include/linux/math.h").read_text()
+        pieces.extend(macro(math, name) for name in ("__round_mask", "round_down", "rounddown"))
         pieces.append(source[source.index("#define SMB_STATUS_BLOCK_OFFSET"):
-                             source.index("enum charger_status {")])
+                             source.index("struct smb_init_register {")])
         for item in ("struct smb_init_register {", "struct smb_chip {",
                      "struct smb_variant {"):
             pieces.append(declaration(source, item))
+        pieces.append(function(source, "smbx_bat_ov_status"))
+        for name in re.findall(r"^static int (smb[25]_decode_status)\(", source, re.M):
+            pieces.append(function(source, name))
         for name in (
             "smb_get_prop_usb_online", "smb_get_usb_present", "smb_apsd_get_charger_type",
             "smb_usb_type_current_ua", "smb_get_current_max", "smb_get_configured_current_limit",
             "smb_run_aicl", "smb_set_current_limit", "smb_set_user_current_limit",
-            "smb_disable_status_change_work", "smb_status_change_work", "smb5_get_prop_health",
+            "smb_disable_status_change_work", "smb_status_change_work", "smb_get_prop_status",
+            "smb2_get_prop_health", "smb5_get_prop_health", "smb_get_prop_health",
+            "smb_handle_batt_overvoltage",
             "smb_set_charge_behaviour", "smb_handle_usb_plugin", "smb_external_power_changed",
         ):
             pieces.append(function(source, name))
+        probe = function(source, "smb_probe")
+        # Execute every CFG2 write in the probe, including the early disable.
+        start = probe.index("\trc = regmap_update_bits(")
+        end = probe.index("\n\t/*\n\t * Both IIO channels")
+        pieces.append("static int probe_disable_charging(struct smb_chip *chip)\n"
+                      "{\nint rc;\n" + probe[start:end] + "\nreturn 0;\n}")
         for name in ("smb2_init_seq", "smb5_init_seq"):
             pieces.append(declaration(source, "static const struct smb_init_register " + name))
         for name in ("pmi8998", "pm660", "pm8150b", "pm7250b"):
@@ -475,6 +710,9 @@ class PowerFixes(unittest.TestCase):
     def test_fcc_bounds_and_missing_metadata(self):
         self.run_case("fcc")
 
+    def test_fcc_minimum_steps_and_exact_and_inexact_multiples(self):
+        self.run_case("fcc-step")
+
     def test_float_voltage_selectors_and_bounds(self):
         self.run_case("float-voltage")
 
@@ -489,6 +727,62 @@ class PowerFixes(unittest.TestCase):
 
     def test_health_snapshot_and_disable_error(self):
         self.run_case("health")
+
+    def test_ov_vectors_temperature_priority_clearing_and_errors(self):
+        self.run_case("ov")
+
+    def test_recharge_mode_threshold_samples_and_reserved_bits(self):
+        self.run_case("recharge")
+
+    def test_smb2_status_and_fg_inheritance_unchanged(self):
+        self.run_case("status-smb2")
+
+    def test_smb5_status_and_fg_inheritance(self):
+        self.run_case("status-smb5")
+
+    def test_smb5_pause_reaches_powerd_three_sample_shutdown(self):
+        status = subprocess.check_output([str(self.binary), "pause-status"], text=True).strip()
+        powerd = (ROOT.parent / "packaging/lmi-device-support/src/usr/sbin/lmi-powerd").read_text()
+        start = powerd.index('  if [ "$bat_status" = "Discharging" ]')
+        block = powerd[start:powerd.index("\n  proto=", start)]
+        # Execute the production branch, with all external actions replaced by shell stubs.
+        script = r'''
+set -eu
+bat_status=$1
+low_volt_count=0
+shutdown_calls=0
+cap_valid=yes
+cap=1
+volt=3000000
+CRITICAL_SHUTDOWN_VOLT_UV=3200000
+CRITICAL_SHUTDOWN_PERCENT=3
+emit() { :; }
+wall() { :; }
+systemctl() { test "$1" = poweroff; shutdown_calls=$((shutdown_calls + 1)); }
+poweroff() { exit 99; }
+sleep() { test "$1" = 60; }
+for sample in 1 2 3; do
+''' + block + r'''
+done
+test "$low_volt_count" -eq 3
+test "$shutdown_calls" -eq 1
+printf 'pause -> %s -> shutdown requests=%s (stub)\n' "$bat_status" "$shutdown_calls"
+'''
+        subprocess.run(["bash", "-c", script, "powerd-test", status], check=True)
+
+    def test_console_retains_errors_and_filters_warnings(self):
+        config = (ROOT / "lmi/scripts/sm8250-server.config").read_text()
+        level = int(re.search(r"^CONFIG_CONSOLE_LOGLEVEL_DEFAULT=(\d+)$", config, re.M)[1])
+        # printk suppresses levels >= console_loglevel (ERR=3, WARNING=4).
+        self.assertLess(3, level)
+        self.assertGreaterEqual(4, level)
+
+    def test_panic_comment_does_not_promise_prev_fallback(self):
+        config = (ROOT / "lmi/scripts/sm8250-server.config").read_text()
+        policy = config[config.index("# CFG-08 policy:"):
+                        config.index("CONFIG_BOOTPARAM_HUNG_TASK_PANIC=1")]
+        self.assertNotIn("reboots into\n# the ESP .prev fallback", policy)
+        self.assertRegex(policy, r"does not automatically (?:select|switch to) .prev")
 
     def test_fg_discharge_at_full_soc(self):
         self.run_case("fg")
