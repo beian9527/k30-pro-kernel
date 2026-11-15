@@ -165,7 +165,7 @@ static int apr_callback(struct rpmsg_device *rpdev, void *buf,
 	struct apr_rx_buf *abuf;
 	unsigned long flags;
 
-	if (len <= APR_HDR_SIZE) {
+	if (len < (int)APR_HDR_SIZE) {
 		dev_err(apr->dev, "APR: Improper apr pkt received:%p %d\n",
 			buf, len);
 		return -EINVAL;
@@ -193,11 +193,16 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 	struct pkt_router_svc *svc;
 	struct apr_device *adev;
 	struct apr_driver *adrv = NULL;
-	struct apr_resp_pkt resp;
+	struct apr_resp_pkt resp = {};
 	struct apr_hdr *hdr;
 	unsigned long flags;
 	void *buf = abuf->buf;
 	int len = abuf->len;
+
+	if (len < (int)APR_HDR_SIZE) {
+		dev_err(apr->dev, "APR: Incomplete packet header: %d\n", len);
+		return -EINVAL;
+	}
 
 	hdr = buf;
 	ver = APR_HDR_FIELD_VER(hdr->hdr_field);
@@ -210,7 +215,7 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 		return -EINVAL;
 	}
 
-	if (hdr->pkt_size < APR_HDR_SIZE || hdr->pkt_size != len) {
+	if (hdr->pkt_size < hdr_size || hdr->pkt_size != len) {
 		dev_err(apr->dev, "APR: Wrong packet size\n");
 		return -EINVAL;
 	}
