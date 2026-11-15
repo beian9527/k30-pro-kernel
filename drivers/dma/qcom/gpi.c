@@ -471,6 +471,8 @@ struct gpi_ring {
 
 struct gpi_dev {
 	struct dma_device dma_device;
+	struct completion released;
+	bool removing;
 	struct device *dev;
 	struct resource *res;
 	void __iomem *regs;
@@ -2112,6 +2114,9 @@ static int gpi_alloc_chan_resources(struct dma_chan *chan)
 	struct gpii *gpii = gchan->gpii;
 	int ret;
 
+	if (READ_ONCE(gpii->gpi_dev->removing))
+		return -ENODEV;
+
 	mutex_lock(&gpii->ctrl_lock);
 
 	/* Retry teardown before reusing memory retained after a command timeout. */
@@ -2253,6 +2258,13 @@ static bool gpi_reg_layout_valid(u32 offset, u32 count, u32 mask,
 	return true;
 }
 
+static void gpi_release(struct dma_device *dma_dev)
+{
+	struct gpi_dev *gpi_dev = container_of(dma_dev, struct gpi_dev, dma_device);
+
+	complete(&gpi_dev->released);
+}
+
 static int gpi_probe(struct platform_device *pdev)
 {
 	struct gpi_dev *gpi_dev;
@@ -2390,6 +2402,8 @@ static int gpi_probe(struct platform_device *pdev)
 	gpi_dev->dma_device.dev = gpi_dev->dev;
 	gpi_dev->dma_device.device_pause = gpi_pause;
 	gpi_dev->dma_device.device_resume = gpi_resume;
+	gpi_dev->dma_device.device_release = gpi_release;
+	init_completion(&gpi_dev->released);
 
 	/* register with dmaengine framework */
 	ret = dma_async_device_register(&gpi_dev->dma_device);
@@ -2403,11 +2417,58 @@ static int gpi_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_err(gpi_dev->dev, "of_dma_controller_reg failed ret:%d", ret);
 		/* Undo the dmaengine registration done just above. */
+		WRITE_ONCE(gpi_dev->removing, true);
 		dma_async_device_unregister(&gpi_dev->dma_device);
+		wait_for_completion(&gpi_dev->released);
 		return ret;
 	}
 
 	return ret;
+}
+
+static void gpi_remove(struct platform_device *pdev)
+{
+	struct gpi_dev *gpi_dev = platform_get_drvdata(pdev);
+	struct gpii *gpii;
+	struct gchan *gchan;
+	int i, chan, ret;
+
+	WRITE_ONCE(gpi_dev->removing, true);
+	of_dma_controller_free(pdev->dev.of_node);
+	dma_async_device_unregister(&gpi_dev->dma_device);
+	wait_for_completion(&gpi_dev->released);
+
+	for (i = 0; i < gpi_dev->max_gpii; i++) {
+		if (!(BIT(i) & gpi_dev->gpii_mask))
+			continue;
+
+		gpii = &gpi_dev->gpiis[i];
+		mutex_lock(&gpii->ctrl_lock);
+		/* Paused instances still need command completion interrupts. */
+		if (gpii->pm_state == PAUSE_STATE)
+			enable_irq(gpii->irq);
+		ret = gpi_unprepare(gpii);
+		if (ret) {
+			dev_err(gpi_dev->dev, "failed to stop instance %d: %d\n", i, ret);
+			/* Keep DMA memory owned by unresponsive hardware allocated. */
+			write_lock_irq(&gpii->pm_lock);
+			gpii->pm_state = DISABLE_STATE;
+			write_unlock_irq(&gpii->pm_lock);
+			if (gpii->configured_irq)
+				gpi_disable_interrupts(gpii);
+			tasklet_kill(&gpii->ev_task);
+		}
+
+		for (chan = 0; chan < MAX_CHANNELS_PER_GPII; chan++) {
+			gchan = &gpii->gchan[chan];
+			tasklet_kill(&gchan->vc.task);
+			vchan_free_chan_resources(&gchan->vc);
+			if (!ret && gchan->ch_ring.configured)
+				gpi_free_ring(&gchan->ch_ring, gpii);
+			kfree(gchan->config);
+		}
+		mutex_unlock(&gpii->ctrl_lock);
+	}
 }
 
 static const struct of_device_id gpi_of_match[] = {
@@ -2429,6 +2490,7 @@ MODULE_DEVICE_TABLE(of, gpi_of_match);
 
 static struct platform_driver gpi_driver = {
 	.probe = gpi_probe,
+	.remove = gpi_remove,
 	.driver = {
 		.name = KBUILD_MODNAME,
 		.of_match_table = gpi_of_match,
