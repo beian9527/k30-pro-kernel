@@ -69,25 +69,6 @@ enum smb_generation {
 #define CHARGING_ENABLE_CMD				0x42
 #define CHARGING_ENABLE_CMD_BIT				BIT(0)
 
-#define CHGR_CFG2					0x51
-#define CHG_EN_SRC_BIT					BIT(7)
-#define CHG_EN_POLARITY_BIT				BIT(6)
-#define PRETOFAST_TRANSITION_CFG_BIT			BIT(5)
-#define BAT_OV_ECC_BIT					BIT(4)
-#define I_TERM_BIT					BIT(3)
-#define AUTO_RECHG_BIT					BIT(2)
-#define EN_ANALOG_DROP_IN_VBATT_BIT			BIT(1)
-#define CHARGER_INHIBIT_BIT				BIT(0)
-
-#define PRE_CHARGE_CURRENT_CFG				0x60
-#define PRE_CHARGE_CURRENT_SETTING_MASK			GENMASK(5, 0)
-
-#define FAST_CHARGE_CURRENT_CFG				0x61
-#define FAST_CHARGE_CURRENT_SETTING_MASK			GENMASK(7, 0)
-
-#define FLOAT_VOLTAGE_CFG				0x70
-#define FLOAT_VOLTAGE_SETTING_MASK			GENMASK(7, 0)
-
 /* SMB2 only: charger enable, termination and recharge configuration. */
 #define SMB2_CHGR_CFG2					0x51
 #define CHG_EN_SRC_BIT					BIT(7)
@@ -263,15 +244,26 @@ enum smb_generation {
 #define AICL_RERUN_TIME_3S				0x0
 /* clang-format on */
 
-enum charger_status {
-	TRICKLE_CHARGE = 0,
-	PRE_CHARGE,
-	FAST_CHARGE,
-	FULLON_CHARGE,
-	TAPER_CHARGE,
-	TERMINATE_CHARGE,
-	INHIBIT_CHARGE,
-	DISABLE_CHARGE,
+enum smb2_charger_status {
+	SMB2_TRICKLE_CHARGE = 0,
+	SMB2_PRE_CHARGE,
+	SMB2_FAST_CHARGE,
+	SMB2_FULLON_CHARGE,
+	SMB2_TAPER_CHARGE,
+	SMB2_TERMINATE_CHARGE,
+	SMB2_INHIBIT_CHARGE,
+	SMB2_DISABLE_CHARGE,
+};
+
+enum smb5_charger_status {
+	SMB5_INHIBIT_CHARGE = 0,
+	SMB5_TRICKLE_CHARGE,
+	SMB5_PRE_CHARGE,
+	SMB5_FULLON_CHARGE,
+	SMB5_TAPER_CHARGE,
+	SMB5_TERMINATE_CHARGE,
+	SMB5_PAUSE_CHARGE,
+	SMB5_DISABLE_CHARGE,
 };
 
 struct smb_init_register {
@@ -461,6 +453,45 @@ static int smbx_bat_ov_status(struct smb_chip *chip)
 	return !!(val & mask);
 }
 
+static int smb2_decode_status(unsigned int stat)
+{
+	switch (stat) {
+	case SMB2_TRICKLE_CHARGE:
+	case SMB2_PRE_CHARGE:
+	case SMB2_FAST_CHARGE:
+	case SMB2_FULLON_CHARGE:
+	case SMB2_TAPER_CHARGE:
+		return POWER_SUPPLY_STATUS_CHARGING;
+	case SMB2_DISABLE_CHARGE:
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
+	case SMB2_TERMINATE_CHARGE:
+	case SMB2_INHIBIT_CHARGE:
+		return POWER_SUPPLY_STATUS_FULL;
+	default:
+		return POWER_SUPPLY_STATUS_UNKNOWN;
+	}
+}
+
+static int smb5_decode_status(unsigned int stat)
+{
+	switch (stat) {
+	case SMB5_TRICKLE_CHARGE:
+	case SMB5_PRE_CHARGE:
+	case SMB5_FULLON_CHARGE:
+	case SMB5_TAPER_CHARGE:
+		return POWER_SUPPLY_STATUS_CHARGING;
+	case SMB5_TERMINATE_CHARGE:
+		return POWER_SUPPLY_STATUS_FULL;
+	/* Inhibit alone does not establish that the battery is full. */
+	case SMB5_INHIBIT_CHARGE:
+	case SMB5_PAUSE_CHARGE:
+	case SMB5_DISABLE_CHARGE:
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
+	default:
+		return POWER_SUPPLY_STATUS_UNKNOWN;
+	}
+}
+
 static int smb_get_prop_status(struct smb_chip *chip, int *val)
 {
 	unsigned int stat;
@@ -495,25 +526,10 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 
 	stat = stat & BATTERY_CHARGER_STATUS_MASK;
 
-	switch (stat) {
-	case TRICKLE_CHARGE:
-	case PRE_CHARGE:
-	case FAST_CHARGE:
-	case FULLON_CHARGE:
-	case TAPER_CHARGE:
-		*val = POWER_SUPPLY_STATUS_CHARGING;
-		break;
-	case DISABLE_CHARGE:
-		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
-		break;
-	case TERMINATE_CHARGE:
-	case INHIBIT_CHARGE:
-		*val = POWER_SUPPLY_STATUS_FULL;
-		break;
-	default:
-		*val = POWER_SUPPLY_STATUS_UNKNOWN;
-		break;
-	}
+	if (chip->gen == SMB5)
+		*val = smb5_decode_status(stat);
+	else
+		*val = smb2_decode_status(stat);
 
 	return 0;
 }
