@@ -305,6 +305,27 @@ class KernelBuildTests(unittest.TestCase):
                     self.build('--force-ledger-bypass', '--dry-run', '-f', str(alias)),
                     'unsupported control characters')
 
+    def test_firmware_kconfig_escapes_and_kbuild_path_limits(self):
+        fragment = self.base / 'firmware.config'
+        for name in ('中文固件', 'with space', 'with"quote', 'with\\backslash'):
+            with self.subTest(name=name):
+                directory = self.base / name
+                directory.mkdir()
+                (directory / 'fixture.bin').write_bytes(b'firmware')
+                fragment.write_text('CONFIG_EXTRA_FIRMWARE="fixture.bin"\n'
+                                    'CONFIG_EXTRA_FIRMWARE_DIR=' +
+                                    json.dumps(str(directory), ensure_ascii=False) + '\n')
+                # Check both -f's encoder and strings already in fragments.
+                for override in ((), ('-f', str(directory))):
+                    result = self.build('--force-ledger-bypass', '--dry-run',
+                                        '-c', str(fragment), *override)
+                    if name == '中文固件':
+                        self.ok(result)
+                    else:
+                        self.assert_rejected(result, 'unsupported by Kbuild firmware Makefile')
+                        self.assertIn(repr(str(directory)), result.stderr)
+                        self.assertNotIn('EXTRA_FIRMWARE_DIR does not exist', result.stderr)
+
     def test_maintainer_hook_actions_and_environment(self):
         for initrd in ('Yes', 'No'):
             with self.subTest(initrd=initrd):

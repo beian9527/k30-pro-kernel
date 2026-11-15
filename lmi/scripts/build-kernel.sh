@@ -511,27 +511,41 @@ validate_config_sha256
 # missing from the staging directory.  Kbuild splits CONFIG_EXTRA_FIRMWARE on
 # whitespace (firmware names cannot contain spaces), so use the same rule
 # instead of turning each character into a line.
-FW_LIST="$(sed -n 's/^CONFIG_EXTRA_FIRMWARE="\(.*\)"$/\1/p' "$OUT_DIR/.config")"
-FW_BASE="$(sed -n 's/^CONFIG_EXTRA_FIRMWARE_DIR="\(.*\)"$/\1/p' "$OUT_DIR/.config")"
-if [ -n "$FW_LIST" ]; then
-	if [ -z "$FW_BASE" ]; then
-		echo "FATAL: CONFIG_EXTRA_FIRMWARE is set but CONFIG_EXTRA_FIRMWARE_DIR is empty" >&2
-		exit 1
-	fi
-	if [ ! -d "$FW_BASE" ]; then
-		echo "FATAL: EXTRA_FIRMWARE_DIR does not exist: $FW_BASE" >&2
-		exit 1
-	fi
-	read -r -a FW_ITEMS <<< "$FW_LIST"
-	for fw in "${FW_ITEMS[@]}"; do
-		[ -n "$fw" ] || continue
-		if [ ! -f "$FW_BASE/$fw" ]; then
-			echo "FATAL: firmware file missing: $FW_BASE/$fw" >&2
-			echo "       (request the blob in a fragment or pass -f <dir>)" >&2
-			exit 1
-		fi
-	done
-fi
+python3 - "$OUT_DIR/.config" "$REPO_ROOT" <<'PYFW'
+from pathlib import Path
+import re
+import sys
+
+# Match conf_set_sym_val(S_STRING): remove each backslash escaping the
+# following character. Do not interpret Python/JSON control escapes.
+def kconfig_string(symbol):
+    for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+        if line.startswith(symbol + "="):
+            value = line.split("=", 1)[1]
+            if not re.fullmatch(r'"(?:[^"\\]|\\.)*"', value):
+                sys.exit("FATAL: invalid Kconfig string: " + symbol)
+            return re.sub(r'\\(.)', r'\1', value[1:-1])
+    return ""
+
+firmware = kconfig_string("CONFIG_EXTRA_FIRMWARE").split()
+base = kconfig_string("CONFIG_EXTRA_FIRMWARE_DIR")
+if firmware:
+    if not base:
+        sys.exit("FATAL: CONFIG_EXTRA_FIRMWARE is set but CONFIG_EXTRA_FIRMWARE_DIR is empty")
+    # builtin/Makefile uses this value as Make prerequisites, a shell string
+    # and an assembler .incbin path, without quoting those syntaxes.
+    if any(c.isspace() or ord(c) < 32 or 127 <= ord(c) <= 159 or
+           c in '\"\\$`#:%*?[];' for c in base):
+        sys.exit(f"FATAL: firmware directory contains characters unsupported by "
+                 f"Kbuild firmware Makefile: {base!r}")
+    directory = Path(sys.argv[2]) / base
+    if not directory.is_dir():
+        sys.exit(f"FATAL: EXTRA_FIRMWARE_DIR does not exist: {directory}")
+    for name in firmware:
+        if not (directory / name).is_file():
+            sys.exit(f"FATAL: firmware file missing: {directory / name}\n"
+                     "       (request the blob in a fragment or pass -f <dir>)")
+PYFW
 
 if [ $DRY_RUN -eq 1 ]; then
 	lmi_check_source_state "$REPO_ROOT" "$BYPASS_LEDGER" "$INITIAL_SOURCE_COMMIT"
