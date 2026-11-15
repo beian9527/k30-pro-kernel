@@ -1326,7 +1326,9 @@ out:
 			status = result->status;
 			ret = -EINVAL;
 		} else if (client_handle && !afe->vote_handle) {
-			/* Handle zero cannot be released by the DSP devote API. */
+			/* A malformed success does not establish releasable ownership. */
+			list_add_tail(&vote->node, &afe->late_votes);
+			vote = NULL;
 			ret = -EPROTO;
 		} else if (client_handle) {
 			*client_handle = afe->vote_handle;

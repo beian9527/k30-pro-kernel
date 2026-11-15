@@ -1436,6 +1436,40 @@ int main(void)
     run_c("AFE START timeout pins port; late success STOP/rollback, late rejection, STOP lost ACK and retry", port_body)
     mutant = helper.replace("kref_get(&port->refcount);", "(void)0;")
     run_c("AFE timeout without a retained port reference", shim + structs + callback + send + mutant + port_funcs + port_main, negative=True)
+    zero_main = r'''
+int main(void)
+{
+    struct apr_device apr = {0};
+    struct q6afe afe = { .apr = &apr, .dev = &apr.dev };
+    struct device child = { .parent = &apr.dev };
+    static unsigned char payload[4]; guard_payload = payload;
+    apr.dev.data = &afe; INIT_LIST_HEAD(&afe.late_votes); INIT_LIST_HEAD(&afe.port_list);
+    u32 handle = 123;
+    mode = 6;
+    assert(q6afe_vote_lpass_core_hw(&child, 2, "client", &handle) == -EPROTO);
+    assert(!handle && !list_empty(&afe.late_votes));
+    int old_sends = sends;
+    assert(q6afe_vote_lpass_core_hw(&child, 2, "client", &handle) == -EAGAIN && sends == old_sends);
+    struct q6afe_late_vote *pending = container_of(afe.late_votes.next, struct q6afe_late_vote, node);
+    assert(!pending->client_handle && !pending->owned);
+    q6afe_reclaim_votes(&afe.vote_work.work);
+    assert(sends == old_sends); /* Never issue devote with an unproven zero handle. */
+    u32 valid_handle = 0x56;
+    struct apr_resp_pkt rsp = { .hdr = { .opcode = AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST,
+                                        .token = pending->token },
+                               .payload = &valid_handle, .payload_size = sizeof(valid_handle) };
+    assert(!q6afe_callback(&apr, &rsp));
+    mode = 0;
+    q6afe_reclaim_votes(&afe.vote_work.work);
+    assert(list_empty(&afe.late_votes) && sends == old_sends + 1);
+    return 0;
+}
+'''
+    zero_body = shim + structs + callback + send + helper + vote + unvote + worker + zero_main
+    run_c("AFE malformed zero-handle success retains unknown ownership until reconciled", zero_body)
+    mutant = helper.replace("/* A malformed success does not establish releasable ownership. */\n\t\t\tlist_add_tail(&vote->node, &afe->late_votes);\n\t\t\tvote = NULL;", "/* old zero-handle rejection discarded ownership */")
+    assert mutant != helper
+    run_c("AFE zero-handle error without isolation loses the unknown vote", shim + structs + callback + send + mutant + vote + unvote + worker + zero_main, negative=True)
     return shim, structs, callback, helper, vote, unvote
 
 
