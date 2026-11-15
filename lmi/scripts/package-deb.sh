@@ -302,28 +302,7 @@ fi
 
 # 3. A modular configuration must ship every module that this build produced.
 MODULE_DIR="${OUT_DIR}/lib/modules/${KERNELRELEASE}"
-if grep -q '^CONFIG_.*=m$' "${PKG_DIR}/boot/config-${KERNELRELEASE}"; then
-    if [ ! -d "$MODULE_DIR" ] || [ ! -s "${OUT_DIR}/modules.order" ]; then
-        echo "FATAL: modular kernel requires installed modules and non-empty modules.order" >&2
-        exit 1
-    fi
-    while IFS= read -r module; do
-        [[ "$module" != /* && "$module" != *..* ]] || {
-            echo "FATAL: invalid modules.order entry: $module" >&2; exit 1;
-        }
-        # Newer Kbuild records object paths; modules_install emits .ko files.
-        case "$module" in
-            *.o) module="${module%.o}.ko" ;;
-            *.ko) ;;
-            *) echo "FATAL: invalid modules.order entry: $module" >&2; exit 1 ;;
-        esac
-        found=0
-        for suffix in '' .xz .zst .gz; do
-            [ ! -s "$MODULE_DIR/kernel/$module$suffix" ] || found=1
-        done
-        [ "$found" -eq 1 ] || { echo "FATAL: missing installed module: $module" >&2; exit 1; }
-    done < "${OUT_DIR}/modules.order"
-fi
+python3 "$REPO_ROOT/lmi/scripts/payload_manifest.py" validate-modules "$OUT_DIR" "$KERNELRELEASE"
 if [ -d "$MODULE_DIR" ]; then
     echo "== Installing compiled kernel modules from ${MODULE_DIR} =="
     cp -a "$MODULE_DIR/." "${PKG_DIR}/lib/modules/${KERNELRELEASE}/"

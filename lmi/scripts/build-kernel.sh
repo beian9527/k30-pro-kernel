@@ -549,10 +549,6 @@ rm -f "$OUT_DIR/.build-complete"
 echo "== building =="
 # LOCALVERSION= is not optional - see the comment at the top.
 make O="$OUT_DIR" "${MAKE_ARGS[@]}" LOCALVERSION=
-if grep -q '^CONFIG_.*=m$' "$OUT_DIR/.config"; then
-	echo "== building and installing modules =="
-	make O="$OUT_DIR" "${MAKE_ARGS[@]}" LOCALVERSION= INSTALL_MOD_PATH="$OUT_DIR" modules_install
-fi
 
 echo "== verifying KERNELRELEASE =="
 # Read the value baked in at build time (include/config/kernel.release)
@@ -567,6 +563,24 @@ if [ "$KERNELRELEASE" != "$EXPECTED_KERNELRELEASE" ]; then
 	echo "       (-dirty/+ suffixes break module directory matching)" >&2
 	exit 1
 fi
+
+# Kbuild only cleans kernel/ in MODLIB, leaving updates/ and extra/ behind.
+# Never let an earlier install contribute to this build, including when the
+# new configuration has no loadable modules at all.
+(
+	MOD_STAGE="$(mktemp -d "$OUT_DIR/.lmi-modules.XXXXXX")"
+	trap 'rm -rf "$MOD_STAGE"' EXIT
+	mkdir -p "$MOD_STAGE/lib/modules/$KERNELRELEASE"
+	if grep -q '^CONFIG_.*=m$' "$OUT_DIR/.config"; then
+		echo "== installing modules into clean staging directory =="
+		make O="$OUT_DIR" "${MAKE_ARGS[@]}" LOCALVERSION= INSTALL_MOD_PATH="$MOD_STAGE" modules_install
+	fi
+	python3 "$REPO_ROOT/lmi/scripts/payload_manifest.py" validate-modules \
+		"$OUT_DIR" "$KERNELRELEASE" "$MOD_STAGE/lib/modules/$KERNELRELEASE"
+	mkdir -p "$OUT_DIR/lib/modules"
+	rm -rf "$OUT_DIR/lib/modules/$KERNELRELEASE"
+	mv "$MOD_STAGE/lib/modules/$KERNELRELEASE" "$OUT_DIR/lib/modules/"
+)
 
 lmi_check_source_state "$REPO_ROOT" "$BYPASS_LEDGER" "$INITIAL_SOURCE_COMMIT"
 validate_config_sha256

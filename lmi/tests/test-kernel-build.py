@@ -33,6 +33,13 @@ elif 'olddefconfig' not in args:
     suffix = re.search(r'^CONFIG_LOCALVERSION="(.*)"$',
                        (out / '.config').read_text(), re.M)[1]
     release = '7.3.3' + suffix
+    modular = '=m\n' in (out / '.config').read_text()
+    if 'modules_install' in args:
+        stage = Path(next(a.split('=', 1)[1] for a in args if a.startswith('INSTALL_MOD_PATH=')))
+        module = stage / 'lib/modules' / release / 'kernel/drivers/fixture.ko'
+        module.parent.mkdir(parents=True, exist_ok=True)
+        module.write_bytes(b'current fixture module')
+        sys.exit(1 if os.environ.get('LMI_TEST_INSTALL_FAIL') else 0)
     payloads = {
         'include/config/kernel.release': release + '\n',
         'include/generated/utsrelease.h': '#define UTS_RELEASE "' + release + '"\n',
@@ -40,7 +47,7 @@ elif 'olddefconfig' not in args:
             '\nbuild_version=' + os.environ.get('KBUILD_BUILD_VERSION', '<unset>'),
         'arch/arm64/boot/dts/qcom/sm8250-xiaomi-lmi.dtb': 'fixture DTB\n',
         'System.map': 'fixture symbols\n',
-        'modules.order': '',
+        'modules.order': 'drivers/fixture.o\n' if modular else '',
         'modules.builtin': '',
     }
     for name, data in payloads.items():
@@ -79,6 +86,8 @@ class KernelBuildTests(unittest.TestCase):
         bin_dir.mkdir()
         (bin_dir / 'make').write_text(MAKE_SHIM)
         (bin_dir / 'make').chmod(0o755)
+        (bin_dir / 'depmod').write_text('#!/bin/sh\nexit 0\n')
+        (bin_dir / 'depmod').chmod(0o755)
         self.env = os.environ.copy()
         for key in ('KBUILD_BUILD_VERSION', 'LEDGER_FILE', 'SOURCE_DATE_EPOCH',
                     'KCONFIG_CONFIG'):
@@ -237,6 +246,50 @@ class KernelBuildTests(unittest.TestCase):
         self.assertIn('CONFIG_EXTRA_FIRMWARE_DIR=' + json.dumps(str(firmware), ensure_ascii=False),
                       (self.out / '.config').read_text())
         self.assertFalse(list(self.out.glob('.lmi-merge.*')))
+
+    def test_module_install_replaces_stale_tree_and_rejects_extras(self):
+        fragment = self.base / 'modules.config'
+        fragment.write_text('CONFIG_FIXTURE=m\n')
+        args = ('-c', str(fragment))
+        self.ok(self.build('--force-ledger-bypass', '--dry-run', *args))
+        self.register_config()
+        modules = self.out / 'lib/modules/7.3.3-69-stable-lmi'
+        for location in ('kernel', 'updates', 'extra'):
+            path = modules / location / 'stale.ko'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'stale')
+        self.ok(self.build(*args))
+        self.assertEqual([p.relative_to(modules).as_posix() for p in modules.rglob('*.ko')],
+                         ['kernel/drivers/fixture.ko'])
+        self.ok(self.package())
+        # Even re-snapshotting or bypass packaging must reject foreign modules.
+        for location in ('kernel', 'updates', 'extra'):
+            for suffix in ('', '.gz', '.xz', '.zst'):
+                with self.subTest(location=location, suffix=suffix):
+                    extra = modules / location / ('stale.ko' + suffix)
+                    extra.parent.mkdir(parents=True, exist_ok=True)
+                    extra.write_bytes(b'stale')
+                    result = subprocess.run(
+                        ['python3', str(self.scripts / 'payload_manifest.py'),
+                         'write', str(self.out), '7.3.3-69-stable-lmi'],
+                        capture_output=True, text=True, timeout=5)
+                    self.assert_rejected(result, 'unexpected installed module')
+                    self.assert_rejected(self.package('--force-ledger-bypass'),
+                                         'unexpected installed module')
+                    extra.unlink()
+        # A failed install must not publish partial modules or a completion stamp.
+        original = (modules / 'kernel/drivers/fixture.ko').read_bytes()
+        result = self.build(*args, env=dict(self.env, LMI_TEST_INSTALL_FAIL='1'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((modules / 'kernel/drivers/fixture.ko').read_bytes(), original)
+        self.assertFalse((self.out / '.build-complete').exists())
+        self.assertFalse(list(self.out.glob('.lmi-modules.*')))
+        # An all-builtin rebuild must remove the entire previous module tree too.
+        self.ok(self.build('--force-ledger-bypass', '--dry-run'))
+        self.register_config()
+        self.ok(self.build())
+        self.assertEqual(list(modules.rglob('*.ko')), [])
+        self.ok(self.package())
 
     def test_firmware_control_characters_are_rejected(self):
         for character in ('\n', '\r', '\t', '\x7f'):
