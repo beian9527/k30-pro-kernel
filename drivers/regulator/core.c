@@ -3256,9 +3256,7 @@ static int _regulator_do_disable(struct regulator_dev *rdev)
 static int _regulator_disable(struct regulator *regulator)
 {
 	struct regulator_dev *rdev = regulator->rdev;
-	int use_count = rdev->use_count;
-	bool disabled = false;
-	int ret = 0, err;
+	int ret = 0;
 
 	lockdep_assert_held_once(&rdev->mutex.base);
 
@@ -3288,7 +3286,6 @@ static int _regulator_disable(struct regulator *regulator)
 							NULL);
 					return ret;
 				}
-				disabled = true;
 				_notifier_call_chain(rdev, REGULATOR_EVENT_DISABLE,
 						NULL);
 			}
@@ -3307,29 +3304,6 @@ static int _regulator_disable(struct regulator *regulator)
 
 	if (ret == 0 && rdev->use_count == 0 && rdev->supply)
 		ret = _regulator_disable(rdev->supply);
-
-	if (ret) {
-		/* A failed disable must leave the caller's reference intact. */
-		regulator->enable_count++;
-		rdev->use_count = use_count;
-		if (regulator->uA_load && regulator->enable_count == 1) {
-			err = drms_uA_update(rdev);
-			if (err)
-				rdev_err(rdev, "failed to restore load: %pe\n", ERR_PTR(err));
-		}
-		if (rdev->coupling_desc.n_coupled > 1) {
-			err = regulator_balance_voltage(rdev, PM_SUSPEND_ON);
-			if (err)
-				rdev_err(rdev, "failed to restore voltage: %pe\n", ERR_PTR(err));
-		}
-		if (disabled) {
-			err = _regulator_do_enable(rdev);
-			if (err)
-				rdev_err(rdev, "failed to re-enable: %pe\n", ERR_PTR(err));
-			else
-				_notifier_call_chain(rdev, REGULATOR_EVENT_ENABLE, NULL);
-		}
-	}
 
 	return ret;
 }
