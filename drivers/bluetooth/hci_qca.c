@@ -142,6 +142,8 @@ struct qca_dump_size {
 struct qca_data {
 	struct hci_uart *hu;
 	struct sk_buff *rx_skb;
+	struct mutex rx_lock;
+	bool rx_enabled;
 	struct sk_buff_head txq;
 	struct sk_buff_head tx_wait_q;	/* HCI_IBS wait queue	*/
 	struct sk_buff_head rx_memdump_q;	/* Memdump wait queue	*/
@@ -594,6 +596,8 @@ static int qca_open(struct hci_uart *hu)
 	skb_queue_head_init(&qca->tx_wait_q);
 	skb_queue_head_init(&qca->rx_memdump_q);
 	spin_lock_init(&qca->hci_ibs_lock);
+	mutex_init(&qca->rx_lock);
+	qca->rx_enabled = true;
 	mutex_init(&qca->hci_memdump_lock);
 	qca->workqueue = alloc_ordered_workqueue("qca_wq", 0);
 	if (!qca->workqueue) {
@@ -1306,12 +1310,38 @@ static const struct h4_recv_pkt qca_recv_pkts[] = {
 	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind },
 };
 
-static int qca_recv(struct hci_uart *hu, const void *data, int count)
+static void qca_set_rx(struct hci_uart *hu, bool enable)
 {
 	struct qca_data *qca = hu->priv;
 
+	/* Drain the current parser before discarding its partial H4 frame. */
+	mutex_lock(&qca->rx_lock);
+	qca->rx_enabled = enable;
+	if (!enable) {
+		kfree_skb(qca->rx_skb);
+		qca->rx_skb = NULL;
+		hu->padding = 0;
+		if (test_and_clear_bit(QCA_BAUDRATE_PENDING, &qca->flags)) {
+			qca->baudrate_status = -ESHUTDOWN;
+			complete(&qca->baudrate_done);
+		}
+		if (test_and_clear_bit(QCA_DROP_VENDOR_EVENT, &qca->flags))
+			complete(&qca->drop_ev_comp);
+	}
+	mutex_unlock(&qca->rx_lock);
+}
+
+static int qca_recv(struct hci_uart *hu, const void *data, int count)
+{
+	struct qca_data *qca = hu->priv;
+	int ret = count;
+
 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
 		return -EUNATCH;
+
+	mutex_lock(&qca->rx_lock);
+	if (!qca->rx_enabled)
+		goto unlock;
 
 	qca->rx_skb = h4_recv_buf(hu, qca->rx_skb, data, count,
 				  qca_recv_pkts, ARRAY_SIZE(qca_recv_pkts));
@@ -1319,10 +1349,12 @@ static int qca_recv(struct hci_uart *hu, const void *data, int count)
 		int err = PTR_ERR(qca->rx_skb);
 		bt_dev_err(hu->hdev, "Frame reassembly failed (%d)", err);
 		qca->rx_skb = NULL;
-		return err;
+		ret = err;
 	}
 
-	return count;
+unlock:
+	mutex_unlock(&qca->rx_lock);
+	return ret;
 }
 
 static struct sk_buff *qca_dequeue(struct hci_uart *hu)
@@ -2039,6 +2071,7 @@ static int qca_setup(struct hci_uart *hu)
 	qca->memdump_state = QCA_MEMDUMP_IDLE;
 
 retry:
+	qca_set_rx(hu, true);
 	ret = qca_power_on(hdev);
 	if (ret)
 		goto out;
@@ -2134,7 +2167,6 @@ retry:
 out:
 	if (ret) {
 		qca_power_off(hu);
-		clear_bit(QCA_BAUDRATE_PENDING, &qca->flags);
 
 		if (retries < MAX_INIT_RETRIES) {
 			bt_dev_warn(hdev, "Retry BT power ON:%d", retries);
@@ -2306,6 +2338,8 @@ static void qca_power_off(struct hci_uart *hu)
 	enum qca_btsoc_type soc_type = qca_soc_type(hu);
 	bool sw_ctrl_state;
 	struct qca_power *power;
+
+	qca_set_rx(hu, false);
 
 	/* From this point we go into power off state. But serial port may
 	 * still be open, stop queueing the IBS data and flush all the buffered

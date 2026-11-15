@@ -9,9 +9,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def function(path, name):
+def function(path, name, static=True):
     source = (ROOT / path).read_text()
-    start = re.search(r"^static [^;{}]*\b" + name + r"\(", source, re.M).start()
+    start = re.search(r"^" + ("static " if static else "") + r"[A-Za-z_][\w *]*\b" + name + r"\(", source, re.M).start()
     opening = source.index("{", start)
     depth, end = 1, opening + 1
     while depth:
@@ -230,6 +230,69 @@ static void tasklet_kill(int *p) { *p = 1; }
 '''
 
 
+QCA = r'''
+#include <stdlib.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdatomic.h>
+typedef uint16_t u16;
+#define bt_dev_err(...) ((void)0)
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define GFP_ATOMIC 0
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR(p) ((intptr_t)(p))
+#define ERR_PTR(n) ((void *)(intptr_t)(n))
+#define hci_skb_pkt_type(p) ((p)->type)
+#define hci_skb_expect(p) ((p)->expect)
+#define min_t(t,a,b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#define HCI_UART_REGISTERED 0
+#define QCA_BAUDRATE_PENDING 1
+#define QCA_DROP_VENDOR_EVENT 2
+#define test_bit(b,p) (!!(*(p) & (1UL << (b))))
+static bool test_and_clear_bit(int b, unsigned long *p) {
+ bool v = test_bit(b,p); *p &= ~(1UL << b); return v;
+}
+struct completion { int done; };
+static void complete(struct completion *c) { c->done++; }
+struct sk_buff { unsigned len, expect, type; u8 data[256]; };
+static int live_skbs;
+static struct sk_buff *bt_skb_alloc(int len, int gfp) {
+ live_skbs++; return calloc(1, sizeof(struct sk_buff));
+}
+static void kfree_skb(struct sk_buff *s) { if (s) { live_skbs--; free(s); } }
+static unsigned skb_tailroom(struct sk_buff *s) { return sizeof(s->data) - s->len; }
+static sem_t in_parser, resume_parser, disabling;
+static bool pause_parser;
+static _Thread_local bool notify_disable;
+static atomic_bool disabled;
+static void mutex_lock(pthread_mutex_t *m) {
+ if (notify_disable) sem_post(&disabling);
+ pthread_mutex_lock(m);
+}
+static void mutex_unlock(pthread_mutex_t *m) { pthread_mutex_unlock(m); }
+static void skb_put_data(struct sk_buff *s, const void *data, int len) {
+ if (pause_parser) {
+   pause_parser = false; sem_post(&in_parser); sem_wait(&resume_parser);
+ }
+ memcpy(s->data + s->len, data, len); s->len += len;
+}
+static u16 get_unaligned_le16(const u8 *p) { return p[0] | (p[1] << 8); }
+struct qca_data { struct sk_buff *rx_skb; pthread_mutex_t rx_lock;
+ bool rx_enabled; unsigned long flags; int baudrate_status;
+ struct completion baudrate_done, drop_ev_comp; };
+struct hci_dev {};
+struct hci_uart { struct qca_data *priv; unsigned long flags;
+ struct hci_dev *hdev; u8 alignment, padding; };
+struct h4_recv_pkt { unsigned type, hlen, loff, lsize, maxlen;
+ int (*recv)(struct hci_dev *, struct sk_buff *); };
+static unsigned events, status;
+static int event(struct hci_dev *h, struct sk_buff *s) {
+ events++; status = s->data[s->len - 1]; kfree_skb(s); return 0;
+}
+static const struct h4_recv_pkt qca_recv_pkts[] = { { 4, 2, 1, 1, 255, event } };
+'''
+
+
 class RestFixes(unittest.TestCase):
 
     def test_apr_callback_remove_barrier(self):
@@ -360,6 +423,49 @@ int main(void) {
  puts("GPI: 5 hardware faults, 2 allocation faults, IRQ/protocol faults, teardown timeout/retry PASS");
 }
 ''')
+
+
+    def test_qca_rx_power_cycle(self):
+        path = "drivers/bluetooth/hci_qca.c"
+        run_c(COMMON + QCA + function("drivers/bluetooth/hci_h4.c", "h4_recv_buf", False) +
+              function(path, "qca_set_rx") + function(path, "qca_recv") + r'''
+static const u8 response[] = { 4, 0x0e, 4, 1, 0x48, 0xfc, 1 };
+static struct qca_data qca;
+static struct hci_uart hu = { .priv = &qca, .flags = 1 };
+static void *receive(void *arg) { assert(qca_recv(&hu, response, 6) == 6); return NULL; }
+static void *power_off(void *arg) {
+ notify_disable = true; qca_set_rx(&hu, false); atomic_store(&disabled, true); return NULL;
+}
+int main(void) {
+ pthread_mutex_init(&qca.rx_lock, NULL); qca_set_rx(&hu, true);
+ /* Negative control: the real H4 parser misuses the next frame's type. */
+ assert(qca_recv(&hu, response, 6) == 6 && qca.rx_skb);
+ assert(qca_recv(&hu, response, 7) == -EILSEQ && status == 4);
+ events = 0;
+ for (int split = 1; split <= 6; split++) {
+   qca_set_rx(&hu, true);
+   assert(qca_recv(&hu, response, split) == split && qca.rx_skb);
+   qca.flags = (1UL << QCA_BAUDRATE_PENDING) | (1UL << QCA_DROP_VENDOR_EVENT);
+   hu.padding = 3;
+   qca_set_rx(&hu, false);
+   assert(!qca.rx_skb && !hu.padding && !live_skbs && !qca.flags);
+   assert(qca.baudrate_status == -ESHUTDOWN);
+   assert(qca.baudrate_done.done == split && qca.drop_ev_comp.done == split);
+   assert(qca_recv(&hu, response, 7) == 7 && !qca.rx_skb && events == (unsigned)split - 1);
+   qca_set_rx(&hu, true);
+   assert(qca_recv(&hu, response, 7) == 7 && !qca.rx_skb && status == 1);
+   assert(events == (unsigned)split && !live_skbs);
+ }
+ sem_init(&in_parser, 0, 0); sem_init(&resume_parser, 0, 0); sem_init(&disabling, 0, 0);
+ pthread_t rx, off; pause_parser = true;
+ pthread_create(&rx, NULL, receive, NULL); sem_wait(&in_parser);
+ pthread_create(&off, NULL, power_off, NULL); sem_wait(&disabling);
+ assert(!atomic_load(&disabled));
+ sem_post(&resume_parser); pthread_join(rx, NULL); pthread_join(off, NULL);
+ assert(atomic_load(&disabled) && !qca.rx_skb && !live_skbs);
+ puts("QCA: old H4 failure reproduced; 6 truncation positions, RX gating, pending transactions and in-flight drain PASS");
+}
+''', pthread=True)
 
     def test_pd_rx_disable_and_read_failures(self):
         path = "drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c"
