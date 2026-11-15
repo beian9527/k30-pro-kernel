@@ -644,7 +644,7 @@ static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
     return 0;
 }
 struct q6afe {
-    int ainfo, wait, port_list, late_votes, vote_work;
+    int ainfo, wait, port_list, late_votes, vote_work, port_work;
     spinlock_t response_lock, port_list_lock;
     struct apr_device *apr; struct device *dev; struct mutex lock;
 };
@@ -898,8 +898,9 @@ def afe_vote_protocol():
     structs = "\n".join(re.search(r"struct " + name + r" \{.*?\} __packed;", source, re.S).group()
                         for name in ["afe_cmd_remote_lpass_core_hw_vote_request",
                                      "afe_cmd_rsp_remote_lpass_core_hw_vote_request",
-                                     "afe_cmd_remote_lpass_core_hw_devote_request"])
-    callback = function(source, "q6afe_late_vote_response") + function(source, "q6afe_complete_response") + function(source, "q6afe_callback")
+                                     "afe_cmd_remote_lpass_core_hw_devote_request",
+                                     "afe_port_cmd_device_stop"])
+    callback = function(source, "q6afe_late_port_response") + function(source, "q6afe_late_vote_response") + function(source, "q6afe_complete_response") + function(source, "q6afe_callback")
     helper = function(source, "afe_apr_send_pkt")
     vote = function(source, "q6afe_vote_lpass_core_hw")
     unvote = function(source, "q6afe_unvote") + function(source, "q6afe_unvote_lpass_core_hw")
@@ -910,6 +911,8 @@ def afe_vote_protocol():
 #define WRITE_ONCE(x, v) ((x) = (v))
 #include <unistd.h>
 typedef uint32_t u32;
+typedef uint16_t u16;
+#define AFE_PORT_MAX 256
 #define __packed __attribute__((packed))
 #define dev_err(...) ((void)0)
 #define dev_dbg(...) ((void)0)
@@ -978,13 +981,24 @@ struct q6afe {
     u32 token, command_opcode, response_opcode;
     bool waiting, completed, stopping;
     struct list_head late_votes;
-    struct delayed_work vote_work;
+    struct delayed_work vote_work, port_work;
+    struct list_head port_list;
+    spinlock_t port_list_lock;
     struct aprv2_ibasic_rsp_result_t result;
     u32 vote_handle;
     wait_queue_head_t wait;
 };
-struct q6afe_port { struct aprv2_ibasic_rsp_result_t result; wait_queue_head_t wait; int refcount; };
+struct q6afe_port {
+    struct aprv2_ibasic_rsp_result_t result; wait_queue_head_t wait; int refcount;
+    struct list_head node; struct q6afe *afe; int token, id;
+    u32 recovery_token, recovery_opcode, recovery_status;
+    bool recovery_pending, recovery_ready, recovery_busy;
+};
+#define spin_lock(lock) assert(!(lock)->held); (lock)->held = true
+#define spin_unlock(lock) assert((lock)->held); (lock)->held = false
 static int wakes, mode, sends, callback_ret, allocation_error;
+static bool remote_started;
+static int stops;
 static int remote_votes;
 static u32 next_handle;
 static unsigned char *guard_payload;
@@ -994,7 +1008,8 @@ static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 static void wake_up(wait_queue_head_t *wait) { wakes++; }
 static struct q6afe_port *q6afe_find_port(struct q6afe *afe, unsigned int token) { return NULL; }
 static void q6afe_port_free(void *ref) { }
-static void kref_put(int *ref, void (*fn)(void *)) { }
+static void kref_put(int *ref, void (*fn)(void *)) { (*ref)--; }
+static void kref_get(int *ref) { (*ref)++; }
 static void *kzalloc(size_t size, int flags) { return allocation_error ? NULL : calloc(1, size); }
 static void kfree(void *p) { free(p); }
 #define kzalloc_obj(object) kzalloc(sizeof(object), GFP_KERNEL)
@@ -1018,6 +1033,21 @@ static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
     struct aprv2_ibasic_rsp_result_t basic = { .opcode = pkt->hdr.opcode };
     u32 handle = mode == 6 ? 0 : mode >= 20 ? ++next_handle : 0x55aa;
     sends++; assert(afe->lock.held);
+    if (pkt->hdr.opcode == AFE_PORT_CMD_DEVICE_START) {
+        if (mode == 35) return -EAGAIN;
+        remote_started = true;
+        return 0; /* DSP starts; response is deliberately withheld. */
+    }
+    if (pkt->hdr.opcode == AFE_PORT_CMD_DEVICE_STOP) {
+        stops++;
+        if (mode == 31) return -EAGAIN;
+        if (mode != 33) remote_started = false;
+        if (mode == 32) return 0;
+        basic.status = mode == 33 ? 3 : 0;
+        response.hdr.opcode = APR_BASIC_RSP_RESULT;
+        response.payload = &basic; response.payload_size = sizeof(basic);
+        return q6afe_callback(apr, &response);
+    }
     if (mode == 5) return -ENOTCONN;
     if (pkt->hdr.opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST) {
         if (mode == 11 || mode == 21) return -EAGAIN;
@@ -1064,7 +1094,7 @@ int main(void)
     struct apr_device apr = {0};
     struct q6afe afe = { .apr = &apr, .dev = &apr.dev };
     struct device child = { .parent = &apr.dev };
-    apr.dev.data = &afe; INIT_LIST_HEAD(&afe.late_votes);
+    apr.dev.data = &afe; INIT_LIST_HEAD(&afe.late_votes); INIT_LIST_HEAD(&afe.port_list);
     int errors[] = { 0, -EINVAL, 0, -ETIMEDOUT, -ETIMEDOUT,
                      -ENOTCONN, -EPROTO, -ETIMEDOUT, -ETIMEDOUT, -EINVAL };
     for (mode = 0; mode < (int)ARRAY_SIZE(errors); mode++) {
@@ -1150,6 +1180,7 @@ int main(void)
         "const void *payload; char pad2[4096 - sizeof(void *)]; int payload_size; };")
     order_shim = order_shim.replace("static unsigned char *guard_payload;", "")
     order_shim = order_shim.replace("static int remote_votes;", "").replace("static u32 next_handle;", "")
+    order_shim = order_shim.replace("static bool remote_started;", "").replace("static int stops;", "")
     order_shim = order_shim.replace("static u32 q6afe_token = AFE_CLK_TOKEN;", "")
     order_shim = order_shim.replace("static int wakes, mode, sends, callback_ret, allocation_error;",
                                     "static int wakes, allocation_error;")
@@ -1229,7 +1260,7 @@ int main(void)
     struct q6afe afe = { .apr = &apr, .dev = &apr.dev };
     struct device child = { .parent = &apr.dev };
     static unsigned char payload[4]; guard_payload = payload;
-    apr.dev.data = &afe; INIT_LIST_HEAD(&afe.late_votes);
+    apr.dev.data = &afe; INIT_LIST_HEAD(&afe.late_votes); INIT_LIST_HEAD(&afe.port_list);
     for (int fault = 21; fault <= 23; fault++) {
         mode = 20; remote_votes = 0;
         u32 handle;
@@ -1273,6 +1304,87 @@ int main(void)
 '''
     run_c("AFE ordinary unvote keeps ownership across transport/rejection/lost ACK; late ACK reconciles",
           shim + structs + callback + send + helper + vote + unvote + worker + owner_main)
+    port_funcs = function(source, "q6afe_port_put") + function(source, "q6afe_port_stop") + function(source, "q6afe_reclaim_ports")
+    port_main = r'''
+static void late_port_ack(struct apr_device *apr, struct q6afe_port *port, u32 status)
+{
+    struct aprv2_ibasic_rsp_result_t basic = { port->recovery_opcode, status };
+    struct apr_resp_pkt rsp = { .hdr = { .opcode = APR_BASIC_RSP_RESULT, .token = port->recovery_token },
+                               .payload = &basic, .payload_size = sizeof(basic) };
+    assert(!q6afe_callback(apr, &rsp));
+}
+int main(void)
+{
+    struct apr_device apr = {0};
+    struct q6afe afe = { .apr = &apr, .dev = &apr.dev };
+    apr.dev.data = &afe; INIT_LIST_HEAD(&afe.late_votes);
+    for (int fault = 0; fault <= 5; fault++) {
+        INIT_LIST_HEAD(&afe.port_list);
+        struct q6afe_port port = { .afe = &afe, .refcount = 1, .token = 1, .id = 1 };
+        list_add_tail(&port.node, &afe.port_list);
+        mode = 30; stops = 0; remote_started = false;
+        struct apr_pkt start = { .hdr.opcode = AFE_PORT_CMD_DEVICE_START };
+        assert(afe_apr_send_pkt(&afe, &start, &port, start.hdr.opcode, NULL, NULL) == -ETIMEDOUT);
+        assert(remote_started && port.recovery_pending && !port.recovery_ready && port.refcount == 2);
+        q6afe_port_put(&port); /* DAI unbind drops its original reference. */
+        q6afe_reclaim_ports(&afe.port_work.work);
+        assert(port.refcount == 1 && !stops); /* Lost ACK: retain, never guess STOP idempotence. */
+        assert(afe_apr_send_pkt(&afe, &start, &port, start.hdr.opcode, NULL, NULL) == -EAGAIN);
+        if (fault == 4) remote_started = false; /* Late START rejection. */
+        late_port_ack(&apr, &port, fault == 4 ? 3 : 0);
+        mode = fault == 1 ? 31 : fault == 2 ? 32 : fault == 3 ? 33 : 34;
+        allocation_error = fault == 5;
+        q6afe_reclaim_ports(&afe.port_work.work);
+        allocation_error = 0;
+        if (fault == 1 || fault == 5) {
+            assert(port.recovery_pending && port.recovery_ready && port.refcount == 1 && remote_started);
+            assert(retry_delay == 100);
+            mode = 34;
+            q6afe_reclaim_ports(&afe.port_work.work);
+        } else if (fault == 2 || fault == 3) {
+            assert(port.recovery_pending && port.refcount == 1 && stops == 1);
+            q6afe_reclaim_ports(&afe.port_work.work);
+            assert(stops == 1); /* Submitted STOP is never repeated. */
+            if (fault == 2) {
+                assert(!remote_started);
+                late_port_ack(&apr, &port, 0);
+                q6afe_reclaim_ports(&afe.port_work.work);
+            } else {
+                assert(remote_started);
+                continue; /* Explicit rejection remains pinned until service removal. */
+            }
+        }
+        assert(!port.recovery_pending && !port.refcount && !remote_started);
+        assert(stops == (fault == 4 ? 0 : fault == 1 ? 2 : 1));
+    }
+    /* A lost STOP ACK on one port must not strand another ready START. */
+    INIT_LIST_HEAD(&afe.port_list);
+    struct q6afe_port ports[2] = {0}; stops = 0;
+    for (int i = 0; i < 2; i++) {
+        ports[i].afe = &afe; ports[i].refcount = 1; ports[i].id = i + 1;
+        list_add_tail(&ports[i].node, &afe.port_list);
+        struct apr_pkt start = { .hdr.opcode = AFE_PORT_CMD_DEVICE_START };
+        mode = 30;
+        assert(afe_apr_send_pkt(&afe, &start, &ports[i], start.hdr.opcode, NULL, NULL) == -ETIMEDOUT);
+        q6afe_port_put(&ports[i]);
+        late_port_ack(&apr, &ports[i], 0);
+    }
+    mode = 32;
+    q6afe_reclaim_ports(&afe.port_work.work);
+    assert(stops == 2);
+    for (int i = 0; i < 2; i++) {
+        assert(ports[i].recovery_pending && !ports[i].recovery_ready && ports[i].refcount == 1);
+        late_port_ack(&apr, &ports[i], 0);
+    }
+    q6afe_reclaim_ports(&afe.port_work.work);
+    assert(!ports[0].refcount && !ports[1].refcount && stops == 2);
+    return 0;
+}
+'''
+    port_body = shim + structs + callback + send + helper + port_funcs + port_main
+    run_c("AFE START timeout pins port; late success STOP/rollback, late rejection, STOP lost ACK and retry", port_body)
+    mutant = helper.replace("kref_get(&port->refcount);", "(void)0;")
+    run_c("AFE timeout without a retained port reference", shim + structs + callback + send + mutant + port_funcs + port_main, negative=True)
     return shim, structs, callback, helper, vote, unvote
 
 
@@ -1769,6 +1881,7 @@ def afe_transaction_isolation(parts):
     shim, structs, callback, helper, vote, unvote = parts
     shim = shim.replace(", callback_ret", "").replace("static unsigned char *guard_payload;", "")
     shim = shim.replace("static int remote_votes;", "").replace("static u32 next_handle;", "")
+    shim = shim.replace("static bool remote_started;", "").replace("static int stops;", "")
     shim = shim.replace('#include <sys/mman.h>', '#include <sys/mman.h>\n#include <pthread.h>\n#include <time.h>')
     shim = shim.replace('#define READ_ONCE(x) (x)', '#define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)')
     shim = shim.replace('#define WRITE_ONCE(x, v) ((x) = (v))', '#define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)')
@@ -1778,6 +1891,10 @@ def afe_transaction_isolation(parts):
                         '#define spin_lock_irqsave(lock, flags) ((flags) = 0, (void)pthread_mutex_lock(&(lock)->mutex))')
     shim = shim.replace('#define spin_unlock_irqrestore(lock, flags) ((void)(flags), assert((lock)->held), (lock)->held = false)',
                         '#define spin_unlock_irqrestore(lock, flags) ((void)(flags), (void)pthread_mutex_unlock(&(lock)->mutex))')
+    shim = shim.replace('#define spin_lock(lock) assert(!(lock)->held); (lock)->held = true',
+                        '#define spin_lock(lock) pthread_mutex_lock(&(lock)->mutex)')
+    shim = shim.replace('#define spin_unlock(lock) assert((lock)->held); (lock)->held = false',
+                        '#define spin_unlock(lock) pthread_mutex_unlock(&(lock)->mutex)')
     shim = shim.replace('typedef int wait_queue_head_t;', 'typedef struct { pthread_mutex_t mutex; pthread_cond_t cond; } wait_queue_head_t;')
     shim = shim.replace('static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }',
                         'static void mutex_lock(struct mutex *m) { pthread_mutex_lock(&m->mutex); assert(!m->held); m->held = true; }')
@@ -1897,8 +2014,9 @@ int main(void)
     struct q6afe_port ports[2] = {0};
     pthread_mutex_init(&afe.lock.mutex, NULL);
     pthread_mutex_init(&afe.response_lock.mutex, NULL);
+    pthread_mutex_init(&afe.port_list_lock.mutex, NULL);
     init_wait(&afe.wait); init_wait(&ports[0].wait); init_wait(&ports[1].wait);
-    apr.dev.data = &afe; INIT_LIST_HEAD(&afe.late_votes);
+    apr.dev.data = &afe; INIT_LIST_HEAD(&afe.late_votes); INIT_LIST_HEAD(&afe.port_list);
     u32 handle;
     mode = 0;
     if (run_packet(&afe, NULL, AFE_SVC_CMD_SET_PARAM) != -ETIMEDOUT) return 1;
