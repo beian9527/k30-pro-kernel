@@ -287,6 +287,7 @@ struct smb_init_register {
  * @icl_user_set:	Whether a userspace cap is in effect
  * @ready:		Charge limits and protection checks are complete
  * @apsd_retries:	APSD reruns for the current connection
+ * @status_retries:	Consecutive failures to reconcile the input current limit
  * @status_change_work: Worker to handle plug/unplug events
  * @cable_irq:		USB plugin IRQ
  * @usb_in_i_chan:	USB_IN current measurement channel
@@ -308,6 +309,7 @@ struct smb_chip {
 	bool icl_user_set;
 	bool ready;
 	unsigned int apsd_retries;
+	unsigned int status_retries;
 
 	struct delayed_work status_change_work;
 	int cable_irq;
@@ -886,23 +888,26 @@ static void smb_status_change_work(struct work_struct *work)
 		goto out_unlock;
 
 	rc = smb_get_usb_present(chip, &usb_online);
-	if (rc < 0)
-		goto out_unlock;
+	if (rc < 0) {
+		dev_err_ratelimited(chip->dev, "Couldn't read USB presence: %d\n", rc);
+		goto suspend_input;
+	}
 	if (!usb_online)
 		chip->apsd_retries = 0;
 
 	rc = smb_get_current_max(chip, &current_ua);
 	if (rc < 0) {
 		dev_err_ratelimited(chip->dev, "Couldn't read source budget: %d\n", rc);
-		current_ua = 0;
+		goto suspend_input;
 	}
 	if (chip->icl_user_set)
 		current_ua = min_t(unsigned int, current_ua, chip->icl_user_ua);
 	rc = smb_set_current_limit(chip, current_ua);
 	if (rc < 0) {
 		dev_err_ratelimited(chip->dev, "Couldn't set input current: %d\n", rc);
-		goto out_unlock;
+		goto suspend_input;
 	}
+	chip->status_retries = 0;
 	if (!usb_online)
 		goto out_notify;
 
@@ -927,6 +932,19 @@ static void smb_status_change_work(struct work_struct *work)
 	} else if (rc != -EAGAIN) {
 		dev_err_ratelimited(chip->dev, "Couldn't read APSD result: %d\n", rc);
 	}
+	goto out_notify;
+
+suspend_input:
+	/* An unknown budget must not leave an old, higher limit in use. */
+	rc = smb_set_current_limit(chip, 0);
+	if (rc < 0)
+		dev_err_ratelimited(chip->dev, "Couldn't suspend input: %d\n", rc);
+
+	/* Keep reconciling bus/supplier faults independently of APSD reruns. */
+	schedule_delayed_work(&chip->status_change_work,
+		msecs_to_jiffies(min(1000U << chip->status_retries, 60000U)));
+	if (chip->status_retries < 6)
+		chip->status_retries++;
 
 out_notify:
 	power_supply_changed(chip->chg_psy);

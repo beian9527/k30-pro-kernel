@@ -105,17 +105,22 @@ static void disable_delayed_work_sync(struct delayed_work *w) { w->disabled = tr
 struct regmap {
     unsigned int regs[0x2000], reads[0x2000], writes[0x2000];
     int read_fault, write_fault, read_errno;
+    unsigned int read_fault_nth, write_fault_nth;
 };
 static int regmap_read(struct regmap *m, unsigned int addr, unsigned int *val)
 {
     assert(addr < ARRAY_SIZE(m->regs)); m->reads[addr]++;
-    if ((int)addr == m->read_fault) return m->read_errno;
+    if ((int)addr == m->read_fault &&
+        (!m->read_fault_nth || m->reads[addr] == m->read_fault_nth))
+        return m->read_errno;
     *val = m->regs[addr]; return 0;
 }
 static int regmap_write(struct regmap *m, unsigned int addr, unsigned int val)
 {
     assert(addr < ARRAY_SIZE(m->regs)); m->writes[addr]++;
-    if ((int)addr == m->write_fault) return -EIO;
+    if ((int)addr == m->write_fault &&
+        (!m->write_fault_nth || m->writes[addr] == m->write_fault_nth))
+        return -EIO;
     m->regs[addr] = val; return 0;
 }
 static int regmap_update_bits(struct regmap *m, unsigned int addr,
@@ -383,6 +388,47 @@ static void budget_cases(void)
     smb_disable_status_change_work(&chip); queued = 0;
     smb_external_power_changed(&psy); assert(queued == 0);
 }
+static void recovery_cases(void)
+{
+    /* First/second present, each supplier property and each ICL write. */
+    unsigned int writes[] = { USBIN_LOAD_CFG, USBIN_CURRENT_LIMIT_CFG,
+                             CMD_ICL_OVERRIDE, USBIN_CMD_IL };
+    for (unsigned int fault = 0; fault < 7; fault++) {
+        reset(&pm8150b_variant); dev.supplier = true;
+        chip.icl_user_set = true; chip.icl_user_ua = 1000000;
+        if (fault < 2) {
+            map.read_fault = USBIN_INT_RT_STS;
+            map.read_fault_nth = fault + 1;
+        } else if (fault == 2) {
+            source_error = -EIO;
+        } else {
+            map.write_fault = writes[fault - 3]; map.write_fault_nth = 1;
+        }
+        work();
+        assert(queued == 1 && last_delay == 1000 && chip.status_retries == 1);
+        assert(map.regs[USBIN_CMD_IL] & USBIN_SUSPEND_BIT);
+        /* Consume only the timer the worker queued; no external event. */
+        queued--; source_error = 0;
+        work();
+        assert(queued == 0 && chip.status_retries == 0);
+        assert(limit() == 1000000 && chip.apsd_retries == 0);
+    }
+    reset(&pm8150b_variant); dev.supplier = true; source_error = -EIO;
+    for (unsigned int i = 0; i < 100; i++) {
+        queued = 0; work();
+        unsigned int delay = i < 6 ? 1000U << i : 60000;
+        assert(queued == 1 && last_delay == delay);
+        assert(chip.status_retries <= 6 && limit() == 0);
+    }
+    /* Even a persistent suspend write error retains a recovery timer. */
+    map.write_fault = USBIN_CMD_IL; work(); assert(last_delay == 60000);
+    source_error = 0; map.write_fault = -1;
+    map.regs[USBIN_INT_RT_STS] = 0; queued = 0; work();
+    assert(chip.status_retries == 0 && limit() == 0 && queued == 0);
+    smb_disable_status_change_work(&chip); queued = 0;
+    source_error = -EIO; work(); smb_external_power_changed(&psy);
+    assert(queued == 0 && chip.status_change_work.disabled);
+}
 static void apsd_cases(void)
 {
     reset(&pm8150b_variant); map.regs[APSD_STATUS] = 0;
@@ -636,6 +682,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "protection")) protection_cases();
     else if (!strcmp(argv[1], "budget")) budget_cases();
     else if (!strcmp(argv[1], "apsd")) apsd_cases();
+    else if (!strcmp(argv[1], "recovery")) recovery_cases();
     else if (!strcmp(argv[1], "health")) health_cases();
     else if (!strcmp(argv[1], "ov")) ov_cases();
     else if (!strcmp(argv[1], "recharge")) recharge_cases();
@@ -724,6 +771,9 @@ class PowerFixes(unittest.TestCase):
 
     def test_bounded_apsd_retries_and_write_failure(self):
         self.run_case("apsd")
+
+    def test_transient_input_faults_recover_without_external_events(self):
+        self.run_case("recovery")
 
     def test_health_snapshot_and_disable_error(self):
         self.run_case("health")
