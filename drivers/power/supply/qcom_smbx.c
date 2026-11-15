@@ -88,6 +88,35 @@ enum smb_generation {
 #define FLOAT_VOLTAGE_CFG				0x70
 #define FLOAT_VOLTAGE_SETTING_MASK			GENMASK(7, 0)
 
+/* SMB2 only: charger enable, termination and recharge configuration. */
+#define SMB2_CHGR_CFG2					0x51
+#define CHG_EN_SRC_BIT					BIT(7)
+#define CHG_EN_POLARITY_BIT				BIT(6)
+#define PRETOFAST_TRANSITION_CFG_BIT			BIT(5)
+#define BAT_OV_ECC_BIT					BIT(4)
+#define I_TERM_BIT					BIT(3)
+#define AUTO_RECHG_BIT					BIT(2)
+#define EN_ANALOG_DROP_IN_VBATT_BIT			BIT(1)
+#define CHARGER_INHIBIT_BIT				BIT(0)
+
+/* SMB5 only: update the documented recharge and inhibit fields. */
+#define SMB5_CHGR_CFG2					0x51
+#define SMB5_RECHG_MASK					GENMASK(2, 1)
+#define SMB5_SOC_BASED_RECHG_MASK				GENMASK(2, 1)
+#define SMB5_CHARGER_INHIBIT_BIT				BIT(0)
+
+#define PRE_CHARGE_CURRENT_CFG				0x60
+#define PRE_CHARGE_CURRENT_SETTING_MASK			GENMASK(5, 0)
+
+#define FAST_CHARGE_CURRENT_CFG				0x61
+#define FAST_CHARGE_CURRENT_SETTING_MASK			GENMASK(7, 0)
+
+#define SMB5_NO_SAMPLE_TERM_RCHG_CFG			0x6B
+#define SMB5_NO_OF_SAMPLE_FOR_RCHG_MASK			GENMASK(3, 2)
+
+#define FLOAT_VOLTAGE_CFG				0x70
+#define FLOAT_VOLTAGE_SETTING_MASK			GENMASK(7, 0)
+
 /* SMB2 only: recharge threshold source selection */
 #define FG_UPDATE_CFG_2_SEL				0x7D
 #define SOC_LT_CHG_RECHARGE_THRESH_SEL_BIT		BIT(2)
@@ -1235,7 +1264,7 @@ static const struct smb_init_register smb2_init_seq[] = {
 	 * CHARGER_INHIBIT_BIT - Inhibit charging based on battery voltage
 	 *                       instead of ??
 	 */
-	{ .addr = CHGR_CFG2,
+	{ .addr = SMB2_CHGR_CFG2,
 	  .mask = CHG_EN_SRC_BIT | CHG_EN_POLARITY_BIT |
 		  PRETOFAST_TRANSITION_CFG_BIT | BAT_OV_ECC_BIT | I_TERM_BIT |
 		  AUTO_RECHG_BIT | EN_ANALOG_DROP_IN_VBATT_BIT |
@@ -1305,38 +1334,21 @@ static const struct smb_init_register smb5_init_seq[] = {
 	  .val = 0x17 },
 	/* Configure VBUS for software control */
 	{ .addr = OTG_CFG, .mask = OTG_EN_SRC_CFG_BIT, .val = 0 },
-	/* Recharge when the state of charge drops below 98%. */
+	/*
+	 * SMB5 selects SOC-based recharge in bits 2:1, with voltage-based
+	 * charge inhibit enabled. Preserve the other, undocumented CFG2 bits.
+	 * Charging is controlled directly through CHARGING_ENABLE_CMD.
+	 */
+	{ .addr = SMB5_CHGR_CFG2,
+	  .mask = SMB5_RECHG_MASK | SMB5_CHARGER_INHIBIT_BIT,
+	  .val = SMB5_SOC_BASED_RECHG_MASK | SMB5_CHARGER_INHIBIT_BIT },
+	/* Recharge below approximately 98% SOC, using one sample as downstream. */
 	{ .addr = SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG,
 	  .mask = SMB5_CHARGE_RCHG_SOC_THRESHOLD_MASK,
 	  .val = 250 },
-	/*
-	 * Charger enable source, termination and recharge policy.  Without
-	 * this write every one of these bits keeps whatever ABL left behind,
-	 * which is why charge_behaviour = inhibit-charge could not be trusted
-	 * to actually stop charging (PWR-N2).
-	 *
-	 * CHGR_CFG2 (0x51) and its bit assignment are shared with the SMB2
-	 * block above (see the smb2_init_seq entry and CHGR_CFG2's bit
-	 * definitions); the values mirror both that entry and the downstream
-	 * defaults it was derived from:
-	 *  CHG_EN_SRC      = 0  enable comes from software
-	 *                       (CHARGING_ENABLE_CMD), not the enable pin
-	 *  CHG_EN_POLARITY = 0  enable pin polarity, only meaningful for
-	 *                       hardware control, kept at its reset value
-	 *  I_TERM          = 0  charge termination enabled
-	 *  AUTO_RECHG      = 0  automatic recharge when the battery is full
-	 *  CHARGER_INHIBIT = 1  let the charger also inhibit itself based on
-	 *                       battery voltage
-	 * PRETOFAST_TRANSITION, BAT_OV_ECC and EN_ANALOG_DROP_IN_VBATT stay
-	 * cleared, as in the SMB2 sequence.  Written before
-	 * CHARGING_ENABLE_CMD so the software enable is already in effect.
-	 */
-	{ .addr = CHGR_CFG2,
-	  .mask = CHG_EN_SRC_BIT | CHG_EN_POLARITY_BIT |
-		  PRETOFAST_TRANSITION_CFG_BIT | BAT_OV_ECC_BIT | I_TERM_BIT |
-		  AUTO_RECHG_BIT | EN_ANALOG_DROP_IN_VBATT_BIT |
-		  CHARGER_INHIBIT_BIT,
-	  .val = CHARGER_INHIBIT_BIT },
+	{ .addr = SMB5_NO_SAMPLE_TERM_RCHG_CFG,
+	  .mask = SMB5_NO_OF_SAMPLE_FOR_RCHG_MASK,
+	  .val = 0 },
 	/* Enable BC1.2 automatic source detection */
 	{ .addr = USBIN_OPTIONS_1_CFG,
 	  .mask = AUTO_SRC_DETECT_BIT,
@@ -1613,11 +1625,14 @@ static int smb_probe(struct platform_device *pdev)
 				CHARGING_ENABLE_CMD_BIT, 0);
 	if (rc)
 		return dev_err_probe(chip->dev, rc, "Couldn't disable charging\n");
-	/* Make the cleared command effective even if firmware used the pin. */
-	rc = regmap_update_bits(chip->regmap, chip->base + CHGR_CFG2,
-				CHG_EN_SRC_BIT, 0);
-	if (rc)
-		return dev_err_probe(chip->dev, rc, "Couldn't select software charge control\n");
+	/* Only SMB2 selects between pin and command control in CFG2. */
+	if (chip->gen == SMB2) {
+		rc = regmap_update_bits(chip->regmap, chip->base + SMB2_CHGR_CFG2,
+					CHG_EN_SRC_BIT, 0);
+		if (rc)
+			return dev_err_probe(chip->dev, rc,
+					     "Couldn't select software charge control\n");
+	}
 
 	/*
 	 * Both IIO channels are mandatory and are validated here, once.  The
