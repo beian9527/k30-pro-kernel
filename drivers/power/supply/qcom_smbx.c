@@ -1466,7 +1466,7 @@ static int smb_set_fast_charge_current(struct smb_chip *chip, int pack_ua)
 		limit_ua = min(limit_ua, variant->fcc_default_ua);
 
 	limit_ua = min(limit_ua, variant->fcc_max_ua);
-	limit_ua = round_down(limit_ua, variant->fcc_step_ua);
+	limit_ua = rounddown(limit_ua, variant->fcc_step_ua);
 	if (limit_ua < variant->fcc_min_ua)
 		return -EINVAL;
 	raw = limit_ua / variant->fcc_step_ua;
