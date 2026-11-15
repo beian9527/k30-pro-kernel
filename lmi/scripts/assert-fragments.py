@@ -51,7 +51,7 @@ _KCONFIG_SYMBOL_RE = re.compile(r"^\s*(?:menu)?config\s+([A-Za-z0-9_]+)\b")
 
 # Fixtures under scripts/kconfig/tests are not part of the build's symbol
 # namespace and contain deliberately bogus declarations.
-_SKIP_KCONFIG_DIRS = {"scripts", "tools", "Documentation"}
+_SKIP_KCONFIG_PATHS = (("scripts", "kconfig", "tests"), ("tools",), ("Documentation",))
 
 
 def declared_symbols(kconfig_root):
@@ -66,7 +66,8 @@ def declared_symbols(kconfig_root):
     symbols = set()
     root = Path(kconfig_root)
     for path in root.rglob("Kconfig*"):
-        if _SKIP_KCONFIG_DIRS.intersection(path.relative_to(root).parts):
+        parts = path.relative_to(root).parts
+        if any(parts[:len(prefix)] == prefix for prefix in _SKIP_KCONFIG_PATHS):
             continue
         try:
             content = path.read_text(encoding="utf-8", errors="replace")

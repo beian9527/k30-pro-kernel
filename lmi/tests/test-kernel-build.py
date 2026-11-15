@@ -326,6 +326,26 @@ class KernelBuildTests(unittest.TestCase):
                         self.assertIn(repr(str(directory)), result.stderr)
                         self.assertNotIn('EXTRA_FIRMWARE_DIR does not exist', result.stderr)
 
+    def test_disabled_symbols_in_scripts_and_fixture_exclusion(self):
+        plugins = self.repo / 'scripts/gcc-plugins/Kconfig'
+        plugins.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / 'scripts/gcc-plugins/Kconfig', plugins)
+        fixture = self.repo / 'scripts/kconfig/tests/bogus/Kconfig'
+        fixture.parent.mkdir(parents=True)
+        fixture.write_text('config FIXTURE_ONLY\n\tbool\n')
+        config = self.base / 'absent.config'
+        config.write_text('CONFIG_LOCALVERSION="-69-stable-lmi"\n')
+        fragment = self.base / 'disabled.config'
+        command = ['python3', str(self.scripts / 'assert-fragments.py'),
+                   str(config), str(fragment), '--localversion=-69-stable-lmi',
+                   '--kconfig-root=' + str(self.repo)]
+        fragment.write_text('CONFIG_GCC_PLUGINS=n\nCONFIG_GCC_PLUGIN_LATENT_ENTROPY=n\n')
+        self.ok(subprocess.run(command, text=True, capture_output=True, timeout=5))
+        for name in ('GCC_PLUGIN_LATENT_ENTROPYY', 'FIXTURE_ONLY'):
+            fragment.write_text('CONFIG_' + name + '=n\n')
+            self.assert_rejected(subprocess.run(command, text=True, capture_output=True,
+                                                timeout=5), 'no Kconfig entry declares')
+
     def test_maintainer_hook_actions_and_environment(self):
         for initrd in ('Yes', 'No'):
             with self.subTest(initrd=initrd):
