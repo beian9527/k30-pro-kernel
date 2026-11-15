@@ -78,6 +78,7 @@ struct pmic_typec_pdphy {
 	struct work_struct		reset_work;
 	struct regulator		*vdd_pdphy;
 	spinlock_t			lock;		/* Register atomicity */
+	bool				pd_rx_enabled;
 };
 
 static void qcom_pmic_typec_pdphy_reset_on(struct pmic_typec_pdphy *pmic_typec_pdphy)
@@ -311,6 +312,11 @@ static void qcom_pmic_typec_pdphy_pd_receive(struct pmic_typec_pdphy *pmic_typec
 
 	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
 
+	if (!pmic_typec_pdphy->pd_rx_enabled) {
+		spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
+		return;
+	}
+
 	ret = regmap_read(pmic_typec_pdphy->regmap,
 			  pmic_typec_pdphy->base + USB_PDPHY_RX_SIZE_REG, &size);
 	if (ret)
@@ -408,6 +414,8 @@ static int qcom_pmic_typec_pdphy_set_pd_rx(struct tcpc_dev *tcpc, bool on)
 
 	ret = regmap_write(pmic_typec_pdphy->regmap,
 			   pmic_typec_pdphy->base + USB_PDPHY_RX_ACKNOWLEDGE_REG, !on);
+	if (!ret)
+		pmic_typec_pdphy->pd_rx_enabled = on;
 
 	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
 
