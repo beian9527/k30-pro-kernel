@@ -666,7 +666,11 @@ static int ams667uu01_unprepare(struct drm_panel *panel)
 		ctx->last_error = ret;
 	mutex_unlock(&ctx->lock);
 
-	return ret;
+	/*
+	 * Reset has made the panel unavailable. Complete the transition so the
+	 * next prepare retries any outstanding regulator release.
+	 */
+	return 0;
 }
 
 static const struct drm_display_mode ams667uu01_modes[] = {

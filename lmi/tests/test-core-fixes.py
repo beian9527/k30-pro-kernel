@@ -14,9 +14,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def function(path, name):
+def function(path, name, linkage="static "):
     source = (ROOT / path).read_text()
-    start = re.search(r"^static [^\n]*\b" + name + r"\(", source, re.M).start()
+    start = re.search(r"^" + linkage + r"[^\n]*\b" + name + r"\(", source, re.M).start()
     opening = source.index("{", start)
     depth, end = 1, opening + 1
     while depth:
@@ -48,12 +48,15 @@ static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 '''
 
 PANEL = r'''
+#undef dev_err
+static int panel_errors;
+#define dev_err(...) ((void)panel_errors++)
 #define AMS667UU01_NUM_SUPPLIES 2
 #define AMS667UU01_ESD_MAX_RECOVERIES 3
 #define AMS667UU01_ESD_ARM_RETRY_DELAY 1000
 #define DRM_MODE_LINK_STATUS_BAD 1
 #define DRM_MODE_LINK_STATUS_GOOD 0
-struct regulator { int refs, fail_enable, fail_disable, enables; };
+struct regulator { int refs, fail_enable, fail_disable, enables, fail_disable_once; };
 struct regulator_bulk_data { struct regulator *consumer; const char *supply; };
 static int regulator_enable(struct regulator *r) {
     if (r->fail_enable) return -EIO;
@@ -61,8 +64,10 @@ static int regulator_enable(struct regulator *r) {
 }
 static int regulator_disable(struct regulator *r) {
     if (r->fail_disable) return -EIO;
+    if (r->fail_disable_once) { r->fail_disable_once--; return -EIO; }
     assert(r->refs > 0); r->refs--; return 0;
 }
+struct gpio_desc { int value; };
 struct work_struct { int unused; };
 struct delayed_work { struct work_struct work; };
 #define to_delayed_work(p) container_of(p, struct delayed_work, work)
@@ -74,12 +79,23 @@ struct drm_connector {
     struct drm_connector_state *state; struct drm_device *dev; int refs;
 };
 struct drm_modeset_acquire_ctx { int unused; };
-struct drm_panel { int unused; };
+struct drm_panel;
+struct drm_panel_funcs {
+    int (*prepare)(struct drm_panel *), (*unprepare)(struct drm_panel *);
+    int (*enable)(struct drm_panel *), (*disable)(struct drm_panel *);
+};
+struct drm_panel {
+    const struct drm_panel_funcs *funcs;
+    struct mutex follower_lock;
+    bool prepared, enabled;
+    void *backlight;
+};
 struct mipi_dsi_device { int dev; void *ctx; };
 struct ams667uu01 {
     struct drm_panel panel;
     struct mipi_dsi_device *dsi;
     struct regulator_bulk_data *supplies;
+    struct gpio_desc *reset_gpio;
     struct mutex lock;
     bool powered, enabled, stopping, recovering, recovery_requested, esd_armed;
     unsigned long supplies_enabled;
@@ -105,7 +121,7 @@ static struct drm_atomic_commit atomic_state;
     for (i = 0, p = NULL, ps = &(s)->plane; (void)p, i < 1; i++)
 #define for_each_new_connector_in_state(s,c,cs,i) \
     for (i = 0, c = NULL, cs = &(s)->connector; (void)c, i < 1; i++)
-static int init_error, off_error, reset_count, brightness_error;
+static int init_error, off_error, reset_count, brightness_error, on_calls;
 static unsigned int recover_queued, arm_queued, last_delay, notifications, commits;
 static int gpio_value = 1, modeset_error, deadlocks;
 static bool kms_locked;
@@ -132,9 +148,12 @@ static struct ams667uu01 *to_ams667uu01(struct drm_panel *p) {
     return container_of(p, struct ams667uu01, panel);
 }
 static void usleep_range(int a, int b) { }
-static void ams667uu01_assert_reset(struct ams667uu01 *c) { reset_count++; }
-static void ams667uu01_hw_reset(struct ams667uu01 *c) { }
-static int ams667uu01_on(struct ams667uu01 *c, u16 b) { return init_error; }
+static void gpiod_set_value_cansleep(struct gpio_desc *g, int value) {
+    assert(g); g->value = value; reset_count += value;
+}
+static int ams667uu01_on(struct ams667uu01 *c, u16 b) {
+    assert(!c->reset_gpio->value); on_calls++; return init_error;
+}
 static int ams667uu01_off(struct ams667uu01 *c) { return off_error; }
 static int ams667uu01_write_brightness(struct ams667uu01 *c, u16 b) {
     return brightness_error;
@@ -196,9 +215,104 @@ static int drm_atomic_commit(struct drm_atomic_commit *s) {
 }
 '''
 
+PANEL_CORE = r'''
+/* No followers or backlight: execute the real DRM lifecycle wrappers. */
+#define dev_info(...) ((void)0)
+#define DRM_DEV_INFO(...) ((void)0)
+#define list_for_each_entry(pos, head, member) for (pos = NULL; pos; pos = NULL)
+struct drm_panel_follower;
+struct drm_panel_follower_funcs {
+    int (*panel_prepared)(struct drm_panel_follower *);
+    int (*panel_unpreparing)(struct drm_panel_follower *);
+    int (*panel_enabled)(struct drm_panel_follower *);
+    int (*panel_disabling)(struct drm_panel_follower *);
+};
+struct drm_panel_follower { const struct drm_panel_follower_funcs *funcs; };
+static int backlight_enable(void *bl) { assert(!bl); return 0; }
+static int backlight_disable(void *bl) { assert(!bl); return 0; }
+static int prepare_result, enable_result;
+static int observe_prepare(struct drm_panel *p) {
+    return prepare_result = ams667uu01_prepare(p);
+}
+static int observe_enable(struct drm_panel *p) {
+    return enable_result = ams667uu01_enable(p);
+}
+static const struct drm_panel_funcs panel_funcs = {
+    .prepare = observe_prepare, .enable = observe_enable,
+    .disable = ams667uu01_disable, .unprepare = ams667uu01_unprepare,
+};
+'''
+
+PANEL_LIFECYCLE_TEST = r'''
+int main(void) {
+    struct regulator rails[2] = {0};
+    struct regulator_bulk_data supplies[2] = {{&rails[0], "vddio"}, {&rails[1], "vci"}};
+    struct gpio_desc reset = {1};
+    struct mipi_dsi_device dsi = {0};
+    struct ams667uu01 ctx = {.panel = {.funcs = &panel_funcs}, .dsi = &dsi,
+                            .supplies = supplies, .reset_gpio = &reset};
+    struct backlight_device bl = {&dsi, 1200};
+    int rail = FAULT_RAIL;
+    current = &ctx; dsi.ctx = &ctx;
+
+    drm_panel_prepare(&ctx.panel); drm_panel_enable(&ctx.panel);
+    assert(ctx.panel.prepared && ctx.panel.enabled && ctx.powered && ctx.enabled);
+    assert(!reset.value && !ctx.last_error && on_calls == 1);
+    /* Repeated prepare/enable must keep the normal path at one init/reference. */
+    drm_panel_prepare(&ctx.panel); drm_panel_enable(&ctx.panel);
+    assert(on_calls == 1 && rails[0].enables == 1 && rails[1].enables == 1);
+
+    if (rail >= 0) {
+        if (PERSISTENT) rails[rail].fail_disable = 1;
+        else rails[rail].fail_disable_once = 1;
+    }
+    drm_panel_disable(&ctx.panel); drm_panel_unprepare(&ctx.panel);
+    assert(!ctx.panel.prepared && !ctx.panel.enabled);
+    assert(!ctx.powered && !ctx.enabled && reset.value);
+    if (rail >= 0) {
+        unsigned long held = rail == 0 ? BIT(0) : BIT(0) | BIT(1);
+        assert(panel_errors == 1 && ctx.last_error == -EIO);
+        assert(ams667uu01_bl_update(&bl) == -EIO);
+        assert(ctx.supplies_enabled == held);
+        assert(rails[0].refs == 1 && rails[1].refs == (rail == 1));
+        for (int attempt = 0; PERSISTENT && attempt < 3; attempt++) {
+            int errors = panel_errors;
+            drm_panel_prepare(&ctx.panel); drm_panel_enable(&ctx.panel);
+            assert(prepare_result == -EIO && enable_result == -ENODEV);
+            assert(!ctx.panel.prepared && !ctx.panel.enabled);
+            assert(!ctx.powered && !ctx.enabled && reset.value);
+            assert(ctx.last_error == -EIO && panel_errors == errors + 1);
+            assert(ams667uu01_bl_update(&bl) == -EIO);
+            assert(ctx.supplies_enabled == held && on_calls == 1);
+            assert(rails[0].enables == 1 && rails[1].enables == 1);
+            assert(rails[0].refs == 1 && rails[1].refs == (rail == 1));
+        }
+        rails[rail].fail_disable = 0;
+        /* Exactly the next prepare/enable retries release before reinitializing. */
+        drm_panel_prepare(&ctx.panel); drm_panel_enable(&ctx.panel);
+        assert(!prepare_result && !enable_result && on_calls == 2);
+        assert(ctx.panel.prepared && ctx.panel.enabled && ctx.powered && ctx.enabled);
+        assert(!ctx.last_error && !reset.value);
+        assert(ctx.supplies_enabled == (BIT(0) | BIT(1)));
+        assert(rails[0].refs == 1 && rails[1].refs == 1);
+        assert(rails[0].enables == 2 && rails[1].enables == 2);
+        drm_panel_disable(&ctx.panel); drm_panel_unprepare(&ctx.panel);
+    } else {
+        assert(!panel_errors && !ctx.last_error && on_calls == 1);
+    }
+    assert(!ctx.supplies_enabled && !rails[0].refs && !rails[1].refs);
+    assert(!ctx.panel.prepared && !ctx.panel.enabled && reset.value);
+    if (rail < 0) puts("panel lifecycle: normal on_calls=1, balanced references");
+    else printf("panel lifecycle: %s %s failure, next-cycle init restored, no reference leak\n",
+                supplies[rail].supply, PERSISTENT ? "persistent" : "one-shot");
+    return 0;
+}
+'''
+
 PANEL_TEST = r'''
 int main(void) {
     struct regulator rails[2] = {0};
+    struct gpio_desc reset = {1};
     struct regulator_bulk_data supplies[2] = {{&rails[0], "vddio"}, {&rails[1], "vci"}};
     struct drm_crtc_state crtc_state = {.active = true};
     struct drm_crtc crtc = {&crtc_state};
@@ -207,7 +321,7 @@ int main(void) {
     struct drm_connector conn = {&conn_state, &dev, 0};
     struct mipi_dsi_device dsi = {0};
     struct ams667uu01 ctx = {.dsi = &dsi, .supplies = supplies,
-                            .connector = &conn, .esd_gpio = &ctx};
+                            .connector = &conn, .esd_gpio = &ctx, .reset_gpio = &reset};
     struct backlight_device bl = {&dsi, 1200};
     current = &ctx; dsi.ctx = &ctx;
 
@@ -231,14 +345,16 @@ int main(void) {
 
     /* A failed upper rail must leave the remaining shutdown order intact. */
     rails[1].fail_disable = 1;
-    assert(ams667uu01_unprepare(&ctx.panel) == -EIO);
+    assert(!ams667uu01_unprepare(&ctx.panel));
+    assert(ctx.last_error == -EIO && reset.value && !ctx.powered);
     assert(ctx.supplies_enabled == (BIT(0) | BIT(1)));
     assert(rails[0].refs == 1 && rails[1].refs == 1);
     rails[1].fail_disable = 0;
 
     /* Per-rail shutdown survives partial failure and retries the held rail. */
     rails[0].fail_disable = 1;
-    assert(ams667uu01_unprepare(&ctx.panel) == -EIO);
+    assert(!ams667uu01_unprepare(&ctx.panel));
+    assert(ctx.last_error == -EIO && reset.value && !ctx.powered);
     assert(ctx.supplies_enabled == BIT(0));
     assert(rails[0].refs == 1 && rails[1].refs == 0 && !ctx.powered);
     rails[0].fail_disable = 0;
@@ -468,7 +584,8 @@ class CoreFixes(unittest.TestCase):
 
     def test_panel_faults(self):
         path = "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c"
-        names = ["ams667uu01_disable_supplies", "ams667uu01_power_on",
+        names = ["ams667uu01_assert_reset", "ams667uu01_hw_reset",
+                 "ams667uu01_disable_supplies", "ams667uu01_power_on",
                  "ams667uu01_power_off", "ams667uu01_esd_disarm",
                  "ams667uu01_esd_active", "ams667uu01_prepare",
                  "ams667uu01_enable", "ams667uu01_disable", "ams667uu01_unprepare",
@@ -477,6 +594,23 @@ class CoreFixes(unittest.TestCase):
                          + PANEL_COMMIT + function(path, "ams667uu01_esd_commit")
                          + function(path, "ams667uu01_esd_recover")
                          + PANEL_TEST)
+
+    def test_panel_lifecycle(self):
+        path = "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c"
+        names = ["ams667uu01_assert_reset", "ams667uu01_hw_reset",
+                 "ams667uu01_disable_supplies", "ams667uu01_power_on",
+                 "ams667uu01_power_off", "ams667uu01_esd_disarm",
+                 "ams667uu01_esd_active", "ams667uu01_prepare",
+                 "ams667uu01_enable", "ams667uu01_disable", "ams667uu01_unprepare",
+                 "ams667uu01_bl_update"]
+        source = PANEL + "\n".join(function(path, n) for n in names) + PANEL_COMMIT
+        source += PANEL_CORE + "\n".join(
+            function("drivers/gpu/drm/drm_panel.c", "drm_panel_" + n, linkage="void ")
+            for n in ("prepare", "enable", "disable", "unprepare"))
+        for rail, persistent in ((-1, 0), (0, 0), (1, 0), (0, 1), (1, 1)):
+            with self.subTest(rail=rail, persistent=persistent):
+                defines = f"\n#define FAULT_RAIL {rail}\n#define PERSISTENT {persistent}\n"
+                self.compile_run(source + defines + PANEL_LIFECYCLE_TEST)
 
     def test_raw_baudrate_status_and_speed(self):
         path = "drivers/bluetooth/hci_qca.c"
