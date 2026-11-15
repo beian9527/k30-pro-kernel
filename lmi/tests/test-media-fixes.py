@@ -204,7 +204,7 @@ struct drm_modeset_acquire_ctx { int unused; };
 struct ams667uu01 {
     struct drm_panel panel; struct mipi_dsi_device *dsi;
     struct regulator_bulk_data *supplies; struct mutex lock;
-    bool powered, enabled, stopping, recovering, recovery_requested, monitoring;
+    bool powered, enabled, stopping, recovering, recovery_requested, monitoring, display_requested;
     unsigned long supplies_enabled; int last_error; u16 brightness;
     struct drm_connector *connector; void *esd_gpio; int esd_irq;
     bool esd_armed; unsigned int esd_recoveries, esd_arm_retries;
@@ -299,7 +299,7 @@ int main(void)
     struct ams667uu01 ctx = {
         .dsi = &dsi, .supplies = supplies, .powered = true, .enabled = true,
         .brightness = 100, .supplies_enabled = 3, .connector = &connector,
-        .esd_gpio = (void *)1, .esd_armed = true, .monitoring = true,
+        .esd_gpio = (void *)1, .esd_armed = true, .monitoring = true, .display_requested = true,
         .lock = { PTHREAD_MUTEX_INITIALIZER },
     };
     struct backlight_device bl = { &dsi, 200 }; pthread_t recover;

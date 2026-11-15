@@ -99,7 +99,7 @@ struct ams667uu01 {
     struct regulator_bulk_data *supplies;
     struct gpio_desc *reset_gpio;
     struct mutex lock;
-    bool powered, enabled, stopping, recovering, recovery_requested, esd_armed, monitoring;
+    bool powered, enabled, stopping, recovering, recovery_requested, esd_armed, monitoring, display_requested;
     unsigned long supplies_enabled;
     int last_error, esd_irq;
     void *esd_gpio;
@@ -284,7 +284,7 @@ int main(void) {
             assert(prepare_result == -EIO && enable_result == -ENODEV);
             assert(!ctx.panel.prepared && !ctx.panel.enabled);
             assert(!ctx.powered && !ctx.enabled && reset.value);
-            assert(ctx.last_error == -EIO && panel_errors == errors + 1);
+            assert(ctx.last_error == -EIO && panel_errors == errors + 2);
             assert(ams667uu01_bl_update(&bl) == -EIO);
             assert(ctx.supplies_enabled == held && on_calls == 1);
             assert(rails[0].enables == 1 && rails[1].enables == 1);

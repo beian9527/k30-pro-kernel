@@ -79,6 +79,7 @@ struct ams667uu01 {
 	/* KMS locks precede ctx->lock; lifecycle callbacks never wait on work. */
 	bool recovering;
 	bool recovery_requested;
+	bool display_requested;
 	bool monitoring;
 	struct drm_bridge *bridge;
 	/* Borrowed while attached; HPD disable drains users before KMS teardown. */
@@ -375,7 +376,8 @@ static bool ams667uu01_recovery_cancelled(void *data)
 {
 	struct ams667uu01 *ctx = data;
 
-	return READ_ONCE(ctx->stopping) || !READ_ONCE(ctx->monitoring);
+	return READ_ONCE(ctx->stopping) || !READ_ONCE(ctx->monitoring) ||
+		!READ_ONCE(ctx->display_requested);
 }
 
 /* Force a complete modeset and resend every plane on the affected CRTC. */
@@ -452,7 +454,7 @@ retry:
 
 	/* Never publish recovery ownership before taking the KMS locks. */
 	mutex_lock(&ctx->lock);
-	if (ctx->stopping || !ctx->monitoring ||
+	if (ctx->stopping || !ctx->monitoring || !ctx->display_requested ||
 	    connector != ctx->connector || !connector->state ||
 	    !connector->state->crtc ||
 	    !connector->state->crtc->state->active ||
@@ -504,25 +506,26 @@ retry:
 	if (!ret && (!ctx->powered || !ctx->enabled))
 		ret = -EIO;
 	ctx->last_error = ret;
-	if (ret && !ctx->stopping && ctx->monitoring &&
+	if (ret && !ctx->stopping && ctx->monitoring && ctx->display_requested &&
 	    ctx->esd_recoveries < AMS667UU01_ESD_MAX_RECOVERIES) {
 		mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work,
 				 AMS667UU01_ESD_ARM_RETRY_DELAY <<
 				 (ctx->esd_recoveries - 1));
 	} else {
 		ctx->recovery_requested = false;
-		if (ret) {
+		if (ret && ret != -ECANCELED) {
 			dev_err(&ctx->dsi->dev,
 				"ESD recovery stopped after %u attempts: %d%s\n",
 				ctx->esd_recoveries, ret,
-				ctx->stopping ? " (stopping)" : " (budget exhausted)");
-		} else {
+				ctx->stopping || !ctx->monitoring || !ctx->display_requested ?
+				" (cancelled)" : " (budget exhausted)");
+		} else if (!ret) {
 			ctx->esd_arm_retries = 0;
 			ams667uu01_esd_schedule_arm(ctx);
 		}
 	}
 	/* Panel callbacks cannot propagate errors through an atomic commit. */
-	if (ret) {
+	if (ret && !ctx->stopping && ctx->monitoring && ctx->display_requested) {
 		/* The connection mutex is already held by acquire_ctx. */
 		connector->state->link_status = DRM_MODE_LINK_STATUS_BAD;
 		notify = true;
@@ -565,11 +568,10 @@ static void ams667uu01_monitor_stop(struct ams667uu01 *ctx)
 	ams667uu01_esd_disarm(ctx);
 	mutex_unlock(&ctx->lock);
 
-	if (ctx->esd_gpio) {
+	if (ctx->esd_gpio)
 		synchronize_irq(ctx->esd_irq);
-		cancel_delayed_work_sync(&ctx->esd_recover_work);
-		cancel_delayed_work_sync(&ctx->esd_arm_work);
-	}
+	cancel_delayed_work_sync(&ctx->esd_recover_work);
+	cancel_delayed_work_sync(&ctx->esd_arm_work);
 }
 
 /* Stop every queueing source before releasing panel resources. */
@@ -580,6 +582,7 @@ static void ams667uu01_stop(void *data)
 	mutex_lock(&ctx->lock);
 	ctx->stopping = true;
 	ctx->enabled = false;
+	ctx->display_requested = false;
 	mutex_unlock(&ctx->lock);
 	ams667uu01_monitor_stop(ctx);
 
@@ -603,6 +606,9 @@ static int ams667uu01_prepare(struct drm_panel *panel)
 	if (ctx->stopping) {
 		ret = -ENODEV;
 	} else if (!ctx->powered) {
+		ctx->display_requested = true;
+		if (!ctx->recovering)
+			ctx->esd_recoveries = 0;
 		/*
 		 * ams667uu01_on() restores the cached level, so keep whatever
 		 * the backlight core last asked for instead of forcing a level
@@ -618,6 +624,12 @@ static int ams667uu01_prepare(struct drm_panel *panel)
 				ctx->esd_recoveries = 0;
 				ctx->recovery_requested = false;
 			}
+		} else if (!ctx->recovering) {
+			ctx->recovery_requested = true;
+			dev_err(&ctx->dsi->dev, "prepare failed, requesting recovery: %d\n", ret);
+			if (ctx->monitoring)
+				mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work,
+						 AMS667UU01_ESD_ARM_RETRY_DELAY);
 		}
 	}
 	mutex_unlock(&ctx->lock);
@@ -648,8 +660,10 @@ static int ams667uu01_disable(struct drm_panel *panel)
 
 	mutex_lock(&ctx->lock);
 	ctx->enabled = false;
-	if (!ctx->recovering)
+	if (!ctx->recovering) {
 		ctx->recovery_requested = false;
+		ctx->display_requested = false;
+	}
 	ctx->esd_arm_retries = 0;
 	ams667uu01_esd_disarm(ctx);
 	mutex_unlock(&ctx->lock);
@@ -664,8 +678,10 @@ static int ams667uu01_unprepare(struct drm_panel *panel)
 
 	mutex_lock(&ctx->lock);
 	ctx->enabled = false;
-	if (!ctx->recovering)
+	if (!ctx->recovering) {
 		ctx->recovery_requested = false;
+		ctx->display_requested = false;
+	}
 	ctx->esd_arm_retries = 0;
 	ams667uu01_esd_disarm(ctx);
 	ret = ams667uu01_power_off(ctx);
@@ -789,6 +805,8 @@ static void ams667uu01_bridge_hpd_enable(struct drm_bridge *bridge)
 
 	mutex_lock(&ctx->lock);
 	ctx->monitoring = !ctx->stopping;
+	if (ctx->monitoring && ctx->display_requested && ctx->recovery_requested)
+		mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work, 0);
 	ams667uu01_esd_schedule_arm(ctx);
 	mutex_unlock(&ctx->lock);
 }
@@ -819,8 +837,15 @@ static bool ams667uu01_bridge_self_refresh(struct drm_bridge *bridge,
 static void ams667uu01_bridge_pre_enable(struct drm_bridge *bridge,
 				       struct drm_atomic_commit *state)
 {
-	if (!ams667uu01_bridge_self_refresh(bridge, state, true))
-		drm_panel_prepare(&bridge_to_ams667uu01(bridge)->panel);
+	struct ams667uu01 *ctx = bridge_to_ams667uu01(bridge);
+
+	if (ams667uu01_bridge_self_refresh(bridge, state, true))
+		return;
+
+	mutex_lock(&ctx->lock);
+	ctx->connector = drm_atomic_get_new_connector_for_encoder(state, bridge->encoder);
+	mutex_unlock(&ctx->lock);
+	drm_panel_prepare(&ctx->panel);
 }
 
 static void ams667uu01_bridge_enable(struct drm_bridge *bridge,
@@ -833,8 +858,19 @@ static void ams667uu01_bridge_enable(struct drm_bridge *bridge,
 static void ams667uu01_bridge_disable(struct drm_bridge *bridge,
 				    struct drm_atomic_commit *state)
 {
-	if (!ams667uu01_bridge_self_refresh(bridge, state, false))
-		drm_panel_disable(&bridge_to_ams667uu01(bridge)->panel);
+	struct ams667uu01 *ctx = bridge_to_ams667uu01(bridge);
+
+	if (ams667uu01_bridge_self_refresh(bridge, state, false))
+		return;
+
+	/* The panel core skips disable/unprepare after a failed prepare. */
+	mutex_lock(&ctx->lock);
+	if (!ctx->recovering) {
+		ctx->display_requested = false;
+		ctx->recovery_requested = false;
+	}
+	mutex_unlock(&ctx->lock);
+	drm_panel_disable(&ctx->panel);
 }
 
 static void ams667uu01_bridge_post_disable(struct drm_bridge *bridge,
@@ -947,10 +983,10 @@ static int ams667uu01_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, PTR_ERR(ctx->esd_gpio),
 				     "failed to get ESD GPIO\n");
 
-	if (ctx->esd_gpio) {
-		INIT_DELAYED_WORK(&ctx->esd_recover_work, ams667uu01_esd_recover);
-		INIT_DELAYED_WORK(&ctx->esd_arm_work, ams667uu01_esd_arm_work);
+	INIT_DELAYED_WORK(&ctx->esd_recover_work, ams667uu01_esd_recover);
+	INIT_DELAYED_WORK(&ctx->esd_arm_work, ams667uu01_esd_arm_work);
 
+	if (ctx->esd_gpio) {
 		ctx->esd_irq = gpiod_to_irq(ctx->esd_gpio);
 		if (ctx->esd_irq < 0)
 			return dev_err_probe(dev, ctx->esd_irq,

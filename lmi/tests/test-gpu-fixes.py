@@ -106,7 +106,7 @@ int main(void) {
     struct drm_device dev = {0}; struct drm_crtc_state cs = {.active = true};
     struct drm_crtc crtc = {&cs}; struct drm_connector_state ns = {&crtc, 0};
     struct drm_connector conn = {&ns, &dev, 0}; struct mipi_dsi_device dsi = {0};
-    struct ams667uu01 c = {.connector = &conn, .monitoring = true, .dsi = &dsi,
+    struct ams667uu01 c = {.connector = &conn, .monitoring = true, .display_requested = true, .dsi = &dsi,
         .powered = true, .enabled = true, .esd_gpio = &c, .esd_armed = true,
         .lock = {.native = PTHREAD_MUTEX_INITIALIZER}};
     struct drm_bridge bridge = {&c}; pthread_t teardown;
@@ -347,6 +347,86 @@ int main(void) {
 }
 """
         run_c(shim + functions + main)
+
+
+    def test_ordinary_prepare_failure(self):
+        names = ['ams667uu01_assert_reset', 'ams667uu01_hw_reset',
+                 'ams667uu01_disable_supplies', 'ams667uu01_power_on',
+                 'ams667uu01_power_off', 'ams667uu01_esd_disarm',
+                 'ams667uu01_esd_active', 'ams667uu01_prepare',
+                 'ams667uu01_enable', 'ams667uu01_disable', 'ams667uu01_unprepare',
+                 'ams667uu01_bl_update']
+        funcs = '\n'.join(function(PANEL,n) for n in names)
+        funcs += core.PANEL_COMMIT[:core.PANEL_COMMIT.index('static int drm_atomic_commit(')]
+        funcs += core.PANEL_CORE
+        funcs += '\n'.join(function('drivers/gpu/drm/drm_panel.c', 'drm_panel_'+n, linkage='void ')
+                           for n in ('prepare','enable','disable','unprepare'))
+        funcs += r"""
+struct drm_bridge { struct ams667uu01 *ctx; int encoder; };
+static struct drm_connector *new_connector;
+static struct drm_connector *drm_atomic_get_new_connector_for_encoder(struct drm_atomic_commit *s, int e) { return new_connector; }
+static struct ams667uu01 *bridge_to_ams667uu01(struct drm_bridge *b) { return b->ctx; }
+static bool ams667uu01_bridge_self_refresh(struct drm_bridge *b, struct drm_atomic_commit *s, bool e) { return false; }
+static int drm_atomic_commit(struct drm_atomic_commit *s) {
+    assert(kms_locked && current->recovering && !current->lock.held); commits++;
+    if (modeset_error) return modeset_error;
+    drm_panel_disable(&current->panel); drm_panel_unprepare(&current->panel);
+    drm_panel_prepare(&current->panel); drm_panel_enable(&current->panel);
+    return 0;
+}
+"""
+        funcs += '\n'.join(function(PANEL,n) for n in (
+            'ams667uu01_recovery_cancelled','ams667uu01_esd_commit','ams667uu01_esd_recover',
+            'ams667uu01_bridge_disable','ams667uu01_bridge_hpd_enable','ams667uu01_bridge_pre_enable'))
+        main = r"""
+int main(void) {
+    struct regulator rails[2]={0}; struct gpio_desc reset={1};
+    struct regulator_bulk_data supplies[2]={{&rails[0],"io"},{&rails[1],"ci"}};
+    struct drm_device d={0}; struct drm_crtc_state cs={.active=true}; struct drm_crtc crtc={&cs};
+    struct drm_connector_state ns={&crtc,0}; struct drm_connector conn={&ns,&d,0};
+    struct mipi_dsi_device dsi={0};
+    struct ams667uu01 c={.panel={.funcs=&panel_funcs}, .supplies=supplies,
+        .reset_gpio=&reset,.dsi=&dsi,.monitoring=true};
+    struct drm_bridge bridge={.ctx=&c}; current=&c; dsi.ctx=&c; new_connector=&conn;
+    // No ESD GPIO: ordinary DSI prepare failure still has a recovery path.
+    init_error=-EIO; ams667uu01_bridge_pre_enable(&bridge,NULL); drm_panel_enable(&c.panel);
+    assert(c.connector==&conn);
+    assert(prepare_result==-EIO && !c.panel.prepared && !c.powered && !c.enabled);
+    assert(c.display_requested && c.recovery_requested && recover_queued==1 && !c.esd_recoveries);
+    init_error=0; ams667uu01_esd_recover(&c.esd_recover_work.work);
+    assert(c.panel.prepared && c.panel.enabled && c.powered && c.enabled && !c.last_error);
+    assert(!c.recovery_requested && on_calls==2 && commits==1);
+    drm_panel_disable(&c.panel); drm_panel_unprepare(&c.panel);
+    // Persistent errors stop after three attempts without successful prepare.
+    init_error=-EIO; drm_panel_prepare(&c.panel); drm_panel_enable(&c.panel);
+    commits=recover_queued=0;
+    for(unsigned i=1;i<=3;i++) {
+        ams667uu01_esd_recover(&c.esd_recover_work.work);
+        assert(c.esd_recoveries==i && commits==i && !c.powered && !c.enabled);
+        assert(c.recovery_requested==(i<3));
+    }
+    int before=on_calls; ams667uu01_esd_recover(&c.esd_recover_work.work);
+    assert(on_calls==before && c.last_error==-EIO && ns.link_status==DRM_MODE_LINK_STATUS_BAD);
+    // Panel core skips callbacks after prepare failed; bridge disable must cancel.
+    drm_panel_prepare(&c.panel); assert(c.recovery_requested && !c.panel.enabled);
+    ams667uu01_bridge_disable(&bridge,NULL);
+    assert(!c.recovery_requested && !c.display_requested);
+    init_error=0; before=on_calls; ams667uu01_esd_recover(&c.esd_recover_work.work);
+    assert(on_calls==before && !c.powered);
+    // A queued request also obeys the actual CRTC DPMS state.
+    init_error=-EIO; drm_panel_prepare(&c.panel); cs.active=false; before=on_calls;
+    init_error=0; ams667uu01_esd_recover(&c.esd_recover_work.work); assert(on_calls==before);
+    cs.active=true; ams667uu01_bridge_disable(&bridge,NULL);
+    // Prepare can fail while monitoring is suspended; enable picks it up once.
+    c.monitoring=false; init_error=-EIO; recover_queued=0; drm_panel_prepare(&c.panel);
+    assert(c.recovery_requested && !recover_queued);
+    ams667uu01_bridge_hpd_enable(&bridge); assert(recover_queued==1);
+    init_error=0; ams667uu01_esd_recover(&c.esd_recover_work.work);
+    assert(c.powered && c.enabled && !c.last_error);
+    puts("P2-4: real panel-core failed prepare, transient recovery, 3-attempt stop, blank/DPMS cancellation and monitor resume PASS");
+}
+"""
+        run_c(core.COMMON + core.PANEL + funcs + main)
 
 
 if __name__ == "__main__":
