@@ -386,7 +386,7 @@ struct pkt_router_svc { struct device *dev; struct apr_device *adev; };
 struct list_head { int unused; };
 struct apr_rx_buf { struct list_head node; int len; uint8_t buf[]; };
 struct packet_router { struct device *dev; int svcs_lock, svcs_idr, rx_lock,
-                      rx_list, rx_work; void *rxwq; };
+                      rx_list, rx_work, svcs_srcu; void *rxwq; bool stopping; };
 struct rpmsg_device { struct device dev; };
 static struct pkt_router_svc service;
 static unsigned int deliveries, allocations, queued;
@@ -398,6 +398,9 @@ static void *expected_payload;
 #define dev_err(...) ((void)0)
 #define svc_to_apr_device(s) ((s)->adev)
 #define to_apr_driver(d) ((struct apr_driver *)(d))
+#define kfree(p) free(p)
+static int srcu_read_lock(int *s) { return 0; }
+static void srcu_read_unlock(int *s, int idx) { }
 static void *dev_get_drvdata(struct device *d) { return d->data; }
 static void *idr_find(int *idr, unsigned int id) { return &service; }
 static void *allocate(size_t n) { allocations++; return calloc(1, n); }
