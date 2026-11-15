@@ -543,6 +543,57 @@ int main(void)
     run_c("AFE unsupported status success exemption", shim + mutant + main, negative=True)
 
 
+def afe_mi2s_startup_errors():
+    source = (ROOT / "sound/soc/qcom/sm8250.c").read_text()
+    real = function(source, "sm8250_snd_startup")
+    ports = ["PRIMARY_MI2S_RX", "SECONDARY_MI2S_RX", "TERTIARY_MI2S_RX",
+             "QUINARY_MI2S_RX", "LPI_MI2S_RX_0", "LPI_MI2S_TX_3"]
+    clocks = ["PRI", "SEC", "TER", "QUI", "INT0", "INT3"]
+    defines = "\n".join(f"#define {name} {i + 1}" for i, name in enumerate(ports))
+    defines += "\n" + "\n".join(f"#define Q6AFE_LPASS_CLK_ID_{name}_MI2S_IBIT {i + 20}" for i, name in enumerate(clocks))
+    shim = COMMON + r'''
+#define SND_SOC_DAIFMT_BP_FP 1
+#define SND_SOC_DAIFMT_BC_FC 2
+#define SND_SOC_DAIFMT_NB_NF 4
+#define SND_SOC_DAIFMT_I2S 8
+#define SNDRV_PCM_STREAM_PLAYBACK 0
+#define SNDRV_PCM_STREAM_CAPTURE 1
+#define MI2S_BCLK_RATE 1536000
+struct snd_soc_dai { int id; };
+struct snd_soc_pcm_runtime { struct snd_soc_dai *cpu, *codec; };
+struct snd_pcm_substream { struct snd_soc_pcm_runtime *rtd; };
+#define snd_soc_substream_to_rtd(s) ((s)->rtd)
+#define snd_soc_rtd_to_cpu(r, i) ((r)->cpu)
+#define snd_soc_rtd_to_codec(r, i) ((r)->codec)
+static int error, formats, sdw_calls, clock_calls;
+static int snd_soc_dai_set_sysclk(struct snd_soc_dai *d, int id, int rate, int dir)
+{ clock_calls++; assert(rate == MI2S_BCLK_RATE); return error; }
+static void snd_soc_dai_set_fmt(struct snd_soc_dai *d, unsigned int f) { formats++; }
+static int qcom_snd_sdw_startup(struct snd_pcm_substream *s) { sdw_calls++; return 0; }
+'''
+    main = r'''
+int main(void)
+{
+    struct snd_soc_dai cpu, codec;
+    struct snd_soc_pcm_runtime rtd = { &cpu, &codec };
+    struct snd_pcm_substream sub = { &rtd };
+    int faults[] = { -ETIMEDOUT, -EAGAIN, -ENOMEM, -EINVAL, 0 };
+    for (cpu.id = 1; cpu.id <= 6; cpu.id++) {
+        for (unsigned int n = 0; n < ARRAY_SIZE(faults); n++) {
+            error = faults[n]; formats = sdw_calls = clock_calls = 0;
+            assert(sm8250_snd_startup(&sub) == error);
+            assert(clock_calls == 1 && formats == (error ? 0 : 2) && sdw_calls == !error);
+        }
+    }
+    return 0;
+}
+'''
+    run_c("SM8250 six MI2S startups propagate CLOCK_SET timeout/DSP/transport errors", shim + defines + real + main)
+    mutant = real.replace("\t\tif (ret)\n\t\t\treturn ret;", "\t\t(void)ret;")
+    assert mutant != real
+    run_c("SM8250 original startup swallows CLOCK_SET failure", shim + defines + mutant + main, negative=True)
+
+
 def afe_service_readiness():
     core_source = (ROOT / "sound/soc/qcom/qdsp6/q6core.c").read_text()
     afe_source = (ROOT / "sound/soc/qcom/qdsp6/q6afe.c").read_text()
@@ -2275,6 +2326,7 @@ if __name__ == "__main__":
     gpu_regulators()
     panel_recovery()
     afe_clock_errors()
+    afe_mi2s_startup_errors()
     apr_receive_boundaries()
     core_parts = afe_service_readiness()
     core_version_diagnostics(core_parts)

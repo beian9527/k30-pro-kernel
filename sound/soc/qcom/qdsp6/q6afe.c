@@ -1564,6 +1564,9 @@ int q6afe_port_set_sysclk(struct q6afe_port *port, int clk_id,
 		break;
 	}
 
+	if (ret)
+		dev_err(port->afe->dev, "AFE port 0x%x clock 0x%x rate %u failed: %d\n",
+			port->id, clk_id, freq, ret);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6afe_port_set_sysclk);
