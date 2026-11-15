@@ -393,6 +393,7 @@ struct q6afe_late_vote {
 	u32 hw_block_id;
 	u32 client_handle;
 	bool attempted;
+	unsigned int retry_ms;
 };
 
 struct q6afe {
@@ -415,7 +416,7 @@ struct q6afe {
 	spinlock_t port_list_lock;
 	/* Owned by this service generation; protected by response_lock. */
 	struct list_head late_votes;
-	struct work_struct vote_work;
+	struct delayed_work vote_work;
 };
 
 /* Serialize callback lookup with teardown of the devm-allocated instance. */
@@ -1044,7 +1045,7 @@ static void q6afe_late_vote_response(struct q6afe *afe, const struct apr_hdr *hd
 		if (hdr->opcode == AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST &&
 		    client_handle) {
 			vote->client_handle = client_handle;
-			schedule_work(&afe->vote_work);
+			mod_delayed_work(system_wq, &afe->vote_work, 0);
 		} else if (hdr->opcode == APR_BASIC_RSP_RESULT &&
 			   opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST && status) {
 			list_del(&vote->node);
@@ -1156,7 +1157,7 @@ EXPORT_SYMBOL_GPL(q6afe_get_port_id);
 
 static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 			    struct q6afe_port *port, uint32_t rsp_opcode,
-			    uint32_t *client_handle)
+			    uint32_t *client_handle, bool *sent)
 {
 	struct q6afe_late_vote *vote = NULL;
 	wait_queue_head_t *wait;
@@ -1164,6 +1165,9 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	unsigned long flags;
 	int ret;
 	u32 status = 0;
+
+	if (sent)
+		*sent = false;
 
 	/* Reserve bookkeeping before the DSP can acquire a resource. */
 	if (client_handle) {
@@ -1213,6 +1217,9 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 		dev_err(afe->dev, "packet not transmitted (%d)\n", ret);
 		goto out;
 	}
+
+	if (sent)
+		*sent = true;
 
 	ret = wait_event_timeout(*wait, READ_ONCE(afe->completed) ||
 				 READ_ONCE(afe->stopping),
@@ -1294,7 +1301,7 @@ static int q6afe_set_param(struct q6afe *afe, struct q6afe_port *port,
 	pdata->param_id = param_id;
 	pdata->param_size = psize;
 
-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_SVC_CMD_SET_PARAM, NULL);
+	ret = afe_apr_send_pkt(afe, pkt, port, AFE_SVC_CMD_SET_PARAM, NULL, NULL);
 	if (ret) {
 		if (param_id == AFE_PARAM_ID_CLOCK_SET)
 			dev_dbg(afe->dev, "AFE set params failed %d\n", ret);
@@ -1350,7 +1357,7 @@ static int q6afe_port_set_param_v2(struct q6afe_port *port, void *data,
 	pdata->param_id = param_id;
 	pdata->param_size = psize;
 
-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_SET_PARAM_V2, NULL);
+	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_SET_PARAM_V2, NULL, NULL);
 	if (ret)
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 		       port_id, ret);
@@ -1500,7 +1507,7 @@ int q6afe_port_stop(struct q6afe_port *port)
 	stop->port_id = port_id;
 	stop->reserved = 0;
 
-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_STOP, NULL);
+	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_STOP, NULL, NULL);
 	if (ret)
 		dev_err(afe->dev, "AFE close failed %d\n", ret);
 
@@ -1902,7 +1909,7 @@ int q6afe_port_start(struct q6afe_port *port)
 
 	start->port_id = port_id;
 
-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_START, NULL);
+	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_START, NULL, NULL);
 	if (ret)
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
@@ -2039,14 +2046,18 @@ void q6afe_port_put(struct q6afe_port *port)
 }
 EXPORT_SYMBOL_GPL(q6afe_port_put);
 
-static int q6afe_unvote(struct q6afe *afe, u32 hw_block_id, u32 client_handle)
+static int q6afe_unvote(struct q6afe *afe, u32 hw_block_id, u32 client_handle,
+			 bool *sent)
 {
 	struct afe_cmd_remote_lpass_core_hw_devote_request *vote_cfg;
 	struct apr_pkt *pkt;
 	int ret = 0;
 	int pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
 
-	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
+	void *p __free(kfree) = NULL;
+
+	*sent = false;
+	p = kzalloc(pkt_size, GFP_KERNEL);
 	if (!p)
 		return -ENOMEM;
 
@@ -2064,7 +2075,7 @@ static int q6afe_unvote(struct q6afe *afe, u32 hw_block_id, u32 client_handle)
 	vote_cfg->client_handle = client_handle;
 
 	ret = afe_apr_send_pkt(afe, pkt, NULL,
-			       AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST, NULL);
+			       AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST, NULL, sent);
 	if (ret)
 		dev_err(afe->dev, "AFE failed to unvote (%d)\n", hw_block_id);
 
@@ -2074,15 +2085,19 @@ static int q6afe_unvote(struct q6afe *afe, u32 hw_block_id, u32 client_handle)
 int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 			       uint32_t client_handle)
 {
-	return q6afe_unvote(dev_get_drvdata(dev->parent), hw_block_id, client_handle);
+	bool sent;
+
+	return q6afe_unvote(dev_get_drvdata(dev->parent), hw_block_id,
+			    client_handle, &sent);
 }
 EXPORT_SYMBOL(q6afe_unvote_lpass_core_hw);
 
 static void q6afe_reclaim_votes(struct work_struct *work)
 {
-	struct q6afe *afe = container_of(work, struct q6afe, vote_work);
+	struct q6afe *afe = container_of(to_delayed_work(work), struct q6afe, vote_work);
 	struct q6afe_late_vote *vote, *pending;
 	unsigned long flags;
+	bool sent;
 	int ret;
 
 	for (;;) {
@@ -2101,9 +2116,21 @@ static void q6afe_reclaim_votes(struct work_struct *work)
 		if (!pending)
 			return;
 
-		ret = q6afe_unvote(afe, pending->hw_block_id, pending->client_handle);
+		ret = q6afe_unvote(afe, pending->hw_block_id,
+				   pending->client_handle, &sent);
+		if (ret && !sent && ret != -ENODEV) {
+			spin_lock_irqsave(&afe->response_lock, flags);
+			pending->attempted = false;
+			pending->retry_ms = pending->retry_ms ?
+				min(pending->retry_ms * 2, 1000U) : 100;
+			if (!afe->stopping)
+				mod_delayed_work(system_wq, &afe->vote_work,
+					msecs_to_jiffies(pending->retry_ms));
+			spin_unlock_irqrestore(&afe->response_lock, flags);
+			return;
+		}
 		if (ret) {
-			/* Do not accumulate unknown votes or retry non-idempotent APR. */
+			/* A submitted request must not be blindly repeated. */
 			dev_err(afe->dev, "late vote reclaim failed: %d; DSP restart required\n",
 				ret);
 			continue;
@@ -2149,7 +2176,7 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 
 	ret = afe_apr_send_pkt(afe, pkt, NULL,
 			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST,
-			       client_handle);
+			       client_handle, NULL);
 	if (ret)
 		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
 
@@ -2166,7 +2193,7 @@ static void q6afe_remove(struct apr_device *adev)
 
 	/* Stop child users while APR replies are still deliverable. */
 	of_platform_depopulate(dev);
-	flush_work(&afe->vote_work);
+	flush_delayed_work(&afe->vote_work);
 
 	spin_lock_irqsave(&q6afe_callback_lock, flags);
 	spin_lock(&afe->response_lock);
@@ -2178,7 +2205,7 @@ static void q6afe_remove(struct apr_device *adev)
 	spin_unlock(&afe->response_lock);
 	spin_unlock_irqrestore(&q6afe_callback_lock, flags);
 
-	cancel_work_sync(&afe->vote_work);
+	cancel_delayed_work_sync(&afe->vote_work);
 	/* Drain the last sender before invalidating this generation's votes. */
 	mutex_lock(&afe->lock);
 	list_for_each_entry_safe(vote, tmp, &afe->late_votes, node) {
@@ -2212,7 +2239,7 @@ static int q6afe_probe(struct apr_device *adev)
 	INIT_LIST_HEAD(&afe->port_list);
 	spin_lock_init(&afe->port_list_lock);
 	INIT_LIST_HEAD(&afe->late_votes);
-	INIT_WORK(&afe->vote_work, q6afe_reclaim_votes);
+	INIT_DELAYED_WORK(&afe->vote_work, q6afe_reclaim_votes);
 
 	spin_lock_irqsave(&q6afe_callback_lock, flags);
 	dev_set_drvdata(dev, afe);

@@ -655,7 +655,7 @@ static void mutex_init(struct mutex *lock) { lock->held = false; }
 static void spin_lock_init(spinlock_t *lock) { lock->held = false; }
 static void init_waitqueue_head(int *wait) { *wait = 0; }
 #define INIT_LIST_HEAD(head) (*(head) = 0)
-#define INIT_WORK(work, fn) (*(work) = 0)
+#define INIT_DELAYED_WORK(work, fn) (*(work) = 0)
 static void dev_set_drvdata(struct device *dev, void *data) { dev->data = data; }
 static int of_platform_populate(void *node, void *matches, void *lookup, struct device *dev)
 { populations++; return 0; }
@@ -956,9 +956,15 @@ static void list_del(struct list_head *node)
 static void list_add_tail(struct list_head *node, struct list_head *head)
 { node->prev = head->prev; node->next = head; head->prev->next = node; head->prev = node; }
 struct work_struct { int queued; };
-static bool schedule_work(struct work_struct *w) { w->queued++; return true; }
+struct delayed_work { struct work_struct work; };
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+#define system_wq NULL
+#define min(a,b) ((a) < (b) ? (a) : (b))
+static unsigned int retry_delay;
+static bool mod_delayed_work(void *queue, struct delayed_work *w, unsigned int delay)
+{ w->work.queued++; retry_delay = delay; return true; }
 struct q6afe_late_vote {
-    struct list_head node; u32 token, hw_block_id, client_handle; bool attempted;
+    struct list_head node; u32 token, hw_block_id, client_handle; bool attempted; unsigned int retry_ms;
 };
 static spinlock_t q6afe_callback_lock;
 static u32 q6afe_token = AFE_CLK_TOKEN;
@@ -972,7 +978,7 @@ struct q6afe {
     u32 token, command_opcode, response_opcode;
     bool waiting, completed, stopping;
     struct list_head late_votes;
-    struct work_struct vote_work;
+    struct delayed_work vote_work;
     struct aprv2_ibasic_rsp_result_t result;
     u32 vote_handle;
     wait_queue_head_t wait;
@@ -1011,6 +1017,15 @@ static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
     u32 handle = mode == 6 ? 0 : 0x55aa;
     sends++; assert(afe->lock.held);
     if (mode == 5) return -ENOTCONN;
+    if (pkt->hdr.opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST) {
+        if (mode == 11) return -EAGAIN;
+        if (mode == 12) return 0;
+        basic.status = mode == 13 ? 3 : 0;
+        response.hdr.opcode = APR_BASIC_RSP_RESULT;
+        response.payload = &basic; response.payload_size = sizeof(basic);
+        callback_ret = q6afe_callback(apr, &response);
+        return 0;
+    }
     assert(pkt->hdr.opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
     assert(pkt->hdr.token > AFE_CLK_TOKEN);
     const struct afe_cmd_remote_lpass_core_hw_vote_request *request = (void *)pkt + APR_HDR_SIZE;
@@ -1077,7 +1092,7 @@ int main(void)
     late_response.hdr.opcode = AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
     late_response.payload = &late_handle; late_response.payload_size = sizeof(late_handle);
     assert(!q6afe_callback(&apr, &late_response));
-    assert(late->client_handle == late_handle && afe.vote_work.queued == 1);
+    assert(late->client_handle == late_handle && afe.vote_work.work.queued == 1);
     clear_late_votes(&afe);
     /* All incomplete payload lengths are rejected before dereferencing. */
     struct apr_resp_pkt response = { .hdr.opcode = APR_BASIC_RSP_RESULT };
@@ -1166,6 +1181,41 @@ int main(void)
     assert mutant != callback
     run_c("AFE payload pointer evaluated before length rejection",
           order_shim + structs + mutant + order_main, negative=True)
+    worker = function(source, "q6afe_reclaim_votes")
+    reclaim_main = r'''
+int main(void)
+{
+    struct apr_device apr = {0};
+    struct q6afe afe = { .apr = &apr, .dev = &apr.dev };
+    apr.dev.data = &afe;
+    for (int fault = 10; fault <= 13; fault++) {
+        INIT_LIST_HEAD(&afe.late_votes);
+        struct q6afe_late_vote *pending = calloc(1, sizeof(*pending));
+        pending->hw_block_id = 2; pending->client_handle = 0x77;
+        list_add_tail(&pending->node, &afe.late_votes);
+        mode = fault; allocation_error = fault == 10; sends = retry_delay = 0;
+        q6afe_reclaim_votes(&afe.vote_work.work);
+        assert(!list_empty(&afe.late_votes));
+        if (fault <= 11) {
+            assert(!pending->attempted && retry_delay == 100);
+            q6afe_reclaim_votes(&afe.vote_work.work);
+            assert(!pending->attempted && retry_delay == 200);
+            mode = 0; allocation_error = 0;
+            q6afe_reclaim_votes(&afe.vote_work.work);
+            assert(list_empty(&afe.late_votes));
+        } else {
+            assert(pending->attempted && sends == 1 && !retry_delay);
+            mode = 0;
+            q6afe_reclaim_votes(&afe.vote_work.work);
+            assert(sends == 1); /* Submitted/unknown or rejected: no blind retry. */
+            clear_late_votes(&afe);
+        }
+    }
+    return 0;
+}
+'''
+    run_c("AFE reclaim retries only unsent ENOMEM/EAGAIN with backoff; no duplicate unvote",
+          shim + structs + callback + send + helper + vote + unvote + worker + reclaim_main)
     return shim, structs, callback, helper, vote, unvote
 
 
@@ -1770,14 +1820,14 @@ static void *request_thread(void *data)
         call->ret = q6afe_vote_lpass_core_hw(call->dev, 2, "client", &call->handle);
     else {
         struct apr_pkt pkt = { .hdr.opcode = call->opcode };
-        call->ret = afe_apr_send_pkt(call->afe, &pkt, call->port, call->opcode, NULL);
+        call->ret = afe_apr_send_pkt(call->afe, &pkt, call->port, call->opcode, NULL, NULL);
     }
     return NULL;
 }
 static int run_packet(struct q6afe *afe, struct q6afe_port *port, u32 opcode)
 {
     struct apr_pkt pkt = { .hdr.opcode = opcode };
-    int ret = afe_apr_send_pkt(afe, &pkt, port, opcode, NULL);
+    int ret = afe_apr_send_pkt(afe, &pkt, port, opcode, NULL, NULL);
     assert(!afe->waiting && !afe->active_port);
     return ret;
 }
