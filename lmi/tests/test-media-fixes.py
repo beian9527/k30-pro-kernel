@@ -573,6 +573,7 @@ def afe_service_readiness():
 #define struct_size(ptr, member, count) (sizeof(*(ptr)) + sizeof((ptr)->member[0]) * (count))
 #define dev_err(...) ((void)0)
 #define dev_err_probe(dev, error, ...) (error)
+#define dev_info(...) ((void)0)
 static void dev_warn(void *dev, const char *fmt, ...) { }
 typedef uint32_t u32;
 typedef int wait_queue_head_t;
@@ -656,6 +657,18 @@ static void dev_set_drvdata(struct device *dev, void *data) { dev->data = data; 
 static int of_platform_populate(void *node, void *matches, void *lookup, struct device *dev)
 { populations++; return 0; }
 static void q6afe_remove(struct apr_device *adev) { }
+struct q6asm {
+    int ainfo, mem_wait;
+    spinlock_t slock;
+    struct device *dev; struct apr_device *adev;
+};
+struct q6adm {
+    int ainfo, matrix_map_wait, copps_list;
+    spinlock_t copps_list_lock;
+    struct apr_device *apr; struct device *dev; struct mutex lock;
+};
+static int devm_of_platform_populate(struct device *dev)
+{ populations++; return 0; }
 '''
     main = r'''
 int main(void)
@@ -690,6 +703,20 @@ int main(void)
     assert mutant != probe
     run_c("AFE old PDR-UP-only startup races the unregistered DSP service",
           prefix + query + ready + mutant + main, negative=True)
+    for name in ("q6asm", "q6adm"):
+        peer_source = (ROOT / f"sound/soc/qcom/qdsp6/{name}.c").read_text()
+        peer_probe = function(peer_source, name + "_probe")
+        peer_main = main.replace("q6afe_probe", name + "_probe")
+        peer_prefix = prefix.replace("static spinlock_t q6core_lock, q6afe_callback_lock;",
+                                     "static spinlock_t q6core_lock;")
+        run_c(name + " defers before allocation/version query on absent CORE, "
+              "APR_ENOSERVICE, timeout and malformed readiness",
+              peer_prefix + query + ready + peer_probe + peer_main)
+        peer_mutant = re.sub(r'\n\tif \(!q6core_is_adsp_ready\(\)\).*?;\n',
+                             '', peer_probe, flags=re.S)
+        assert peer_mutant != peer_probe
+        run_c(name + " missing readiness barrier queries an unregistered CORE",
+              peer_prefix + query + ready + peer_mutant + peer_main, negative=True)
     mutant = ready.replace('ret == -ENOTSUPP ||', 'ret == -ETIMEDOUT || ret == -ENOTSUPP ||')
     run_c("Q6CORE timeout is not evidence of unsupported readiness",
           prefix + query + mutant + probe + main, negative=True)
@@ -709,6 +736,8 @@ def core_version_diagnostics(parts):
     get_info = function(source, "q6core_get_svc_api_info")
     shim = shim.replace("static void dev_warn(void *dev, const char *fmt, ...) { }",
                         "static void dev_warn(void *dev, const char *fmt, ...);")
+    shim = shim.replace("#define dev_info(...) ((void)0)",
+                        "static void dev_info(void *dev, const char *fmt, ...);")
     shim += '\n#include <stdarg.h>\n'
     shim = shim.replace("static spinlock_t q6core_lock, q6afe_callback_lock;",
                         "static spinlock_t q6core_lock;")
@@ -719,7 +748,13 @@ def core_version_diagnostics(parts):
     shim = shim.replace("void *copy = malloc(size);", "void *copy = mode == 15 ? NULL : malloc(size);")
     transport = r'''
 static unsigned int warnings;
+static unsigned int version_reports;
 static char diagnostic[512];
+static void dev_info(void *dev, const char *fmt, ...)
+{
+    assert(dev == &g_core->adev->dev && !g_core->response_lock.held);
+    version_reports++;
+}
 static u32 last_command, last_token, last_response;
 static void dev_warn(void *dev, const char *fmt, ...)
 {
@@ -803,10 +838,11 @@ int main(void)
         free(core.fwk_version); free(core.svc_version);
         core.fwk_version = NULL; core.svc_version = NULL;
         core.is_version_requested = false;
-        queries = callbacks = warnings = 0; diagnostic[0] = 0;
+        queries = callbacks = warnings = version_reports = 0; diagnostic[0] = 0;
         int ret = q6core_get_svc_api_info(4, &info);
         assert(ret == expected[mode]);
         bool unexpected = ret && ret != -ENOTSUPP;
+        assert(version_reports == (mode == 0 ? 2U : mode == 17 ? 1U : 0U));
         assert(warnings == (unsigned int)unexpected);
         assert(queries == (mode == 8 || mode == 9 ? 2 : 1));
         assert(core.is_version_requested == !unexpected);

@@ -291,6 +291,14 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 		if (ret && ret != -ENOTSUPP)
 			goto out;
 		core->is_version_requested = true;
+		if (core->fwk_version)
+			dev_info(&core->adev->dev,
+				 "AVCS firmware %u.%u.%u.%u, %u services\n",
+				 core->fwk_version->build_major_version,
+				 core->fwk_version->build_minor_version,
+				 core->fwk_version->build_branch_version,
+				 core->fwk_version->build_subbranch_version,
+				 core->fwk_version->num_services);
 	}
 
 	ret = -ENOTSUPP;
@@ -304,6 +312,8 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 
 			ainfo->api_version = info->api_version;
 			ainfo->api_branch_version = info->api_branch_version;
+			dev_info(&core->adev->dev, "service %#x API %#x branch %#x\n",
+				 svc_id, ainfo->api_version, ainfo->api_branch_version);
 			ret = 0;
 			break;
 		}

@@ -570,6 +570,11 @@ static int q6adm_probe(struct apr_device *adev)
 	struct device *dev = &adev->dev;
 	struct q6adm *adm;
 
+	/* Match AFE/ASM: PDR UP does not guarantee CORE registration. */
+	if (!q6core_is_adsp_ready())
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     "ADSP static services are not ready\n");
+
 	adm = devm_kzalloc(dev, sizeof(*adm), GFP_KERNEL);
 	if (!adm)
 		return -ENOMEM;

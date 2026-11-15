@@ -1650,6 +1650,11 @@ static int q6asm_probe(struct apr_device *adev)
 	struct device *dev = &adev->dev;
 	struct q6asm *q6asm;
 
+	/* APR_ENOSERVICE (0x16) race on lmi; see lmi/q6core-startup.md. */
+	if (!q6core_is_adsp_ready())
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     "ADSP static services are not ready\n");
+
 	q6asm = devm_kzalloc(dev, sizeof(*q6asm), GFP_KERNEL);
 	if (!q6asm)
 		return -ENOMEM;
