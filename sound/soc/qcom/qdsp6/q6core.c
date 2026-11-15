@@ -205,6 +205,7 @@ static int q6core_query(struct q6core *core, u32 command, u32 response)
 {
 	struct apr_pkt pkt = {};
 	unsigned long flags;
+	u32 status = 0;
 	int ret;
 
 	pkt.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
@@ -215,7 +216,8 @@ static int q6core_query(struct q6core *core, u32 command, u32 response)
 	spin_lock_irqsave(&core->response_lock, flags);
 	if (core->dying) {
 		spin_unlock_irqrestore(&core->response_lock, flags);
-		return -ENODEV;
+		ret = -ENODEV;
+		goto out;
 	}
 	core->token = atomic_inc_return(&q6core_token);
 	if (!core->token)
@@ -248,7 +250,15 @@ static int q6core_query(struct q6core *core, u32 command, u32 response)
 		else
 			ret = core->result;
 	}
+	status = core->status;
 	spin_unlock_irqrestore(&core->response_lock, flags);
+
+out:
+	if (ret < 0 && ret != -ENOTSUPP &&
+	    (command == AVCS_CMD_GET_FWK_VERSION || command == AVCS_GET_VERSIONS))
+		dev_warn(&core->adev->dev,
+			 "version query failed: command %#x token %#x response %#x DSP status %#x: %d\n",
+			 command, pkt.hdr.token, response, status, ret);
 
 	return ret;
 }
