@@ -57,9 +57,8 @@ enum smb_generation {
 #define BATTERY_CHARGER_STATUS_7			0x0D
 
 /*
- * BATTERY_CHARGER_STATUS_7 doubles as the SMB5 battery status register:
- * bit 1 is its battery-overvoltage flag and bits 5:2 carry its JEITA
- * temperature state.
+ * SMB5 reports battery overvoltage in STATUS_2 bit 1. STATUS_7 carries
+ * JEITA temperature state in bits 5:2; its bit 1 is temperature AFP, not OV.
  */
 #define SMB5_CHARGER_ERROR_STATUS_BAT_OV_BIT		BIT(1)
 #define SMB5_BAT_TEMP_STATUS_HOT_SOFT_BIT		BIT(5)
@@ -405,31 +404,28 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 }
 
 /*
- * Battery overvoltage flag: lives in different registers per
- * generation.  Returns 1 when in OV state, 0 otherwise, or a negative
- * errno.
+ * Battery overvoltage flag: STATUS_2 uses a different bit per generation.
+ * Returns 1 when in OV state, 0 otherwise, or a negative errno.
  */
 static int smbx_bat_ov_status(struct smb_chip *chip)
 {
-	u16 reg;
 	u32 mask;
 	u32 val;
 	int rc;
 
 	switch (chip->gen) {
 	case SMB2:
-		reg = BATTERY_CHARGER_STATUS_2;
 		mask = CHARGER_ERROR_STATUS_BAT_OV_BIT;
 		break;
 	case SMB5:
-		reg = BATTERY_CHARGER_STATUS_7;
 		mask = SMB5_CHARGER_ERROR_STATUS_BAT_OV_BIT;
 		break;
 	default:
 		return -EINVAL;
 	}
 
-	rc = regmap_read(chip->regmap, chip->base + reg, &val);
+	rc = regmap_read(chip->regmap,
+			 chip->base + BATTERY_CHARGER_STATUS_2, &val);
 	if (rc)
 		return rc;
 
@@ -948,6 +944,16 @@ static int smb5_get_prop_health(struct smb_chip *chip, int *val)
 	int rc;
 	unsigned int stat;
 
+	rc = smbx_bat_ov_status(chip);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't read battery OV status rc=%d\n", rc);
+		return rc;
+	}
+	if (rc) {
+		*val = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+		return 0;
+	}
+
 	rc = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_7,
 			 &stat);
 	if (rc < 0) {
@@ -955,9 +961,7 @@ static int smb5_get_prop_health(struct smb_chip *chip, int *val)
 		return rc;
 	}
 
-	if (stat & SMB5_CHARGER_ERROR_STATUS_BAT_OV_BIT)
-		*val = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
-	else if (stat & SMB5_BAT_TEMP_STATUS_TOO_COLD_BIT)
+	if (stat & SMB5_BAT_TEMP_STATUS_TOO_COLD_BIT)
 		*val = POWER_SUPPLY_HEALTH_COLD;
 	else if (stat & SMB5_BAT_TEMP_STATUS_TOO_HOT_BIT)
 		*val = POWER_SUPPLY_HEALTH_OVERHEAT;
