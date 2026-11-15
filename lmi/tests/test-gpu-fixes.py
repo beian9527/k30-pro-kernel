@@ -2,6 +2,7 @@
 """Fault-inject real panel/KMS/regulator functions; no hardware claims."""
 from pathlib import Path
 import importlib.util
+import re
 import subprocess
 import tempfile
 import unittest
@@ -11,6 +12,20 @@ PANEL = "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c"
 spec = importlib.util.spec_from_file_location("core", ROOT / "lmi/tests/test-core-fixes.py")
 core = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(core)
+
+
+def function(path, name, linkage="static "):
+    source = (ROOT / path).read_text()
+    match = re.search(r"^" + linkage + (r"[\w *]+" if linkage == "static " else "") + r"\b" + re.escape(name)
+                      + r"\([^;{}]*\)\s*\{", source, re.M)
+    if not match:
+        raise ValueError(f"function definition missing: {name}")
+    start, opening = match.start(), match.end() - 1
+    depth, end = 1, opening + 1
+    while depth:
+        depth += (source[end] == "{") - (source[end] == "}")
+        end += 1
+    return source[start:end]
 
 
 def run_c(source):
@@ -72,10 +87,10 @@ static int ams667uu01_esd_commit(struct ams667uu01 *ctx, struct drm_connector *c
     commits++; return 0;
 }
 '''
-        functions = '\n'.join(core.function(PANEL, n) for n in (
+        functions = '\n'.join(function(PANEL, n) for n in (
             'ams667uu01_esd_disarm', 'ams667uu01_esd_active'))
         functions += core.PANEL_COMMIT[:core.PANEL_COMMIT.index('static int drm_atomic_commit(')]
-        functions += '\n'.join(core.function(PANEL, n) for n in (
+        functions += '\n'.join(function(PANEL, n) for n in (
             'ams667uu01_esd_recover', 'ams667uu01_monitor_stop',
             'ams667uu01_bridge_detach', 'ams667uu01_bridge_hpd_enable',
             'ams667uu01_bridge_destroy'))
@@ -185,10 +200,10 @@ static void queue_work(void *q, int *w) { assert(0); }
 static void drm_atomic_helper_async_commit(struct drm_device *d, struct drm_atomic_commit *s) { assert(0); }
 """
         names = ['drm_atomic_helper_wait_for_fences_timeout', 'drm_atomic_helper_commit_internal']
-        funcs = '\n'.join(core.function(path, n) for n in names)
-        funcs += core.function(path, 'drm_atomic_helper_unprepare_planes', linkage='void ').replace('void drm_atomic_helper_unprepare_planes', 'static void drm_atomic_helper_unprepare_planes')
-        funcs += core.function(path, 'drm_atomic_helper_commit', linkage='int ').replace('int drm_atomic_helper_commit(', 'static int drm_atomic_helper_commit(')
-        funcs += core.function(path, 'drm_atomic_helper_commit_with_fence_timeout', linkage='int ')
+        funcs = '\n'.join(function(path, n) for n in names)
+        funcs += function(path, 'drm_atomic_helper_unprepare_planes', linkage='void ').replace('void drm_atomic_helper_unprepare_planes', 'static void drm_atomic_helper_unprepare_planes')
+        funcs += function(path, 'drm_atomic_helper_commit', linkage='int ').replace('int drm_atomic_helper_commit(', 'static int drm_atomic_helper_commit(')
+        funcs += function(path, 'drm_atomic_helper_commit_with_fence_timeout', linkage='int ')
         main = r"""
 static void init(struct drm_atomic_commit *s, struct drm_device *d, struct fence f[2]) {
     memset(s,0,sizeof(*s)); s->dev=d; s->refs=1;
@@ -223,6 +238,115 @@ int main(void) {
 }
 """
         run_c(shim + wait_struct + funcs + main)
+
+
+    def test_regulator_late_failure(self):
+        path = 'drivers/regulator/core.c'
+        shim = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <errno.h>
+#include <string.h>
+#define WARN(c,...) (c)
+#define lockdep_assert_held_once(...) ((void)0)
+#define rdev_err(...) ((void)0)
+#define dev_err(...) ((void)0)
+#define ERR_PTR(x) (x)
+#define REGULATOR_CHANGE_STATUS 1
+#define NOTIFY_STOP_MASK 0x8000
+#define REGULATOR_EVENT_PRE_DISABLE 1
+#define REGULATOR_EVENT_ABORT_DISABLE 2
+#define REGULATOR_EVENT_DISABLE 3
+#define REGULATOR_EVENT_ENABLE 4
+#define PM_SUSPEND_ON 0
+#define BIT(x) (1UL << (x))
+#define AMS667UU01_NUM_SUPPLIES 2
+#define usleep_range(...) ((void)0)
+typedef unsigned short u16;
+struct regulator;
+struct regulator_dev {
+    unsigned use_count; struct regulator *supply, *consumer;
+    struct { bool always_on; } *constraints;
+    struct { int n_coupled; } coupling_desc;
+    bool hw; int fail_disable, fail_load, fail_balance, fail_enable;
+    int load, disables, enables;
+};
+struct regulator { struct regulator_dev *rdev; unsigned enable_count; int uA_load; };
+static int warnings;
+static int regulator_ops_is_valid(struct regulator_dev *r, int op) { return 1; }
+static int _notifier_call_chain(struct regulator_dev *r, int event, void *p) { return 0; }
+static int _regulator_is_enabled(struct regulator_dev *r) { return r->hw; }
+static int _regulator_do_disable(struct regulator_dev *r) {
+    r->disables++; if(r->fail_disable) { r->fail_disable--; return -EIO; } r->hw=false; return 0;
+}
+static int _regulator_do_enable(struct regulator_dev *r) {
+    r->enables++; if(r->fail_enable) { r->fail_enable--; return -EIO; } r->hw=true; return 0;
+}
+static int drms_uA_update(struct regulator_dev *r) {
+    r->load = r->consumer->enable_count ? r->consumer->uA_load : 0;
+    if (r->fail_load) { r->fail_load--; return -EIO; } return 0;
+}
+static int regulator_balance_voltage(struct regulator_dev *r, int state) {
+    if (r->fail_balance) { r->fail_balance--; return -EIO; } return 0;
+}
+static int _regulator_disable(struct regulator *r);
+"""
+        functions = '\n'.join(function(path,n) for n in (
+            '_regulator_handle_consumer_enable', '_regulator_handle_consumer_disable',
+            '_regulator_enable', '_regulator_disable'))
+        panel_shim = r"""
+static int regulator_enable(struct regulator *r) { return _regulator_enable(r); }
+static int regulator_disable(struct regulator *r) { return _regulator_disable(r); }
+struct regulator_bulk_data { struct regulator *consumer; const char *supply; };
+struct ams667uu01 { struct regulator_bulk_data *supplies; unsigned long supplies_enabled; struct { int dev; } *dsi; };
+static void ams667uu01_assert_reset(struct ams667uu01 *c) { }
+static void ams667uu01_hw_reset(struct ams667uu01 *c) { }
+static int ams667uu01_on(struct ams667uu01 *c, u16 brightness) { return 0; }
+"""
+        functions += panel_shim + function(PANEL,'ams667uu01_disable_supplies') + function(PANEL,'ams667uu01_power_on')
+        main = r"""
+int main(void) {
+    for (int fault=0; fault<6; fault++) {
+        struct regulator_dev rd[3] = {0}; struct regulator regs[3];
+        for(int i=0;i<3;i++) {
+            rd[i].constraints = &(typeof(*rd[i].constraints)){false};
+            rd[i].use_count=1; rd[i].hw=true;
+            regs[i]=(struct regulator){&rd[i],1,100}; rd[i].consumer=&regs[i]; rd[i].load=100;
+        }
+        rd[1].supply=&regs[2];
+        struct regulator_bulk_data supplies[2]={{&regs[0],"io"},{&regs[1],"ci"}};
+        struct ams667uu01 panel={supplies,3,NULL};
+        switch(fault) {
+        case 0: rd[2].fail_disable=1; break; // child off, parent provider fails
+        case 1: rd[1].fail_load=1; break; // consumer decremented, DRMS fails
+        case 2: rd[1].coupling_desc.n_coupled=2; rd[1].fail_balance=1; break;
+        case 3: rd[2].fail_load=1; break; // recursive late failure
+        case 4: rd[1].fail_disable=1; break; // early provider failure
+        case 5: rd[2].fail_disable=1; rd[1].fail_enable=1; break; // rollback hardware failure
+        }
+        assert(ams667uu01_disable_supplies(&panel)==-EIO && panel.supplies_enabled==3);
+        for(int i=0;i<3;i++) assert(regs[i].enable_count==1 && rd[i].use_count==1 && rd[i].load==100);
+        if(fault!=5) assert(rd[0].hw && rd[1].hw && rd[2].hw);
+        assert(!ams667uu01_power_on(&panel,100));
+        for(int i=0;i<3;i++) assert(regs[i].enable_count==1 && rd[i].use_count==1 && rd[i].hw);
+        assert(!ams667uu01_disable_supplies(&panel) && !panel.supplies_enabled);
+        for(int i=0;i<3;i++) assert(!regs[i].enable_count && !rd[i].use_count && !rd[i].hw);
+    }
+    // A shared rail's other consumer is not switched off or re-enabled.
+    struct regulator_dev r={.use_count=2,.hw=true}; struct regulator c={&r,1,100};
+    r.consumer=&c; r.load=100; r.fail_load=1;
+    assert(_regulator_disable(&c)==-EIO && c.enable_count==1 && r.use_count==2 && r.hw);
+    assert(!r.disables && !r.enables); assert(!_regulator_disable(&c) && !c.enable_count && r.use_count==1 && r.hw);
+    // Nested consumer enables also preserve the exact count on failure/success.
+    c.enable_count=2; r.use_count=1; r.coupling_desc.n_coupled=2; r.fail_balance=1;
+    assert(_regulator_disable(&c)==-EIO && c.enable_count==2 && r.use_count==1);
+    assert(!_regulator_disable(&c) && c.enable_count==1 && r.use_count==1);
+    assert(!warnings);
+    puts("P2-3: provider/DRMS/coupling/parent late failures, failed hardware rollback, shared and nested refs; panel re-prepare PASS");
+}
+"""
+        run_c(shim + functions + main)
 
 
 if __name__ == "__main__":
