@@ -488,6 +488,9 @@ struct gchan {
 	u32 protocol;
 	struct gpii *gpii;
 	enum gpi_ch_state ch_state;
+	bool allocated;
+	bool started;
+	bool resources_allocated;
 	enum gpi_pm_state pm_state;
 	void __iomem *ch_cntxt_base_reg;
 	void __iomem *ch_cntxt_db_reg;
@@ -510,6 +513,7 @@ struct gpii {
 	void __iomem *ieob_clr_reg;
 	struct mutex ctrl_lock;
 	enum gpi_ev_state ev_state;
+	bool ev_allocated;
 	bool configured_irq;
 	enum gpi_pm_state pm_state;
 	rwlock_t pm_lock;
@@ -694,6 +698,13 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
 	cmd_reg = IS_CHAN_CMD(gpi_cmd) ? gchan->ch_cmd_reg : gpii->ev_cmd_reg;
 	cmd = IS_CHAN_CMD(gpi_cmd) ? GPII_n_CH_CMD(gpi_cmd_info[gpi_cmd].opcode, chid) :
 				     GPII_n_EV_CMD(gpi_cmd_info[gpi_cmd].opcode, 0);
+	/* A timed-out command may still have reached the hardware. */
+	if (gpi_cmd == GPI_CH_CMD_ALLOCATE)
+		gchan->allocated = true;
+	else if (gpi_cmd == GPI_CH_CMD_START)
+		gchan->started = true;
+	else if (gpi_cmd == GPI_EV_CMD_ALLOCATE)
+		gpii->ev_allocated = true;
 	gpi_write_reg(gpii, cmd_reg, cmd);
 	timeout = wait_for_completion_timeout(&gpii->cmd_completion,
 					      msecs_to_jiffies(CMD_TIMEOUT_MS));
@@ -707,13 +718,21 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
 	if (gpi_cmd_info[gpi_cmd].state == STATE_IGNORE)
 		return 0;
 
-	if (IS_CHAN_CMD(gpi_cmd) && gchan->ch_state == gpi_cmd_info[gpi_cmd].state)
-		return 0;
+	if (IS_CHAN_CMD(gpi_cmd)) {
+		if (gchan->ch_state != gpi_cmd_info[gpi_cmd].state)
+			return -EIO;
+		if (gpi_cmd == GPI_CH_CMD_RESET)
+			gchan->started = false;
+		else if (gpi_cmd == GPI_CH_CMD_DE_ALLOC)
+			gchan->allocated = false;
+	} else {
+		if (gpii->ev_state != gpi_cmd_info[gpi_cmd].state)
+			return -EIO;
+		if (gpi_cmd == GPI_EV_CMD_DEALLOC)
+			gpii->ev_allocated = false;
+	}
 
-	if (!IS_CHAN_CMD(gpi_cmd) && gpii->ev_state == gpi_cmd_info[gpi_cmd].state)
-		return 0;
-
-	return -EIO;
+	return 0;
 }
 
 /* program transfer ring DB register */
@@ -1900,6 +1919,59 @@ static void gpi_issue_pending(struct dma_chan *chan)
 	read_unlock_irqrestore(&gpii->pm_lock, pm_lock_flags);
 }
 
+/* Caller holds ctrl_lock to serialize allocation and resource teardown. */
+static int gpi_unprepare(struct gpii *gpii)
+{
+	struct gchan *gchan;
+	int i, ret;
+
+	write_lock_irq(&gpii->pm_lock);
+	gpii->pm_state = PREPARE_TERMINATE;
+	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++)
+		if (gpii->gchan[i].ch_ring.configured)
+			gpii->gchan[i].pm_state = gpii->gchan[i].resources_allocated ?
+				CONFIG_STATE : DISABLE_STATE;
+	write_unlock_irq(&gpii->pm_lock);
+
+	for (i = MAX_CHANNELS_PER_GPII - 1; i >= 0; i--) {
+		gchan = &gpii->gchan[i];
+		if (!gchan->allocated)
+			continue;
+		if (gchan->started) {
+			gpi_stop_chan(gchan);
+			ret = gpi_send_cmd(gpii, gchan, GPI_CH_CMD_RESET);
+			if (ret)
+				return ret;
+		}
+		ret = gpi_send_cmd(gpii, gchan, GPI_CH_CMD_DE_ALLOC);
+		if (ret)
+			return ret;
+	}
+
+	if (gpii->ev_allocated) {
+		ret = gpi_send_cmd(gpii, NULL, GPI_EV_CMD_DEALLOC);
+		if (ret)
+			return ret;
+	}
+
+	/* Prevent a running tasklet from re-enabling IEOB after IRQ teardown. */
+	write_lock_irq(&gpii->pm_lock);
+	gpii->pm_state = DISABLE_STATE;
+	write_unlock_irq(&gpii->pm_lock);
+	if (gpii->configured_irq)
+		gpi_disable_interrupts(gpii);
+	tasklet_kill(&gpii->ev_task);
+	if (gpii->ev_ring.configured)
+		gpi_free_ring(&gpii->ev_ring, gpii);
+	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++) {
+		gchan = &gpii->gchan[i];
+		if (gchan->ch_ring.configured && !gchan->resources_allocated)
+			gpi_free_ring(&gchan->ch_ring, gpii);
+	}
+
+	return 0;
+}
+
 static int gpi_ch_init(struct gchan *gchan)
 {
 	struct gpii *gpii = gchan->gpii;
@@ -1936,14 +2008,14 @@ static int gpi_ch_init(struct gchan *gchan)
 	ret = gpi_config_interrupts(gpii, DEFAULT_IRQ_SETTINGS, 0);
 	if (ret) {
 		dev_err(gpii->gpi_dev->dev, "error config. interrupts, ret:%d\n", ret);
-		goto error_config_int;
+		goto error_unprepare;
 	}
 
 	/* allocate event rings */
 	ret = gpi_alloc_ev_chan(gpii);
 	if (ret) {
 		dev_err(gpii->gpi_dev->dev, "error alloc_ev_chan:%d\n", ret);
-		goto error_alloc_ev_ring;
+		goto error_unprepare;
 	}
 
 	/* Allocate all channels */
@@ -1951,7 +2023,7 @@ static int gpi_ch_init(struct gchan *gchan)
 		ret = gpi_alloc_chan(&gpii->gchan[i], true);
 		if (ret) {
 			dev_err(gpii->gpi_dev->dev, "Error allocating chan:%d\n", ret);
-			goto error_alloc_chan;
+			goto error_unprepare;
 		}
 	}
 
@@ -1960,24 +2032,14 @@ static int gpi_ch_init(struct gchan *gchan)
 		ret = gpi_start_chan(&gpii->gchan[i]);
 		if (ret) {
 			dev_err(gpii->gpi_dev->dev, "Error start chan:%d\n", ret);
-			goto error_start_chan;
+			goto error_unprepare;
 		}
 	}
 	return ret;
 
-error_start_chan:
-	for (i = i - 1; i >= 0; i--) {
-		gpi_stop_chan(&gpii->gchan[i]);
-		gpi_send_cmd(gpii, gchan, GPI_CH_CMD_RESET);
-	}
-	i = 2;
-error_alloc_chan:
-	for (i = i - 1; i >= 0; i--)
-		gpi_reset_chan(gchan, GPI_CH_CMD_DE_ALLOC);
-error_alloc_ev_ring:
-	gpi_disable_interrupts(gpii);
-error_config_int:
-	gpi_free_ring(&gpii->ev_ring, gpii);
+error_unprepare:
+	if (gpi_unprepare(gpii))
+		dev_err(gpii->gpi_dev->dev, "failed to unwind channel initialization\n");
 exit_gpi_init:
 	return ret;
 }
@@ -1987,12 +2049,13 @@ static void gpi_free_chan_resources(struct dma_chan *chan)
 {
 	struct gchan *gchan = to_gchan(chan);
 	struct gpii *gpii = gchan->gpii;
-	enum gpi_pm_state cur_state;
 	int ret, i;
 
 	mutex_lock(&gpii->ctrl_lock);
 
-	cur_state = gchan->pm_state;
+	gchan->resources_allocated = false;
+	if (gpii->pm_state == PREPARE_TERMINATE && gpi_unprepare(gpii))
+		goto exit_free;
 
 	/* disable ch state so no more TRE processing for this channel */
 	write_lock_irq(&gpii->pm_lock);
@@ -2000,20 +2063,25 @@ static void gpi_free_chan_resources(struct dma_chan *chan)
 	write_unlock_irq(&gpii->pm_lock);
 
 	/* attempt to do graceful hardware shutdown */
-	if (cur_state == ACTIVE_STATE) {
-		gpi_stop_chan(gchan);
+	if (gchan->allocated) {
+		if (gchan->started)
+			gpi_stop_chan(gchan);
 
 		ret = gpi_send_cmd(gpii, gchan, GPI_CH_CMD_RESET);
 		if (ret)
-			dev_err(gpii->gpi_dev->dev, "error resetting channel:%d\n", ret);
+			goto error_unprepare;
 
-		gpi_reset_chan(gchan, GPI_CH_CMD_DE_ALLOC);
+		ret = gpi_reset_chan(gchan, GPI_CH_CMD_DE_ALLOC);
+		if (ret)
+			goto error_unprepare;
 	}
 
 	/* free all allocated memory */
-	gpi_free_ring(&gchan->ch_ring, gpii);
+	if (gchan->ch_ring.configured)
+		gpi_free_ring(&gchan->ch_ring, gpii);
 	vchan_free_chan_resources(&gchan->vc);
 	kfree(gchan->config);
+	gchan->config = NULL;
 
 	write_lock_irq(&gpii->pm_lock);
 	gchan->pm_state = DISABLE_STATE;
@@ -2024,30 +2092,15 @@ static void gpi_free_chan_resources(struct dma_chan *chan)
 		if (gpii->gchan[i].ch_ring.configured)
 			goto exit_free;
 
-	/* deallocate EV Ring */
-	cur_state = gpii->pm_state;
+	if (gpi_unprepare(gpii))
+		dev_err(gpii->gpi_dev->dev, "failed to release event channel\n");
+
+	goto exit_free;
+
+error_unprepare:
 	write_lock_irq(&gpii->pm_lock);
 	gpii->pm_state = PREPARE_TERMINATE;
 	write_unlock_irq(&gpii->pm_lock);
-
-	/* wait for threads to complete out */
-	tasklet_kill(&gpii->ev_task);
-
-	/* send command to de allocate event ring */
-	if (cur_state == ACTIVE_STATE)
-		gpi_send_cmd(gpii, NULL, GPI_EV_CMD_DEALLOC);
-
-	gpi_free_ring(&gpii->ev_ring, gpii);
-
-	/* disable interrupts */
-	if (cur_state == ACTIVE_STATE)
-		gpi_disable_interrupts(gpii);
-
-	/* set final state to disable */
-	write_lock_irq(&gpii->pm_lock);
-	gpii->pm_state = DISABLE_STATE;
-	write_unlock_irq(&gpii->pm_lock);
-
 exit_free:
 	mutex_unlock(&gpii->ctrl_lock);
 }
@@ -2061,6 +2114,15 @@ static int gpi_alloc_chan_resources(struct dma_chan *chan)
 
 	mutex_lock(&gpii->ctrl_lock);
 
+	/* Retry teardown before reusing memory retained after a command timeout. */
+	if (gpii->pm_state == PREPARE_TERMINATE) {
+		ret = gpi_unprepare(gpii);
+		if (ret)
+			goto xfer_alloc_err;
+	}
+	if (gchan->ch_ring.configured)
+		gpi_free_ring(&gchan->ch_ring, gpii);
+
 	/* allocate memory for transfer ring */
 	ret = gpi_alloc_ring(&gchan->ch_ring, CHAN_TRES,
 			     sizeof(struct gpi_tre), gpii);
@@ -2068,6 +2130,15 @@ static int gpi_alloc_chan_resources(struct dma_chan *chan)
 		goto xfer_alloc_err;
 
 	ret = gpi_ch_init(gchan);
+	if (ret && !gchan->allocated) {
+		if (gchan->ch_ring.configured)
+			gpi_free_ring(&gchan->ch_ring, gpii);
+		write_lock_irq(&gpii->pm_lock);
+		gchan->pm_state = DISABLE_STATE;
+		write_unlock_irq(&gpii->pm_lock);
+	}
+	if (!ret)
+		gchan->resources_allocated = true;
 
 	mutex_unlock(&gpii->ctrl_lock);
 

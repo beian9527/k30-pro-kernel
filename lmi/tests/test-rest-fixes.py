@@ -152,6 +152,84 @@ static struct apr_rx_buf packet = { .len = 20 };
 '''
 
 
+GPI = r'''
+#include <stdlib.h>
+#define MAX_CHANNELS_PER_GPII 2
+#define CHAN_TRES 64
+#define DEFAULT_IRQ_SETTINGS 0
+#define STATE_IGNORE 99
+#define CMD_TIMEOUT_MS 250
+#define msecs_to_jiffies(n) (n)
+#define __iomem
+#define IS_CHAN_CMD(c) ((c) < GPI_EV_CMD_ALLOCATE)
+#define GPII_n_CH_CMD(op, id) ((op) * 4 + (id))
+#define GPII_n_EV_CMD(op, id) ((op) * 4 + 2)
+#define write_lock_irq(p) assert(!(*(p))++)
+#define write_unlock_irq(p) assert((*(p))-- == 1)
+#define mutex_lock(p) assert(!(*(p))++)
+#define mutex_unlock(p) assert((*(p))-- == 1)
+enum gpi_pm_state { DISABLE_STATE, CONFIG_STATE, PREPARE_HARDWARE, ACTIVE_STATE, PREPARE_TERMINATE };
+enum gpi_cmd { GPI_CH_CMD_ALLOCATE, GPI_CH_CMD_START, GPI_CH_CMD_STOP,
+ GPI_CH_CMD_RESET, GPI_CH_CMD_DE_ALLOC, GPI_EV_CMD_ALLOCATE,
+ GPI_EV_CMD_DEALLOC, GPI_MAX_CMD };
+static const struct { u32 opcode, state; } gpi_cmd_info[] = {
+ {0,1}, {1,2}, {2,3}, {3,1}, {4,0}, {5,1}, {6,0}
+};
+struct gpi_ring { bool configured; };
+struct gpi_tre { int dummy; };
+union gpi_event { int dummy; };
+struct dma_chan {};
+struct gpii;
+struct gchan { struct gpii *gpii; struct dma_chan chan; struct gpi_ring ch_ring;
+ enum gpi_pm_state pm_state; u32 protocol, chid, ch_state;
+ bool allocated, started, resources_allocated; void *ch_cmd_reg; };
+struct gpi_dev { void *dev; int ev_factor; };
+struct gpii { struct gpi_dev *gpi_dev; struct gchan gchan[2]; struct gpi_ring ev_ring;
+ enum gpi_pm_state pm_state; int pm_lock, ctrl_lock, ev_task, irq, cmd_completion;
+ enum gpi_cmd gpi_cmd; bool ev_allocated, configured_irq; u32 ev_state; void *ev_cmd_reg; };
+#define to_gchan(p) ((struct gchan *)((char *)(p) - __builtin_offsetof(struct gchan, chan)))
+static struct gpii *current;
+static int steps, fail_at, fail_cleanup_at, ring_allocs, fail_ring, fail_irq;
+static int trace_cmd[128], trace_ch[128], count[7][3];
+static u32 last_ch;
+static bool hw_ch[2], hw_ev;
+static void reinit_completion(int *p) {}
+static void gpi_write_reg(struct gpii *g, void *addr, u32 cmd) {
+ last_ch = cmd % 4; int c = g->gpi_cmd;
+ trace_cmd[steps] = c; trace_ch[steps] = last_ch; steps++; count[c][last_ch]++;
+ if (c == GPI_CH_CMD_ALLOCATE) hw_ch[last_ch] = true;
+ if (c == GPI_EV_CMD_ALLOCATE) hw_ev = true;
+}
+static int wait_for_completion_timeout(int *p, int timeout) {
+ if (steps == fail_at || steps == fail_cleanup_at) return 0;
+ int c = current->gpi_cmd;
+ if (IS_CHAN_CMD(c)) current->gchan[last_ch].ch_state = gpi_cmd_info[c].state;
+ else current->ev_state = gpi_cmd_info[c].state;
+ if (c == GPI_CH_CMD_DE_ALLOC) hw_ch[last_ch] = false;
+ if (c == GPI_EV_CMD_DEALLOC) hw_ev = false;
+ return 1;
+}
+static void gpi_free_ring(struct gpi_ring *r, struct gpii *g) {
+ assert(r->configured);
+ if (r == &g->ev_ring) assert(!hw_ev && !g->configured_irq && g->ev_task == 1);
+ else assert(!hw_ch[r == &g->gchan[1].ch_ring]);
+ r->configured = false;
+}
+static int gpi_alloc_ring(struct gpi_ring *r, u32 n, u32 size, struct gpii *g) {
+ assert(!r->configured); if (++ring_allocs == fail_ring) return -ENOMEM;
+ r->configured = true; return 0;
+}
+static int gpi_config_interrupts(struct gpii *g, int a, int b) {
+ if (fail_irq) return -EIO;
+ g->configured_irq = true; g->ev_task = 0; return 0;
+}
+static void gpi_disable_interrupts(struct gpii *g) {
+ assert(!hw_ev && !hw_ch[0] && !hw_ch[1]); g->configured_irq = false;
+}
+static void tasklet_kill(int *p) { *p = 1; }
+'''
+
+
 class RestFixes(unittest.TestCase):
 
     def test_apr_callback_remove_barrier(self):
@@ -196,6 +274,92 @@ int main(void) {
     puts("APR: remove blocks behind in-flight callback; new callbacks excluded; unbound service withdrawn PASS");
 }
 ''', pthread=True)
+
+
+    def test_gpi_init_rollback(self):
+        path = "drivers/dma/qcom/gpi.c"
+        run_c(COMMON + GPI + function(path, "gpi_send_cmd") + r'''
+static int gpi_alloc_chan(struct gchan *c, bool alloc) {
+ return gpi_send_cmd(c->gpii, c, GPI_CH_CMD_ALLOCATE);
+}
+static int gpi_alloc_ev_chan(struct gpii *g) {
+ int ret = gpi_send_cmd(g, NULL, GPI_EV_CMD_ALLOCATE);
+ if (!ret) g->pm_state = ACTIVE_STATE;
+ return ret;
+}
+''' + function(path, "gpi_start_chan") + function(path, "gpi_stop_chan") +
+              function(path, "gpi_unprepare") + function(path, "gpi_ch_init") +
+              function(path, "gpi_alloc_chan_resources") + r'''
+static void init(struct gpii *g, struct gpi_dev *dev) {
+ memset(g, 0, sizeof(*g)); g->gpi_dev = dev; current = g;
+ for (int i = 0; i < 2; i++) { g->gchan[i].gpii = g; g->gchan[i].chid = i; }
+ steps = ring_allocs = fail_at = fail_cleanup_at = fail_ring = fail_irq = 0;
+ memset(count, 0, sizeof(count)); memset(hw_ch, 0, sizeof(hw_ch)); hw_ev = false;
+ assert(!gpi_alloc_chan_resources(&g->gchan[0].chan));
+ assert(g->gchan[0].ch_ring.configured && !g->ev_ring.configured);
+ ring_allocs = 0;
+}
+static void clean(struct gpii *g) {
+ assert(!gpi_unprepare(g));
+ for (int i = 0; i < 2; i++) if (g->gchan[i].ch_ring.configured)
+     gpi_free_ring(&g->gchan[i].ch_ring, g);
+}
+int main(void) {
+ struct gpi_dev dev = {}; struct gpii g;
+ for (int fault = 1; fault <= 5; fault++) {
+   init(&g, &dev); fail_at = fault;
+   assert(gpi_alloc_chan_resources(&g.gchan[1].chan) == -EIO);
+   assert(g.gchan[0].ch_ring.configured && !g.gchan[1].ch_ring.configured);
+   assert(!g.ev_ring.configured && g.pm_state == DISABLE_STATE && !g.configured_irq);
+   assert(g.gchan[0].pm_state == CONFIG_STATE && g.gchan[1].pm_state == DISABLE_STATE);
+   if (fault >= 3) assert(count[GPI_CH_CMD_DE_ALLOC][0] == 1);
+   if (fault >= 4) assert(count[GPI_CH_CMD_DE_ALLOC][1] == 1);
+   if (fault == 5) {
+     int dealloc1 = -1, dealloc0 = -1;
+     for (int i = 0; i < steps; i++) if (trace_cmd[i] == GPI_CH_CMD_DE_ALLOC) {
+       if (trace_ch[i] == 1) dealloc1 = i; else dealloc0 = i;
+     }
+     assert(dealloc1 >= 0 && dealloc1 < dealloc0);
+   }
+   fail_at = 0;
+   assert(!gpi_alloc_chan_resources(&g.gchan[1].chan));
+   assert(g.pm_state == ACTIVE_STATE); clean(&g);
+ }
+ for (int fault = 1; fault <= 2; fault++) {
+   init(&g, &dev); fail_ring = fault;
+   assert(gpi_alloc_chan_resources(&g.gchan[1].chan) == -ENOMEM);
+   assert(!g.gchan[1].ch_ring.configured && !g.ev_ring.configured);
+   clean(&g);
+ }
+ init(&g, &dev); fail_irq = true;
+ assert(gpi_alloc_chan_resources(&g.gchan[1].chan) == -EIO);
+ assert(g.pm_state == DISABLE_STATE && !g.ev_ring.configured); clean(&g);
+ init(&g, &dev); g.gchan[1].protocol = 1;
+ assert(gpi_alloc_chan_resources(&g.gchan[1].chan) == -EINVAL);
+ assert(!g.gchan[1].ch_ring.configured); clean(&g);
+ init(&g, &dev); fail_at = 5; fail_cleanup_at = 7;
+ assert(gpi_alloc_chan_resources(&g.gchan[1].chan) == -EIO);
+ assert(g.pm_state == PREPARE_TERMINATE && g.gchan[1].ch_ring.configured);
+ assert(g.ev_ring.configured && g.configured_irq);
+ fail_at = fail_cleanup_at = 0;
+ assert(!gpi_alloc_chan_resources(&g.gchan[1].chan)); clean(&g);
+ /* Recover via peer release: failed rings must not masquerade as held resources. */
+ init(&g, &dev); fail_at = 5; fail_cleanup_at = 7;
+ assert(gpi_alloc_chan_resources(&g.gchan[1].chan) == -EIO);
+ fail_at = fail_cleanup_at = 0;
+ assert(!gpi_unprepare(&g));
+ assert(g.gchan[0].ch_ring.configured && !g.gchan[1].ch_ring.configured);
+ assert(g.gchan[0].pm_state == CONFIG_STATE && g.gchan[1].pm_state == DISABLE_STATE);
+ g.gchan[0].resources_allocated = false;
+ assert(!gpi_unprepare(&g));
+ assert(!g.gchan[0].ch_ring.configured && !g.gchan[1].ch_ring.configured);
+ assert(!gpi_alloc_chan_resources(&g.gchan[0].chan));
+ assert(g.gchan[0].pm_state == CONFIG_STATE && !g.gchan[0].allocated);
+ assert(!gpi_alloc_chan_resources(&g.gchan[1].chan));
+ assert(g.pm_state == ACTIVE_STATE); clean(&g);
+ puts("GPI: 5 hardware faults, 2 allocation faults, IRQ/protocol faults, teardown timeout/retry PASS");
+}
+''')
 
     def test_pd_rx_disable_and_read_failures(self):
         path = "drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c"
