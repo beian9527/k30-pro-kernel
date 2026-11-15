@@ -130,7 +130,6 @@ static bool kms_locked;
 static struct drm_atomic_commit *drm_atomic_commit_alloc(struct drm_device *d) {
     assert(kms_locked);
     memset(&atomic_state, 0, sizeof(atomic_state));
-    atomic_state.plane.fb_damage_clips = (void *)1;
     return &atomic_state;
 }
 #define IS_ERR(p) false

@@ -16,7 +16,7 @@ spec.loader.exec_module(core)
 
 def function(path, name, linkage="static "):
     source = (ROOT / path).read_text()
-    match = re.search(r"^" + linkage + (r"[\w *]+" if linkage == "static " else "") + r"\b" + re.escape(name)
+    match = re.search(r"^" + linkage + (r"[\w *\t\n]+?" if linkage == "static " else "") + r"\b" + re.escape(name)
                       + r"\([^;{}]*\)\s*\{", source, re.M)
     if not match:
         raise ValueError(f"function definition missing: {name}")
@@ -427,6 +427,39 @@ int main(void) {
 }
 """
         run_c(core.COMMON + core.PANEL + funcs + main)
+
+
+    def test_damage_duplicate(self):
+        dpu = function('drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c', 'dpu_plane_duplicate_state')
+        self.assertIn('__drm_atomic_helper_plane_duplicate_state', dpu)
+        recovery = function(PANEL, 'ams667uu01_esd_commit')
+        self.assertIn('drm_atomic_add_affected_planes', recovery)
+        self.assertIn('mode_changed = true', recovery)
+        self.assertNotIn('fb_damage_clips', recovery)
+        shim = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <string.h>
+#include <stdio.h>
+struct drm_framebuffer { int refs; };
+struct drm_plane_state {
+    struct drm_framebuffer *fb; void *fence, *commit, *fb_damage_clips; bool color_mgmt_changed;
+};
+struct drm_plane { struct drm_plane_state *state; };
+static void drm_framebuffer_get(struct drm_framebuffer *f) { f->refs++; }
+"""
+        duplicate = function('drivers/gpu/drm/drm_atomic_state_helper.c',
+                             '__drm_atomic_helper_plane_duplicate_state', linkage='void ')
+        main = r"""
+int main(void) {
+    struct drm_framebuffer fb={1}; struct drm_plane_state old={&fb,&old,&old,&old,true}, next;
+    struct drm_plane p={&old}; __drm_atomic_helper_plane_duplicate_state(&p,&next);
+    assert(next.fb==&fb && fb.refs==2 && !next.fb_damage_clips && !next.fence && !next.commit);
+    assert(old.fb_damage_clips==&old && !next.color_mgmt_changed);
+    puts("P3-1: DPU uses generic duplicate; real duplicate clears damage, recovery retains affected planes and full modeset PASS");
+}
+"""
+        run_c(shim + duplicate + main)
 
 
 if __name__ == "__main__":

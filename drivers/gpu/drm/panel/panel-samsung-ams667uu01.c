@@ -31,7 +31,6 @@
 #include <drm/drm_modeset_lock.h>
 #include <drm/drm_of.h>
 #include <drm/drm_panel.h>
-#include <drm/drm_plane.h>
 #include <drm/drm_probe_helper.h>
 
 #define AMS667UU01_MAX_BRIGHTNESS	2047
@@ -390,8 +389,6 @@ static int ams667uu01_esd_commit(struct ams667uu01 *ctx,
 	struct drm_crtc_state *crtc_state;
 	struct drm_connector *conn;
 	struct drm_connector_state *conn_state;
-	struct drm_plane *plane;
-	struct drm_plane_state *plane_state;
 	int i, ret;
 
 	state = drm_atomic_commit_alloc(connector->dev);
@@ -413,8 +410,6 @@ static int ams667uu01_esd_commit(struct ams667uu01 *ctx,
 	if (ret)
 		goto out;
 
-	for_each_new_plane_in_state(state, plane, plane_state, i)
-		drm_property_replace_blob(&plane_state->fb_damage_clips, NULL);
 	for_each_new_connector_in_state(state, conn, conn_state, i)
 		conn_state->link_status = DRM_MODE_LINK_STATUS_GOOD;
 
