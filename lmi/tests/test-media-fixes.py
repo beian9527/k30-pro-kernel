@@ -172,7 +172,7 @@ def panel_recovery():
              "ams667uu01_power_off", "ams667uu01_esd_active",
              "ams667uu01_esd_recover", "ams667uu01_prepare",
              "ams667uu01_enable", "ams667uu01_disable", "ams667uu01_unprepare",
-             "ams667uu01_stop", "ams667uu01_bl_update"]
+             "ams667uu01_monitor_stop", "ams667uu01_stop", "ams667uu01_bl_update"]
     funcs = "\n".join(function(source, n) for n in names)
     shim = COMMON + r'''
 #include <pthread.h>
@@ -204,7 +204,7 @@ struct drm_modeset_acquire_ctx { int unused; };
 struct ams667uu01 {
     struct drm_panel panel; struct mipi_dsi_device *dsi;
     struct regulator_bulk_data *supplies; struct mutex lock;
-    bool powered, enabled, stopping, recovering, recovery_requested;
+    bool powered, enabled, stopping, recovering, recovery_requested, monitoring;
     unsigned long supplies_enabled; int last_error; u16 brightness;
     struct drm_connector *connector; void *esd_gpio; int esd_irq;
     bool esd_armed; unsigned int esd_recoveries, esd_arm_retries;
@@ -299,7 +299,7 @@ int main(void)
     struct ams667uu01 ctx = {
         .dsi = &dsi, .supplies = supplies, .powered = true, .enabled = true,
         .brightness = 100, .supplies_enabled = 3, .connector = &connector,
-        .esd_gpio = (void *)1, .esd_armed = true,
+        .esd_gpio = (void *)1, .esd_armed = true, .monitoring = true,
         .lock = { PTHREAD_MUTEX_INITIALIZER },
     };
     struct backlight_device bl = { &dsi, 200 }; pthread_t recover;
@@ -357,7 +357,7 @@ int main(void)
     run_c("Panel KMS recovery serializes power and caches concurrent brightness; failures bound retries", shim + funcs + main)
     mutant = funcs.replace("\tctx->brightness = brightness;", "")
     run_c("Panel lost concurrent brightness request", shim + mutant + main, negative=True)
-    mutant = funcs.replace("ret = drm_modeset_lock_all_ctx(drm, &acquire_ctx);", "ret = 0;")
+    mutant = funcs.replace("ret = drm_modeset_lock_all_ctx(drm, &acquire_ctx);", "ret = ((void)drm, 0);")
     run_c("Panel recovery without KMS serialization", shim + mutant + main, negative=True)
     mutant = funcs.replace("\tctx->stopping = true;", "")
     run_c("Panel teardown without blocking new requests", shim + mutant + main, negative=True)

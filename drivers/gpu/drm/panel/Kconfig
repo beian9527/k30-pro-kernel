@@ -906,6 +906,7 @@ config DRM_PANEL_SAMSUNG_AMS639RQ08
 
 config DRM_PANEL_SAMSUNG_AMS667UU01
 	tristate "Samsung AMS667UU01 DSI command mode panel"
+	depends on DRM_BRIDGE
 	depends on OF
 	depends on GPIOLIB
 	depends on DRM_MIPI_DSI

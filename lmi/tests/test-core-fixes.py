@@ -97,7 +97,7 @@ struct ams667uu01 {
     struct regulator_bulk_data *supplies;
     struct gpio_desc *reset_gpio;
     struct mutex lock;
-    bool powered, enabled, stopping, recovering, recovery_requested, esd_armed;
+    bool powered, enabled, stopping, recovering, recovery_requested, esd_armed, monitoring;
     unsigned long supplies_enabled;
     int last_error, esd_irq;
     void *esd_gpio;
@@ -321,7 +321,7 @@ int main(void) {
     struct drm_connector conn = {&conn_state, &dev, 0};
     struct mipi_dsi_device dsi = {0};
     struct ams667uu01 ctx = {.dsi = &dsi, .supplies = supplies,
-                            .connector = &conn, .esd_gpio = &ctx, .reset_gpio = &reset};
+                            .connector = &conn, .esd_gpio = &ctx, .reset_gpio = &reset, .monitoring = true};
     struct backlight_device bl = {&dsi, 1200};
     current = &ctx; dsi.ctx = &ctx;
 

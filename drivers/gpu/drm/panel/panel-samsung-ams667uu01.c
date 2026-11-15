@@ -22,9 +22,10 @@
 #include <video/mipi_display.h>
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_uapi.h>
+#include <drm/drm_bridge.h>
 #include <drm/drm_connector.h>
-#include <drm/drm_drv.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_modeset_lock.h>
@@ -77,6 +78,9 @@ struct ams667uu01 {
 	/* KMS locks precede ctx->lock; lifecycle callbacks never wait on work. */
 	bool recovering;
 	bool recovery_requested;
+	bool monitoring;
+	struct drm_bridge *bridge;
+	/* Borrowed while attached; HPD disable drains users before KMS teardown. */
 	struct drm_connector *connector;
 
 	/*
@@ -303,7 +307,7 @@ static void ams667uu01_esd_disarm(struct ams667uu01 *ctx)
 
 static bool ams667uu01_esd_active(struct ams667uu01 *ctx)
 {
-	return ctx->esd_gpio && !ctx->stopping && !ctx->recovering &&
+	return ctx->esd_gpio && ctx->monitoring && !ctx->stopping && !ctx->recovering &&
 		!ctx->recovery_requested && !ctx->last_error &&
 		ctx->powered && ctx->enabled;
 }
@@ -419,21 +423,16 @@ static void ams667uu01_esd_recover(struct work_struct *work)
 	struct drm_connector *connector;
 	struct drm_device *drm;
 	bool notify = false;
-	int fault, ret, idx;
+	int fault, ret;
 
 	mutex_lock(&ctx->lock);
 	connector = ctx->connector;
-	if (ctx->stopping || !connector) {
+	if (ctx->stopping || !ctx->monitoring || !connector) {
 		mutex_unlock(&ctx->lock);
 		return;
 	}
-	drm_connector_get(connector);
 	drm = connector->dev;
-	drm_dev_get(drm);
 	mutex_unlock(&ctx->lock);
-
-	if (!drm_dev_enter(drm, &idx))
-		goto put;
 
 	drm_modeset_acquire_init(&acquire_ctx, 0);
 retry:
@@ -443,7 +442,8 @@ retry:
 
 	/* Never publish recovery ownership before taking the KMS locks. */
 	mutex_lock(&ctx->lock);
-	if (ctx->stopping || connector != ctx->connector || !connector->state ||
+	if (ctx->stopping || !ctx->monitoring ||
+	    connector != ctx->connector || !connector->state ||
 	    !connector->state->crtc ||
 	    !connector->state->crtc->state->active ||
 	    (!ctx->recovery_requested && !ams667uu01_esd_active(ctx))) {
@@ -494,7 +494,7 @@ retry:
 	if (!ret && (!ctx->powered || !ctx->enabled))
 		ret = -EIO;
 	ctx->last_error = ret;
-	if (ret && !ctx->stopping &&
+	if (ret && !ctx->stopping && ctx->monitoring &&
 	    ctx->esd_recoveries < AMS667UU01_ESD_MAX_RECOVERIES) {
 		mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work,
 				 AMS667UU01_ESD_ARM_RETRY_DELAY <<
@@ -528,10 +528,6 @@ unlock:
 	drm_modeset_acquire_fini(&acquire_ctx);
 	if (notify)
 		drm_kms_helper_connector_hotplug_event(connector);
-	drm_dev_exit(idx);
-put:
-	drm_connector_put(connector);
-	drm_dev_put(drm);
 }
 
 static irqreturn_t ams667uu01_esd_irq(int irq, void *data)
@@ -550,15 +546,11 @@ static irqreturn_t ams667uu01_esd_irq(int irq, void *data)
 	return ret;
 }
 
-/* Stop every queueing source before draining either work item. */
-static void ams667uu01_stop(void *data)
+/* Called without modeset locks, before KMS destroys its private objects. */
+static void ams667uu01_monitor_stop(struct ams667uu01 *ctx)
 {
-	struct ams667uu01 *ctx = data;
-	struct drm_connector *connector;
-
 	mutex_lock(&ctx->lock);
-	ctx->stopping = true;
-	ctx->enabled = false;
+	ctx->monitoring = false;
 	ctx->recovery_requested = false;
 	ams667uu01_esd_disarm(ctx);
 	mutex_unlock(&ctx->lock);
@@ -568,21 +560,26 @@ static void ams667uu01_stop(void *data)
 		cancel_delayed_work_sync(&ctx->esd_recover_work);
 		cancel_delayed_work_sync(&ctx->esd_arm_work);
 	}
+}
+
+/* Stop every queueing source before releasing panel resources. */
+static void ams667uu01_stop(void *data)
+{
+	struct ams667uu01 *ctx = data;
+
+	mutex_lock(&ctx->lock);
+	ctx->stopping = true;
+	ctx->enabled = false;
+	mutex_unlock(&ctx->lock);
+	ams667uu01_monitor_stop(ctx);
 
 	/* Teardown need not send commands to a host that may already be off. */
 	mutex_lock(&ctx->lock);
 	ams667uu01_assert_reset(ctx);
 	ctx->powered = false;
 	ctx->last_error = ams667uu01_disable_supplies(ctx);
-	connector = ctx->connector;
 	ctx->connector = NULL;
 	mutex_unlock(&ctx->lock);
-	if (connector) {
-		struct drm_device *drm = connector->dev;
-
-		drm_connector_put(connector);
-		drm_dev_put(drm);
-	}
 }
 
 /* ---- DRM panel ------------------------------------------------------ */
@@ -694,7 +691,6 @@ static int ams667uu01_get_modes(struct drm_panel *panel,
 				struct drm_connector *connector)
 {
 	struct ams667uu01 *ctx = to_ams667uu01(panel);
-	struct drm_connector *old_connector;
 	unsigned int i;
 
 	mutex_lock(&ctx->lock);
@@ -702,19 +698,8 @@ static int ams667uu01_get_modes(struct drm_panel *panel,
 		mutex_unlock(&ctx->lock);
 		return -ENODEV;
 	}
-	old_connector = ctx->connector;
-	if (old_connector != connector) {
-		drm_connector_get(connector);
-		drm_dev_get(connector->dev);
-		ctx->connector = connector;
-	}
+	ctx->connector = connector;
 	mutex_unlock(&ctx->lock);
-	if (old_connector && old_connector != connector) {
-		struct drm_device *drm = old_connector->dev;
-
-		drm_connector_put(old_connector);
-		drm_dev_put(drm);
-	}
 
 	for (i = 0; i < ARRAY_SIZE(ams667uu01_modes); i++) {
 		struct drm_display_mode *mode;
@@ -748,6 +733,131 @@ static const struct drm_panel_funcs ams667uu01_panel_funcs = {
 	.unprepare = ams667uu01_unprepare,
 	.get_modes = ams667uu01_get_modes,
 	.get_orientation = ams667uu01_get_orientation,
+};
+
+struct ams667uu01_bridge {
+	struct drm_bridge base;
+	struct ams667uu01 *ctx;
+};
+
+static struct ams667uu01 *bridge_to_ams667uu01(struct drm_bridge *bridge)
+{
+	return container_of(bridge, struct ams667uu01_bridge, base)->ctx;
+}
+
+static void ams667uu01_bridge_destroy(struct drm_bridge *bridge)
+{
+	struct ams667uu01 *ctx = bridge_to_ams667uu01(bridge);
+
+	if (ctx)
+		drm_panel_put(&ctx->panel);
+}
+
+static int ams667uu01_bridge_attach(struct drm_bridge *bridge,
+				  struct drm_encoder *encoder,
+				  enum drm_bridge_attach_flags flags)
+{
+	if (!(flags & DRM_BRIDGE_ATTACH_NO_CONNECTOR))
+		return -EINVAL;
+
+	return 0;
+}
+
+static void ams667uu01_bridge_detach(struct drm_bridge *bridge)
+{
+	struct ams667uu01 *ctx = bridge_to_ams667uu01(bridge);
+
+	ams667uu01_monitor_stop(ctx);
+	mutex_lock(&ctx->lock);
+	ctx->connector = NULL;
+	mutex_unlock(&ctx->lock);
+}
+
+static void ams667uu01_bridge_hpd_enable(struct drm_bridge *bridge)
+{
+	struct ams667uu01 *ctx = bridge_to_ams667uu01(bridge);
+
+	mutex_lock(&ctx->lock);
+	ctx->monitoring = !ctx->stopping;
+	ams667uu01_esd_schedule_arm(ctx);
+	mutex_unlock(&ctx->lock);
+}
+
+static void ams667uu01_bridge_hpd_disable(struct drm_bridge *bridge)
+{
+	ams667uu01_monitor_stop(bridge_to_ams667uu01(bridge));
+}
+
+static bool ams667uu01_bridge_self_refresh(struct drm_bridge *bridge,
+					 struct drm_atomic_commit *state, bool enabling)
+{
+	struct drm_crtc_state *crtc_state;
+	struct drm_crtc *crtc;
+
+	if (enabling)
+		crtc = drm_atomic_get_new_crtc_for_encoder(state, bridge->encoder);
+	else
+		crtc = drm_atomic_get_old_crtc_for_encoder(state, bridge->encoder);
+	if (!crtc)
+		return true;
+
+	crtc_state = enabling ? drm_atomic_get_old_crtc_state(state, crtc) :
+			       drm_atomic_get_new_crtc_state(state, crtc);
+	return crtc_state && crtc_state->self_refresh_active;
+}
+
+static void ams667uu01_bridge_pre_enable(struct drm_bridge *bridge,
+				       struct drm_atomic_commit *state)
+{
+	if (!ams667uu01_bridge_self_refresh(bridge, state, true))
+		drm_panel_prepare(&bridge_to_ams667uu01(bridge)->panel);
+}
+
+static void ams667uu01_bridge_enable(struct drm_bridge *bridge,
+				   struct drm_atomic_commit *state)
+{
+	if (!ams667uu01_bridge_self_refresh(bridge, state, true))
+		drm_panel_enable(&bridge_to_ams667uu01(bridge)->panel);
+}
+
+static void ams667uu01_bridge_disable(struct drm_bridge *bridge,
+				    struct drm_atomic_commit *state)
+{
+	if (!ams667uu01_bridge_self_refresh(bridge, state, false))
+		drm_panel_disable(&bridge_to_ams667uu01(bridge)->panel);
+}
+
+static void ams667uu01_bridge_post_disable(struct drm_bridge *bridge,
+					 struct drm_atomic_commit *state)
+{
+	if (!ams667uu01_bridge_self_refresh(bridge, state, false))
+		drm_panel_unprepare(&bridge_to_ams667uu01(bridge)->panel);
+}
+
+static int ams667uu01_bridge_get_modes(struct drm_bridge *bridge,
+				     struct drm_connector *connector)
+{
+	struct drm_panel *panel = &bridge_to_ams667uu01(bridge)->panel;
+
+	drm_connector_set_orientation_from_panel(connector, panel);
+	return drm_panel_get_modes(panel, connector);
+}
+
+static const struct drm_bridge_funcs ams667uu01_bridge_funcs = {
+	.attach = ams667uu01_bridge_attach,
+	.destroy = ams667uu01_bridge_destroy,
+	.detach = ams667uu01_bridge_detach,
+	.hpd_enable = ams667uu01_bridge_hpd_enable,
+	.hpd_disable = ams667uu01_bridge_hpd_disable,
+	.atomic_pre_enable = ams667uu01_bridge_pre_enable,
+	.atomic_enable = ams667uu01_bridge_enable,
+	.atomic_disable = ams667uu01_bridge_disable,
+	.atomic_post_disable = ams667uu01_bridge_post_disable,
+	.atomic_create_state = drm_atomic_helper_bridge_create_state,
+	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
+	.atomic_get_input_bus_fmts = drm_atomic_helper_bridge_propagate_bus_fmt,
+	.get_modes = ams667uu01_bridge_get_modes,
 };
 
 /* ---- backlight ------------------------------------------------------ */
@@ -793,6 +903,7 @@ static const struct backlight_ops ams667uu01_bl_ops = {
 static int ams667uu01_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
+	struct ams667uu01_bridge *bridge;
 	struct ams667uu01 *ctx;
 	int ret;
 
@@ -883,7 +994,18 @@ static int ams667uu01_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
 				     "failed to register backlight\n");
 
-	ret = devm_drm_panel_add(dev, &ctx->panel);
+	bridge = devm_drm_bridge_alloc(dev, struct ams667uu01_bridge, base,
+				       &ams667uu01_bridge_funcs);
+	if (IS_ERR(bridge))
+		return PTR_ERR(bridge);
+
+	bridge->ctx = to_ams667uu01(drm_panel_get(&ctx->panel));
+	ctx->bridge = &bridge->base;
+	ctx->bridge->of_node = dev->of_node;
+	ctx->bridge->type = DRM_MODE_CONNECTOR_DSI;
+	ctx->bridge->ops = DRM_BRIDGE_OP_MODES | DRM_BRIDGE_OP_HPD;
+	ctx->bridge->pre_enable_prev_first = true;
+	ret = devm_drm_bridge_add(dev, ctx->bridge);
 	if (ret)
 		return ret;
 
