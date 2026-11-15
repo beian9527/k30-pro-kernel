@@ -30,14 +30,15 @@ def function(source, name):
     return source[match.start():end]
 
 
-def run_c(name, source, negative=False):
+def run_c(name, source, negative=False, cflags=()):
     with tempfile.TemporaryDirectory(prefix="lmi-media-test-") as path:
         src = Path(path) / "test.c"
         exe = Path(path) / "test"
         src.write_text(source)
         subprocess.run([CC, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-parameter", "-Wno-sign-compare",
-                        "-Wno-unused-function", "-pthread", str(src), "-o", str(exe)], check=True)
+                        "-Wno-unused-function", "-pthread", *cflags,
+                        str(src), "-o", str(exe)], check=True)
         result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
         if (result.returncode == 0) == negative:
             raise AssertionError(f"{name}: unexpected result {result.returncode}\n"
@@ -362,6 +363,137 @@ int main(void)
     run_c("Panel teardown without blocking new requests", shim + mutant + main, negative=True)
 
 
+def apr_receive_boundaries():
+    source = (ROOT / "drivers/soc/qcom/apr.c").read_text()
+    header = (ROOT / "include/linux/soc/qcom/apr.h").read_text()
+    # Use the actual wire header and signed response layout, including macros.
+    wire_types = header[header.index("#define APR_HDR_LEN"):header.index("struct gpr_hdr")]
+    receive = function(source, "apr_callback")
+    dispatch = function(source, "apr_do_rx_callback")
+    shim = COMMON + r'''
+#include <stddef.h>
+#include <sys/mman.h>
+#include <unistd.h>
+typedef uint32_t u32;
+#define __packed __attribute__((packed))
+#define APR_DOMAIN_MAX 6
+#define APR_SVC_MAX 0x17
+#define GFP_ATOMIC 0
+struct device { void *driver, *data; };
+struct apr_device { struct device dev; };
+struct apr_driver;
+struct pkt_router_svc { struct device *dev; struct apr_device *adev; };
+struct list_head { int unused; };
+struct apr_rx_buf { struct list_head node; int len; uint8_t buf[]; };
+struct packet_router { struct device *dev; int svcs_lock, svcs_idr, rx_lock,
+                      rx_list, rx_work; void *rxwq; };
+struct rpmsg_device { struct device dev; };
+static struct pkt_router_svc service;
+static unsigned int deliveries, allocations, queued;
+static struct apr_rx_buf *received;
+static int expected_size;
+static void *expected_payload;
+#define spin_lock_irqsave(lock, flags) ((void)(lock), (flags) = 0)
+#define spin_unlock_irqrestore(lock, flags) ((void)(lock), (void)(flags))
+#define dev_err(...) ((void)0)
+#define svc_to_apr_device(s) ((s)->adev)
+#define to_apr_driver(d) ((struct apr_driver *)(d))
+static void *dev_get_drvdata(struct device *d) { return d->data; }
+static void *idr_find(int *idr, unsigned int id) { return &service; }
+static void *allocate(size_t n) { allocations++; return calloc(1, n); }
+#define kzalloc_flex(obj, member, n, flags) allocate(sizeof(obj) + (n))
+static void list_add_tail(struct list_head *node, int *head)
+{ received = (struct apr_rx_buf *)((char *)node - offsetof(struct apr_rx_buf, node)); }
+static void queue_work(void *q, int *work) { queued++; }
+'''
+    callbacks = r'''
+struct apr_driver { int (*callback)(struct apr_device *, const struct apr_resp_pkt *); };
+static int callback(struct apr_device *adev, const struct apr_resp_pkt *response)
+{
+    deliveries++;
+    assert(response->payload_size == expected_size);
+    assert(response->payload == expected_payload);
+    if (expected_size) assert(*(uint32_t *)response->payload == 0x55aa);
+    assert(response->hdr.token == 0x123 && response->hdr.opcode == 0x456);
+    return 0;
+}
+'''
+    main = r'''
+int main(void)
+{
+    struct apr_driver driver = { .callback = callback };
+    struct apr_device adev = { .dev.driver = &driver };
+    struct device dev = { .driver = &driver };
+    struct packet_router apr = { .dev = &dev };
+    struct rpmsg_device rpdev = { .dev.data = &apr };
+    service.dev = &dev; service.adev = &adev;
+    long page = sysconf(_SC_PAGESIZE);
+    char *area = mmap(NULL, page * 2, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(area != MAP_FAILED && !mprotect(area + page, page, PROT_NONE));
+    int lengths[] = { INT32_MIN, -4, -1, 0, APR_HDR_SIZE - 1 };
+    for (unsigned int i = 0; i < ARRAY_SIZE(lengths); i++) {
+        /* Keep the struct aligned; zero/negative buffers end at the guard page. */
+        int available = lengths[i] > 0 ? (lengths[i] + 3) & ~3 : 0;
+        struct apr_rx_buf *short_buf = (void *)(area + page - available - offsetof(struct apr_rx_buf, buf));
+        short_buf->len = lengths[i];
+        if (available) memset(short_buf->buf, 0, available);
+        assert(apr_do_rx_callback(&apr, short_buf) == -EINVAL);
+        assert(apr_callback(&rpdev, area + page, lengths[i], NULL, 0) == -EINVAL);
+        assert(!deliveries && !allocations && !queued);
+    }
+    struct apr_rx_buf *buf = calloc(1, sizeof(*buf) + 64);
+    assert(buf);
+    struct apr_hdr *hdr = (void *)buf->buf;
+    hdr->hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_CMD_RSP, APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
+    hdr->token = 0x123; hdr->opcode = 0x456;
+    buf->len = hdr->pkt_size = APR_HDR_SIZE;
+    /* A header-only frame has a NULL payload and reaches the service. */
+    expected_size = 0; expected_payload = NULL;
+    assert(!apr_callback(&rpdev, hdr, buf->len, NULL, 0));
+    assert(allocations == 1 && queued == 1 && received);
+    assert(!apr_do_rx_callback(&apr, received) && deliveries == 1);
+    free(received);
+    /* Reject headers extending beyond the packet before invoking a callback. */
+    hdr->hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_CMD_RSP, APR_HDR_LEN(APR_HDR_SIZE + 4), APR_PKT_VER);
+    assert(apr_do_rx_callback(&apr, buf) == -EINVAL && deliveries == 1);
+    buf->len = hdr->pkt_size = APR_HDR_SIZE + 4;
+    assert(!apr_do_rx_callback(&apr, buf) && deliveries == 2);
+    /* Optional headers are skipped; all payload bytes stay within the frame. */
+    buf->len = hdr->pkt_size = APR_HDR_SIZE + 8;
+    expected_size = 4; expected_payload = buf->buf + APR_HDR_SIZE + 4;
+    *(uint32_t *)expected_payload = 0x55aa;
+    assert(!apr_do_rx_callback(&apr, buf) && deliveries == 3);
+    hdr->pkt_size--;
+    assert(apr_do_rx_callback(&apr, buf) == -EINVAL && deliveries == 3);
+    hdr->pkt_size = buf->len;
+    hdr->hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_CMD_RSP, APR_HDR_LEN(APR_HDR_SIZE - 4), APR_PKT_VER);
+    assert(apr_do_rx_callback(&apr, buf) == -EINVAL && deliveries == 3);
+    free(buf); assert(!munmap(area, page * 2));
+    return 0;
+}
+'''
+    prefix = shim + wire_types + callbacks
+    flags = ("-fsanitize=undefined", "-fno-sanitize-recover=all", "-ftrivial-auto-var-init=pattern")
+    run_c("APR signed RX/header bounds, optional headers and zero-payload NULL", prefix + receive + dispatch + main, cflags=flags)
+    mutant = receive.replace("len < (int)APR_HDR_SIZE", "len <= APR_HDR_SIZE")
+    assert mutant != receive
+    run_c("APR original unsigned ingress admits negative RX length",
+          prefix + mutant + dispatch + main, negative=True, cflags=flags)
+    mutant = re.sub(r'\n\tif \(len < \(int\)APR_HDR_SIZE\) \{.*?\n\t\}\n', '', dispatch, flags=re.S)
+    assert mutant != dispatch
+    run_c("APR parser reads a truncated header before checking length",
+          prefix + receive + mutant + main, negative=True, cflags=flags)
+    mutant = dispatch.replace("hdr->pkt_size < hdr_size", "hdr->pkt_size < APR_HDR_SIZE")
+    assert mutant != dispatch
+    run_c("APR header longer than packet creates negative payload length",
+          prefix + receive + mutant + main, negative=True, cflags=flags)
+    mutant = dispatch.replace("struct apr_resp_pkt resp = {};", "struct apr_resp_pkt resp;")
+    assert mutant != dispatch
+    run_c("APR original uninitialized pointer on zero payload",
+          prefix + receive + mutant + main, negative=True, cflags=flags)
+
+
 def afe_clock_errors():
     source = (ROOT / "sound/soc/qcom/qdsp6/q6afe.c").read_text()
     real = function(source, "q6afe_set_lpass_clock")
@@ -441,6 +573,7 @@ def afe_service_readiness():
 #define struct_size(ptr, member, count) (sizeof(*(ptr)) + sizeof((ptr)->member[0]) * (count))
 #define dev_err(...) ((void)0)
 #define dev_err_probe(dev, error, ...) (error)
+static void dev_warn(void *dev, const char *fmt, ...) { }
 typedef uint32_t u32;
 typedef int wait_queue_head_t;
 typedef struct { bool held; } spinlock_t;
@@ -459,7 +592,7 @@ struct device { void *data, *of_node; };
 struct apr_device { struct device dev; unsigned int svc_id; };
 struct apr_hdr { u32 hdr_field, pkt_size, src_port, dest_port, token, opcode; };
 struct apr_pkt { struct apr_hdr hdr; };
-struct apr_resp_pkt { struct apr_hdr hdr; void *payload; unsigned int payload_size; };
+struct apr_resp_pkt { struct apr_hdr hdr; void *payload; int payload_size; };
 struct aprv2_ibasic_rsp_result_t { u32 opcode, status; };
 #define APR_HDR_SIZE sizeof(struct apr_hdr)
 static unsigned long jiffies;
@@ -565,6 +698,160 @@ int main(void)
     run_c("Q6CORE rejects stale ready responses from an earlier transaction",
           '\n'.join([shim, definitions, structs, 'static struct q6core *g_core;', refs, mutant, send]) + query + ready + probe + main,
           negative=True)
+    return shim, definitions, structs, refs, callback, query
+
+
+def core_version_diagnostics(parts):
+    shim, definitions, structs, refs, callback, query = parts
+    source = (ROOT / "sound/soc/qcom/qdsp6/q6core.c").read_text()
+    api_header = (ROOT / "sound/soc/qcom/qdsp6/q6core.h").read_text()
+    api_struct = re.search(r"struct q6core_svc_api_info \{.*?\};", api_header, re.S).group()
+    get_info = function(source, "q6core_get_svc_api_info")
+    shim = shim.replace("static void dev_warn(void *dev, const char *fmt, ...) { }",
+                        "static void dev_warn(void *dev, const char *fmt, ...);")
+    shim += '\n#include <stdarg.h>\n'
+    shim = shim.replace("static spinlock_t q6core_lock, q6afe_callback_lock;",
+                        "static spinlock_t q6core_lock;")
+    shim = shim.replace("static unsigned long jiffies;", "")
+    shim = shim.replace("static int mode, queries, callbacks, allocations, versions, populations;",
+                        "static int mode, queries, callbacks;")
+    # Preserve the real allocation failure path as well as protocol failures.
+    shim = shim.replace("void *copy = malloc(size);", "void *copy = mode == 15 ? NULL : malloc(size);")
+    transport = r'''
+static unsigned int warnings;
+static char diagnostic[512];
+static u32 last_command, last_token, last_response;
+static void dev_warn(void *dev, const char *fmt, ...)
+{
+    assert(dev == &g_core->adev->dev && !g_core->response_lock.held);
+    va_list args; va_start(args, fmt);
+    vsnprintf(diagnostic, sizeof(diagnostic), fmt, args); va_end(args);
+    warnings++;
+}
+static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
+{
+    struct q6core *core = apr->dev.data;
+    assert(core->lock.held && core->waiting && !core->completed);
+    queries++; last_command = pkt->hdr.opcode; last_token = pkt->hdr.token;
+    last_response = core->response_opcode;
+    if (mode == 6) return 0; /* timeout */
+    if (mode == 14) return -ENOTCONN;
+    struct { struct avcs_cmdrsp_get_fwk_version hdr; struct avcs_svc_api_info svc; } fwk = {
+        .hdr.num_services = 1, .svc = { 4, 0x1234, 0x5678 }
+    };
+    struct { struct avcs_cmdrsp_get_version hdr; struct avcs_svc_info svc; } old = {
+        .hdr.num_services = 1, .svc = { 4, 0xabcd }
+    };
+    struct aprv2_ibasic_rsp_result_t basic = { pkt->hdr.opcode, 0 };
+    struct apr_resp_pkt response = {
+        .hdr = { .opcode = core->response_opcode, .token = pkt->hdr.token },
+        .payload = &fwk, .payload_size = sizeof(fwk)
+    };
+    if (pkt->hdr.opcode == AVCS_GET_VERSIONS) {
+        response.payload = &old; response.payload_size = sizeof(old);
+    }
+    switch (mode) {
+    case 1: response.payload_size = -4; response.payload = (void *)1; break;
+    case 2: response.payload_size = 0; response.payload = NULL; break;
+    case 3: response.payload_size = sizeof(fwk.hdr) - 1; break;
+    case 4: response.payload = NULL; break;
+    case 5: fwk.hdr.num_services = UINT32_MAX; break;
+    case 7: basic.status = 0x16; break;
+    case 8: basic.status = ADSP_EUNSUPPORTED; break;
+    case 9:
+        if (pkt->hdr.opcode == AVCS_CMD_GET_FWK_VERSION)
+            basic.status = ADSP_EUNSUPPORTED;
+        break;
+    case 10: response.hdr.token--; break;
+    case 11: response.hdr.opcode++; break;
+    case 12: basic.opcode++; basic.status = 0x16; break;
+    case 13: break; /* successful basic ACK without dedicated version response */
+    case 16: response.payload_size = sizeof(basic) - 1; break;
+    case 17: response.payload_size = sizeof(fwk.hdr); fwk.hdr.num_services = 0; break;
+    case 18: response.payload_size = -1; response.payload = (void *)1; break;
+    }
+    if (mode == 7 || mode == 8 || (mode == 9 && basic.status) ||
+        mode == 12 || mode == 13 || mode == 16 || mode == 18) {
+        response.hdr.opcode = APR_BASIC_RSP_RESULT; response.payload = &basic;
+        if (mode != 16 && mode != 18) response.payload_size = sizeof(basic);
+        if (mode == 18) response.payload = (void *)1;
+    }
+    unsigned int count = mode == 10 || mode == 11 || mode == 12 ? 3 : 1;
+    for (unsigned int i = 0; i < count; i++) {
+        int ret = q6core_callback(apr, &response);
+        assert(ret == ((mode >= 1 && mode <= 5) || mode == 16 || mode == 18 ?
+                       -EPROTO : mode == 15 ? -ENOMEM : 0));
+        assert(!warnings); /* no per-packet diagnostics, including stale packets */
+        if (mode == 10 || mode == 11 || mode == 12 || mode == 13)
+            assert(!core->completed);
+    }
+    return 0;
+}
+'''
+    main = r'''
+int main(void)
+{
+    struct apr_device apr = {0};
+    struct q6core core = { .adev = &apr, .users = 1 };
+    apr.dev.data = &core; g_core = &core;
+    int expected[] = { 0, -EPROTO, -EPROTO, -EPROTO, -EPROTO, -EPROTO,
+                      -ETIMEDOUT, -EINVAL, -ENOTSUPP, 0, -ETIMEDOUT,
+                      -ETIMEDOUT, -ETIMEDOUT, -ETIMEDOUT, -ENOTCONN,
+                      -ENOMEM, -EPROTO, -ENOTSUPP, -EPROTO };
+    for (mode = 0; mode < (int)ARRAY_SIZE(expected); mode++) {
+        struct q6core_svc_api_info info = { 0 };
+        free(core.fwk_version); free(core.svc_version);
+        core.fwk_version = NULL; core.svc_version = NULL;
+        core.is_version_requested = false;
+        queries = callbacks = warnings = 0; diagnostic[0] = 0;
+        int ret = q6core_get_svc_api_info(4, &info);
+        assert(ret == expected[mode]);
+        bool unexpected = ret && ret != -ENOTSUPP;
+        assert(warnings == (unsigned int)unexpected);
+        assert(queries == (mode == 8 || mode == 9 ? 2 : 1));
+        assert(core.is_version_requested == !unexpected);
+        if (unexpected) {
+            char field[64];
+            snprintf(field, sizeof(field), "command %#x", last_command);
+            assert(strstr(diagnostic, field));
+            snprintf(field, sizeof(field), "token %#x", last_token);
+            assert(strstr(diagnostic, field));
+            snprintf(field, sizeof(field), "response %#x", last_response);
+            assert(strstr(diagnostic, field));
+            snprintf(field, sizeof(field), "DSP status %#x", mode == 7 ? 0x16 : 0);
+            assert(strstr(diagnostic, field));
+            snprintf(field, sizeof(field), ": %d", ret);
+            assert(strstr(diagnostic, field));
+        } else {
+            assert(!diagnostic[0]);
+            int saved_queries = queries;
+            assert(q6core_get_svc_api_info(4, &info) == ret);
+            assert(queries == saved_queries && !warnings);
+        }
+        if (!ret) {
+            assert(info.api_version == (mode == 9 ? 0xabcdU : 0x1234U));
+            assert(info.api_branch_version == (mode == 9 ? 0U : 0x5678U));
+            assert(q6core_get_svc_api_info(99, &info) == -ENOTSUPP && !warnings);
+        }
+        assert(!core.lock.held && !core.waiting && core.users == 1);
+    }
+    free(core.fwk_version); free(core.svc_version);
+    return 0;
+}
+'''
+    prefix = '\n'.join([shim, definitions, structs, api_struct,
+                        'static struct q6core *g_core;', refs, callback, transport])
+    run_c("Q6CORE version failures log one transaction; unsupported falls back without warnings",
+          prefix + query + get_info + main, cflags=("-fsanitize=undefined", "-fno-sanitize-recover=all"))
+    mutant = re.sub(r'\n\tif \(ret < 0 && ret != -ENOTSUPP.*?status, ret\);\n',
+                    '\n\t(void)status;\n', query, flags=re.S)
+    assert mutant != query
+    run_c("Q6CORE original silent version transaction failure",
+          prefix + mutant + get_info + main, negative=True)
+    mutant = callback.replace(' ||\n\t    hdr->token != core->token', '')
+    assert mutant != callback
+    run_c("Q6CORE stale version response must not complete the current query",
+          prefix.replace(callback, mutant) + query + get_info + main, negative=True)
 
 
 def afe_vote_protocol():
@@ -616,7 +903,7 @@ struct device { struct device *parent; void *data; };
 struct apr_device { struct device dev; };
 struct apr_hdr { u32 hdr_field, pkt_size, src_port, dest_port, token, opcode; };
 struct apr_pkt { struct apr_hdr hdr; unsigned char payload[]; };
-struct apr_resp_pkt { struct apr_hdr hdr; const void *payload; unsigned int payload_size; };
+struct apr_resp_pkt { struct apr_hdr hdr; const void *payload; int payload_size; };
 #define APR_HDR_SIZE sizeof(struct apr_hdr)
 struct list_head { struct list_head *next, *prev; };
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
@@ -766,6 +1053,18 @@ int main(void)
     }
     response.payload = NULL; response.payload_size = 4;
     if (q6afe_callback(&apr, &response) != -EPROTO) return 6;
+    /* Signed lengths must be rejected before touching an inaccessible payload. */
+    int lengths[] = { -1, -4, INT32_MIN, 0, 3 };
+    u32 opcodes[] = { APR_BASIC_RSP_RESULT, AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST };
+    for (unsigned int op = 0; op < ARRAY_SIZE(opcodes); op++) {
+        response.hdr.opcode = opcodes[op];
+        for (unsigned int n = 0; n < ARRAY_SIZE(lengths); n++) {
+            response.payload_size = lengths[n]; response.payload = area + page;
+            assert(q6afe_callback(&apr, &response) == -EPROTO);
+        }
+        response.payload_size = 8; response.payload = NULL;
+        assert(q6afe_callback(&apr, &response) == -EPROTO);
+    }
     u32 handle = 1;
     allocation_error = 1;
     if (q6afe_vote_lpass_core_hw(&child, 2, "client", &handle) != -ENOMEM || handle) return 7;
@@ -784,6 +1083,50 @@ int main(void)
     mutant = vote.replace("\treturn ret;", "\treturn ret == -EINVAL ? 0 : ret;")
     run_c("AFE blanket vote rejection suppression",
           shim + structs + callback + send + helper + mutant + main, negative=True)
+    # Isolate the pointer field on an unreadable page, while opcode and signed
+    # length remain readable. This detects even evaluating data->payload early.
+    order_shim = shim.replace(
+        "struct apr_resp_pkt { struct apr_hdr hdr; const void *payload; int payload_size; };",
+        "struct apr_resp_pkt { struct apr_hdr hdr; char pad1[4096 - sizeof(struct apr_hdr)]; "
+        "const void *payload; char pad2[4096 - sizeof(void *)]; int payload_size; };")
+    order_shim = order_shim.replace("static unsigned char *guard_payload;", "")
+    order_shim = order_shim.replace("static u32 q6afe_token = AFE_CLK_TOKEN;", "")
+    order_shim = order_shim.replace("static int wakes, mode, sends, callback_ret, allocation_error;",
+                                    "static int wakes, allocation_error;")
+    order_main = r'''
+int main(void)
+{
+    assert(sysconf(_SC_PAGESIZE) == 4096);
+    struct apr_device apr = {0}; struct q6afe afe = {0}; apr.dev.data = &afe;
+    struct apr_resp_pkt *data = mmap(NULL, sizeof(*data), PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(data != MAP_FAILED);
+    assert(!mprotect((char *)data + 4096, 4096, PROT_NONE));
+    u32 opcodes[] = { APR_BASIC_RSP_RESULT, AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST };
+    int sizes[] = { -1, -4, INT32_MIN, 0, 3 };
+    for (unsigned int op = 0; op < ARRAY_SIZE(opcodes); op++) {
+        data->hdr.opcode = opcodes[op];
+        for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
+            data->payload_size = sizes[i];
+            assert(q6afe_callback(&apr, data) == -EPROTO);
+        }
+    }
+    assert(!wakes);
+    assert(!munmap(data, sizeof(*data)));
+    return 0;
+}
+'''
+    order_body = order_shim + structs + callback + order_main
+    run_c("AFE rejects signed short lengths before evaluating the payload pointer", order_body)
+    mutant = callback.replace("(int)sizeof", "sizeof")
+    assert mutant != callback
+    run_c("AFE unsigned size comparison admits negative lengths",
+          order_shim + structs + mutant + order_main, negative=True)
+    mutant = re.sub(r"data->payload_size < \(int\)sizeof\((\*\w+)\) \|\| !data->payload",
+                    r"!data->payload || data->payload_size < (int)sizeof(\1)", callback)
+    assert mutant != callback
+    run_c("AFE payload pointer evaluated before length rejection",
+          order_shim + structs + mutant + order_main, negative=True)
     return shim, structs, callback, helper, vote, unvote
 
 
@@ -1661,7 +2004,9 @@ if __name__ == "__main__":
     gpu_regulators()
     panel_recovery()
     afe_clock_errors()
-    afe_service_readiness()
+    apr_receive_boundaries()
+    core_parts = afe_service_readiness()
+    core_version_diagnostics(core_parts)
     afe_parts = afe_vote_protocol()
     afe_transaction_isolation(afe_parts)
     afe_port_lifetime()
