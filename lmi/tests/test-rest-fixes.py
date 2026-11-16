@@ -1,12 +1,92 @@
 #!/usr/bin/env python3
 """Fault injection against the actual transport/DMA driver functions."""
 from pathlib import Path
+import os
 import re
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def run_command(args, *, timeout=15, check=False, input=None,
+                capture_output=False, **kwargs):
+    """Bound a host stage and clean up its entire process group on timeout."""
+    if capture_output:
+        kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if input is not None:
+        kwargs["stdin"] = subprocess.PIPE
+    with subprocess.Popen(args, start_new_session=True, **kwargs) as process:
+        try:
+            stdout, stderr = process.communicate(input, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                stdout, stderr = process.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                stdout, stderr = process.communicate()
+            error = subprocess.TimeoutExpired(args, timeout, output=stdout, stderr=stderr)
+            error.add_note(f"stage output: {stdout!r}\nstage stderr: {stderr!r}")
+            raise error
+        finally:
+            # A compiler/fixture must not leave descendants behind on any exit.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        result = subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+        if check:
+            try:
+                result.check_returncode()
+            except subprocess.CalledProcessError as error:
+                if stdout or stderr:
+                    error.add_note(f"stage output: {stdout!r}\nstage stderr: {stderr!r}")
+                raise
+        return result
+
+
+BOUNDED_PTHREAD = r'''
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <semaphore.h>
+#include <time.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+static struct timespec deadline(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts)) abort();
+    ts.tv_sec += 2; return ts;
+}
+static int checked_sem_wait(sem_t *sem, const char *file, int line) {
+    struct timespec ts = deadline(); int ret;
+    do { ret = sem_timedwait(sem, &ts); } while (ret && errno == EINTR);
+    if (ret) { fprintf(stderr, "FAIL sem_wait %s:%d errno=%d\n", file, line, errno); exit(124); }
+    return 0;
+}
+static int checked_join(pthread_t thread, void **value, const char *file, int line) {
+    struct timespec ts = deadline(); int ret = pthread_timedjoin_np(thread, value, &ts);
+    if (ret) { fprintf(stderr, "FAIL pthread_join %s:%d errno=%d\n", file, line, ret); exit(124); }
+    return 0;
+}
+static int checked_create(pthread_t *thread, const pthread_attr_t *attr,
+                          void *(*fn)(void *), void *arg) {
+    int ret = pthread_create(thread, attr, fn, arg);
+    if (ret) { fprintf(stderr, "FAIL pthread_create errno=%d\n", ret); exit(125); }
+    return 0;
+}
+#define sem_wait(s) checked_sem_wait(s, __FILE__, __LINE__)
+#define pthread_join(t,v) checked_join(t, v, __FILE__, __LINE__)
+#define pthread_create(t,a,f,p) checked_create(t,a,f,p)
+'''
 
 
 def function(path, name, static=True):
@@ -23,12 +103,13 @@ def function(path, name, static=True):
 def run_c(source, *, pthread=False):
     with tempfile.TemporaryDirectory(prefix="lmi-rest-") as tmp:
         src, exe = Path(tmp) / "test.c", Path(tmp) / "test"
-        src.write_text(source)
-        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror",
+        src.write_text((BOUNDED_PTHREAD if pthread else "") + source)
+        run_command(["cc", "-std=gnu11", "-Wall", "-Werror",
+                        "-Wno-unused-function",
                         "-Wno-unused-variable", "-Wno-sign-compare",
                         *(["-pthread"] if pthread else []),
-                        str(src), "-o", str(exe)], check=True)
-        subprocess.run([str(exe)], check=True)
+                        str(src), "-o", str(exe)], check=True, timeout=60)
+        run_command([str(exe)], check=True, timeout=15)
 
 
 COMMON = r'''
@@ -306,6 +387,43 @@ static const struct h4_recv_pkt qca_recv_pkts[] = { { 4, 2, 1, 1, 255, event } }
 
 class RestFixes(unittest.TestCase):
 
+    def test_runner_preserves_input_and_failure_output(self):
+        command = [sys.executable, "-c", "import sys; "
+                   "print(sys.stdin.read()); print('supplier failed', file=sys.stderr); "
+                   "sys.exit(23)"]
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            run_command(command, input="fixture input", capture_output=True,
+                        text=True, check=True)
+        self.assertEqual(caught.exception.returncode, 23)
+        self.assertEqual(caught.exception.stdout, "fixture input\n")
+        self.assertEqual(caught.exception.stderr, "supplier failed\n")
+    def test_runner_timeout_cleans_descendants(self):
+        worker = '''import signal, subprocess, sys
+p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+def stop(signum, frame):
+    p.wait(timeout=1)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+print(p.pid, flush=True)
+while True: signal.pause()
+'''
+        start = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired) as caught:
+            run_command([sys.executable, "-c", worker], timeout=0.5,
+                        capture_output=True, text=True)
+        child = int(caught.exception.output.strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+        self.assertLess(time.monotonic() - start, 3)
+        # An independent case must still run after the timed-out stage.
+        run_command([sys.executable, "-c", "print('runner continues after timeout')"], check=True)
+    def test_missing_signal_fails_inside_fixture(self):
+        start = time.monotonic()
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            run_c(COMMON + '#include <semaphore.h>\nint main(void) { sem_t s; '
+                  'assert(!sem_init(&s, 0, 0)); sem_wait(&s); return 0; }', pthread=True)
+        self.assertEqual(caught.exception.returncode, 124)
+        self.assertLess(time.monotonic() - start, 5)
     def test_apr_callback_remove_barrier(self):
         path = "drivers/soc/qcom/apr.c"
         run_c(COMMON + APR + function(path, "apr_do_rx_callback") +

@@ -4,8 +4,10 @@ from pathlib import Path
 import importlib.util
 import re
 import subprocess
+import importlib
 import tempfile
 import unittest
+run_command = importlib.import_module("test-rest-fixes").run_command
 
 ROOT = Path(__file__).resolve().parents[2]
 PANEL = "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c"
@@ -32,11 +34,11 @@ def run_c(source):
     with tempfile.TemporaryDirectory(prefix="lmi-gpu-") as tmp:
         src, exe = Path(tmp) / "test.c", Path(tmp) / "test"
         src.write_text(source)
-        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+        run_command(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-parameter", "-Wno-unused-function", "-pthread",
                         "-fsanitize=undefined", "-fno-sanitize-recover=all",
-                        str(src), "-o", str(exe)], check=True)
-        subprocess.run([str(exe)], check=True, timeout=15)
+                        str(src), "-o", str(exe)], check=True, timeout=60)
+        run_command([str(exe)], check=True, timeout=15)
 
 
 class GpuFixes(unittest.TestCase):

@@ -6,6 +6,7 @@ from io import StringIO
 from pathlib import Path
 import shutil
 import subprocess
+import importlib
 import tempfile
 import unittest
 
@@ -14,6 +15,8 @@ try:
 except ModuleNotFoundError:
     dtschema = None
 
+
+run_command = importlib.import_module("test-rest-fixes").run_command
 
 ROOT = Path(__file__).resolve().parents[2]
 BOARD = ROOT / "arch/arm64/boot/dts/qcom/sm8250-xiaomi-lmi.dts"
@@ -39,7 +42,7 @@ class DevicetreeFixes(unittest.TestCase):
 
     @classmethod
     def compile_board(cls, source, name):
-        preprocessed = subprocess.run(
+        preprocessed = run_command(
             ["cpp", "-nostdinc", "-undef", "-D__DTS__", "-x",
              "assembler-with-cpp", "-I", str(BOARD.parent),
              "-I", str(ROOT / "include"),
@@ -47,14 +50,14 @@ class DevicetreeFixes(unittest.TestCase):
             input=source.encode(), capture_output=True, check=True,
         )
         output = Path(cls.workspace.name) / f"{name}.dtb"
-        subprocess.run(
+        run_command(
             ["dtc", "-@", "-I", "dts", "-O", "dtb", "-o", str(output)],
             input=preprocessed.stdout, capture_output=True, check=True,
         )
         return output
 
     def get_property(self, dtb, node, name, kind="x"):
-        result = subprocess.run(
+        result = run_command(
             ["fdtget", "-t", kind, str(dtb), node, name],
             capture_output=True, text=True, check=True,
         )
@@ -63,7 +66,7 @@ class DevicetreeFixes(unittest.TestCase):
         return [int(cell, 16) for cell in result.stdout.split()]
 
     def list_node(self, dtb, node, option):
-        result = subprocess.run(
+        result = run_command(
             ["fdtget", option, str(dtb), node],
             capture_output=True, text=True, check=True,
         )

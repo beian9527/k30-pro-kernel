@@ -9,7 +9,9 @@ from pathlib import Path
 import os
 import re
 import subprocess
+import importlib
 import tempfile
+run_command = importlib.import_module("test-rest-fixes").run_command
 
 ROOT = Path(__file__).resolve().parents[2]
 CC = os.environ.get("HOSTCC", "cc")
@@ -35,11 +37,11 @@ def run_c(name, source, negative=False, cflags=()):
         src = Path(path) / "test.c"
         exe = Path(path) / "test"
         src.write_text(source)
-        subprocess.run([CC, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+        run_command([CC, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-parameter", "-Wno-sign-compare",
                         "-Wno-unused-function", "-pthread", *cflags,
-                        str(src), "-o", str(exe)], check=True)
-        result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
+                        str(src), "-o", str(exe)], check=True, timeout=60)
+        result = run_command([str(exe)], capture_output=True, text=True, timeout=15)
         if (result.returncode == 0) == negative:
             raise AssertionError(f"{name}: unexpected result {result.returncode}\n"
                                  f"{result.stdout}{result.stderr}")

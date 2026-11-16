@@ -9,9 +9,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import importlib
 import tempfile
 import unittest
 
+run_command = importlib.import_module("test-rest-fixes").run_command
 
 ROOT = Path(__file__).resolve().parents[2]
 SMB = ROOT / "drivers/power/supply/qcom_smbx.c"
@@ -747,12 +749,12 @@ class PowerFixes(unittest.TestCase):
         harness = Path(cls.workspace.name) / "power.c"
         harness.write_text("\n\n".join(pieces))
         cls.binary = harness.with_suffix("")
-        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+        run_command(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-parameter", "-Wno-sign-compare",
-                        str(harness), "-o", str(cls.binary)], check=True)
+                        str(harness), "-o", str(cls.binary)], check=True, timeout=60)
 
     def run_case(self, case):
-        subprocess.run([str(self.binary), case], check=True)
+        run_command([str(self.binary), case], check=True)
 
     def test_fcc_bounds_and_missing_metadata(self):
         self.run_case("fcc")
@@ -791,7 +793,7 @@ class PowerFixes(unittest.TestCase):
         self.run_case("status-smb5")
 
     def test_smb5_pause_reaches_powerd_three_sample_shutdown(self):
-        status = subprocess.check_output([str(self.binary), "pause-status"], text=True).strip()
+        status = run_command([str(self.binary), "pause-status"], check=True, capture_output=True, text=True).stdout.strip()
         powerd = (ROOT.parent / "packaging/lmi-device-support/src/usr/sbin/lmi-powerd").read_text()
         start = powerd.index('  if [ "$bat_status" = "Discharging" ]')
         block = powerd[start:powerd.index("\n  proto=", start)]
@@ -818,7 +820,7 @@ test "$low_volt_count" -eq 3
 test "$shutdown_calls" -eq 1
 printf 'pause -> %s -> shutdown requests=%s (stub)\n' "$bat_status" "$shutdown_calls"
 '''
-        subprocess.run(["bash", "-c", script, "powerd-test", status], check=True)
+        run_command(["bash", "-c", script, "powerd-test", status], check=True)
 
     def test_console_retains_errors_and_filters_warnings(self):
         config = (ROOT / "lmi/scripts/sm8250-server.config").read_text()

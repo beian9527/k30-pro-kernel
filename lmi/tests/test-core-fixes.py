@@ -8,8 +8,10 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import importlib
 import tempfile
 import unittest
+run_command = importlib.import_module("test-rest-fixes").run_command
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -579,10 +581,10 @@ class CoreFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="lmi-core-test-") as directory:
             path = Path(directory) / "test.c"
             path.write_text(COMMON + source)
-            subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+            run_command([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                             "-Wno-unused-parameter", "-Wno-unused-function",
-                            str(path), "-o", str(path.with_suffix(""))], check=True)
-            subprocess.run([str(path.with_suffix(""))], check=True, timeout=10)
+                            str(path), "-o", str(path.with_suffix(""))], check=True, timeout=60)
+            run_command([str(path.with_suffix(""))], check=True, timeout=10)
 
     def test_panel_faults(self):
         path = "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c"
