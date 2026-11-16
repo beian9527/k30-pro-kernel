@@ -11,6 +11,7 @@ import subprocess
 import importlib
 import tempfile
 import unittest
+
 run_command = importlib.import_module("test-rest-fixes").run_command
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,6 +26,80 @@ def function(path, name, linkage="static "):
         depth += (source[end] == "{") - (source[end] == "}")
         end += 1
     return source[start:end]
+
+
+
+def recovery_transaction(recovery=None):
+    """Observe the real recovery transaction, not identifiers in its text.
+
+    A removed production entry is a failure; an archived source may be passed
+    explicitly by an audit reproducer, never as a fallback for the live gate.
+    """
+    if recovery is None:
+        recovery = function("drivers/gpu/drm/panel/panel-samsung-ams667uu01.c",
+                            "ams667uu01_esd_commit")
+    shim = r'''
+#define AMS667UU01_ESD_FENCE_TIMEOUT 1000
+#define DRM_MODE_LINK_STATUS_GOOD 0
+#define IS_ERR(p) false
+#define PTR_ERR(p) (-EIO)
+struct drm_device { int unused; };
+struct drm_modeset_acquire_ctx { int unused; };
+struct drm_crtc { int id; };
+struct drm_crtc_state { bool mode_changed; };
+struct drm_connector_state { struct drm_crtc *crtc; int link_status; };
+struct drm_connector { struct drm_device *dev; struct drm_connector_state *state; };
+struct drm_atomic_commit { struct drm_modeset_acquire_ctx *acquire_ctx;
+    struct drm_crtc_state crtc; struct drm_connector_state connector;
+    unsigned plane_mask; int refs; };
+struct ams667uu01 { bool stopping; };
+static struct drm_atomic_commit transaction;
+static int plane_error, commits, omit_plane;
+static struct drm_atomic_commit *drm_atomic_commit_alloc(struct drm_device *dev)
+{ memset(&transaction, 0, sizeof(transaction)); transaction.refs = 1; return &transaction; }
+static void drm_atomic_commit_put(struct drm_atomic_commit *s) { assert(s->refs == 1); s->refs--; }
+static struct drm_crtc_state *drm_atomic_get_crtc_state(struct drm_atomic_commit *s, struct drm_crtc *c) { return &s->crtc; }
+static int drm_atomic_add_affected_connectors(struct drm_atomic_commit *s, struct drm_crtc *c)
+{ s->connector = (struct drm_connector_state){c, 1}; return 0; }
+static int drm_atomic_add_affected_planes(struct drm_atomic_commit *s, struct drm_crtc *c)
+{
+    /* Plane 0/1 scan out on this CRTC, plane 2 belongs to another CRTC. */
+    if (plane_error) return plane_error;
+    s->plane_mask = omit_plane ? 1 : 3; return 0;
+}
+#define for_each_new_connector_in_state(s,c,cs,i) \
+    for(i=0,c=NULL,cs=&(s)->connector; (void)c,i<1; i++)
+static bool ams667uu01_recovery_cancelled(void *data) { return ((struct ams667uu01 *)data)->stopping; }
+static int drm_atomic_helper_commit_with_fence_timeout(struct drm_atomic_commit *s,
+        unsigned long timeout, bool (*cancel)(void *), void *data)
+{
+    assert(timeout == 1000 && s->refs == 1 && s->acquire_ctx);
+    assert(s->plane_mask == 3 && s->crtc.mode_changed);
+    assert(s->connector.link_status == DRM_MODE_LINK_STATUS_GOOD);
+    commits++; return cancel(data) ? -ECANCELED : 0;
+}
+'''
+    main = r'''
+int main(void) {
+    struct drm_device dev = {0}; struct drm_crtc crtc = {0};
+    struct drm_connector_state cs = {&crtc, 1};
+    struct drm_connector connector = {&dev, &cs};
+    struct drm_modeset_acquire_ctx acquire = {0}; struct ams667uu01 panel = {0};
+    assert(!ams667uu01_esd_commit(&panel, &connector, &acquire));
+    assert(commits == 1 && transaction.plane_mask == 3 && !transaction.refs);
+    plane_error = -ENOMEM;
+    assert(ams667uu01_esd_commit(&panel, &connector, &acquire) == -ENOMEM);
+    assert(commits == 1 && !transaction.refs);
+    plane_error = -EDEADLK;
+    assert(ams667uu01_esd_commit(&panel, &connector, &acquire) == -EDEADLK);
+    assert(commits == 1 && !transaction.refs);
+    plane_error = 0; panel.stopping = true;
+    assert(ams667uu01_esd_commit(&panel, &connector, &acquire) == -ECANCELED);
+    assert(commits == 2 && !transaction.refs);
+    puts("recovery planes: exact affected set, full modeset, helper errors and release PASS");
+}
+'''
+    return shim + recovery + main
 
 
 COMMON = r'''
@@ -119,6 +194,7 @@ struct drm_atomic_commit {
     struct drm_crtc_state crtc;
     struct drm_connector_state connector;
     struct drm_plane_state plane;
+    unsigned plane_mask;
 };
 static struct drm_atomic_commit atomic_state;
 #define for_each_new_plane_in_state(s,p,ps,i) \
@@ -142,7 +218,7 @@ static struct drm_crtc_state *drm_atomic_get_crtc_state(struct drm_atomic_commit
 static int drm_atomic_add_affected_connectors(struct drm_atomic_commit *s,
                                               struct drm_crtc *c) { return 0; }
 static int drm_atomic_add_affected_planes(struct drm_atomic_commit *s,
-                                          struct drm_crtc *c) { return 0; }
+                                          struct drm_crtc *c) { s->plane_mask = 3; return 0; }
 static void drm_property_replace_blob(struct drm_property_blob **p, void *v) { *p = v; }
 static int drm_atomic_commit(struct drm_atomic_commit *s);
 static int drm_atomic_helper_commit_with_fence_timeout(struct drm_atomic_commit *s, unsigned long t, bool (*cancel)(void *), void *data) { return cancel(data) ? -ECANCELED : drm_atomic_commit(s); }
@@ -203,7 +279,7 @@ static void ams667uu01_esd_schedule_arm(struct ams667uu01 *c) {
 }
 static int drm_atomic_commit(struct drm_atomic_commit *s) {
     assert(kms_locked && current->recovering && !current->lock.held);
-    assert(s->crtc.mode_changed && !s->plane.fb_damage_clips);
+    assert(s->plane_mask == 3 && s->crtc.mode_changed && !s->plane.fb_damage_clips);
     assert(s->connector.link_status == DRM_MODE_LINK_STATUS_GOOD);
     commits++;
     if (modeset_error) return modeset_error;
@@ -585,6 +661,10 @@ class CoreFixes(unittest.TestCase):
                             "-Wno-unused-parameter", "-Wno-unused-function",
                             str(path), "-o", str(path.with_suffix(""))], check=True, timeout=60)
             run_command([str(path.with_suffix(""))], check=True, timeout=10)
+
+    def test_recovery_transaction_planes(self):
+        self.compile_run(recovery_transaction())
+
 
     def test_panel_faults(self):
         path = "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c"

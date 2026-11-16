@@ -498,8 +498,16 @@ int main(void) {
         dpu = function('drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c', 'dpu_plane_duplicate_state')
         self.assertIn('__drm_atomic_helper_plane_duplicate_state', dpu)
         recovery = function(PANEL, 'ams667uu01_esd_commit')
-        self.assertIn('drm_atomic_add_affected_planes', recovery)
-        self.assertIn('mode_changed = true', recovery)
+        run_c(core.COMMON + core.recovery_transaction(recovery))
+        call = 'ret = drm_atomic_add_affected_planes(state, crtc);'
+        self.assertEqual(recovery.count(call), 1)
+        mutant = recovery.replace(call, 'ret = 0; /* drm_atomic_add_affected_planes omitted */')
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_c(core.COMMON + core.recovery_transaction(mutant))
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_c((core.COMMON + core.recovery_transaction(recovery)).replace(
+                'static int plane_error, commits, omit_plane;',
+                'static int plane_error, commits, omit_plane = 1;'))
         self.assertNotIn('fb_damage_clips', recovery)
         shim = r"""
 #include <assert.h>
