@@ -24,10 +24,13 @@
 
 /* Battery status */
 #define BATT_MONOTONIC_SOC				0x009
+#define BATT_MONOTONIC_SOC_CP				0x00a
 
 /* Parameter registers (word access) */
 #define PARAM_ADDR_BATT_VOLTAGE				0x1a0
 #define PARAM_ADDR_BATT_CURRENT				0x1a2
+
+#define FG_READ_RETRIES					3
 
 /* RRADC */
 #define ADC_RR_BATT_TEMP_LSB				0x288
@@ -48,29 +51,47 @@ static int qcom_fg_read(struct qcom_fg_chip *chip, u8 *val, u16 addr, int len)
 	return regmap_bulk_read(chip->regmap, chip->base + addr, val, len);
 }
 
+static int qcom_fg_read_snapshot(struct qcom_fg_chip *chip, u8 *val,
+				u16 addr, u16 cp_addr, int len)
+{
+	u8 copy[2];
+	int ret, i;
+
+	if (len < 1 || len > sizeof(copy))
+		return -EINVAL;
+
+	for (i = 0; i < FG_READ_RETRIES; i++) {
+		ret = qcom_fg_read(chip, val, addr, len);
+		if (ret)
+			return ret;
+		ret = qcom_fg_read(chip, copy, cp_addr, len);
+		if (ret)
+			return ret;
+		if (!memcmp(val, copy, len))
+			return 0;
+	}
+
+	return -EAGAIN;
+}
+
 static int qcom_fg_get_capacity(struct qcom_fg_chip *chip, int *val)
 {
-	u8 cap[2];
+	u8 cap;
 	int ret;
 
-	ret = qcom_fg_read(chip, cap, BATT_MONOTONIC_SOC, 2);
+	ret = qcom_fg_read_snapshot(chip, &cap, BATT_MONOTONIC_SOC,
+				    BATT_MONOTONIC_SOC_CP, sizeof(cap));
 	if (ret) {
 		dev_err(chip->dev, "failed to read capacity: %d\n", ret);
 		return ret;
 	}
 
-	/* Two copies of the SOC are kept; report the lower one when they
-	 * disagree mid-update.
-	 */
-	if (cap[0] != cap[1])
-		cap[0] = min(cap[0], cap[1]);
-
-	if (!cap[0])
+	if (!cap)
 		*val = 0;
-	else if (cap[0] == 0xff)
+	else if (cap == 0xff)
 		*val = 100;
 	else
-		*val = DIV_ROUND_CLOSEST((cap[0] - 1) * 98, 0xff - 2) + 1;
+		*val = DIV_ROUND_CLOSEST((cap - 1) * 98, 0xff - 2) + 1;
 
 	return 0;
 }
