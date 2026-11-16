@@ -4,7 +4,6 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
-#include <linux/suspend.h>
 #include <linux/msi.h>
 #include <linux/pci.h>
 #include <linux/firmware.h>
@@ -459,15 +458,12 @@ void ath11k_mhi_stop(struct ath11k_pci *ab_pci, bool is_suspend)
 	 * workaround, otherwise ath11k_core_resume() will timeout
 	 * during resume.
 	 */
-	pm_pr_dbg("ath11k MHI stop suspend=%d power_down enter\n", is_suspend);
 	if (is_suspend)
 		mhi_power_down_keep_dev(ab_pci->mhi_ctrl, true);
 	else
 		mhi_power_down(ab_pci->mhi_ctrl, true);
 
-	pm_pr_dbg("ath11k MHI stop power_down exit; unprepare enter\n");
 	mhi_unprepare_after_power_down(ab_pci->mhi_ctrl);
-	pm_pr_dbg("ath11k MHI stop exit\n");
 }
 
 int ath11k_mhi_suspend(struct ath11k_pci *ab_pci)

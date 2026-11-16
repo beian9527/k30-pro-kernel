@@ -3,7 +3,6 @@
  * Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
-#include <linux/suspend.h>
 #include <linux/skbuff.h>
 #include <linux/ctype.h>
 #include <net/mac80211.h>
@@ -312,7 +311,6 @@ int ath11k_wmi_cmd_send(struct ath11k_pdev_wmi *wmi, struct sk_buff *skb,
 	struct ath11k_base *ab = wmi_ab->ab;
 
 	might_sleep();
-	pm_pr_dbg("ath11k %s WMI send cmd=%#x enter\n", dev_name(ab->dev), cmd_id);
 
 	if (ab->hw_params.credit_flow) {
 		wait_event_timeout(wmi_ab->tx_credits_wq, ({
@@ -343,7 +341,6 @@ int ath11k_wmi_cmd_send(struct ath11k_pdev_wmi *wmi, struct sk_buff *skb,
 		ath11k_warn(wmi_ab->ab, "ce desc not available for wmi command %d\n",
 			    cmd_id);
 
-	pm_pr_dbg("ath11k %s WMI send cmd=%#x ret=%d\n", dev_name(ab->dev), cmd_id, ret);
 	return ret;
 }
 
