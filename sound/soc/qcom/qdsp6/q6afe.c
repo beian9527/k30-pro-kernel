@@ -1286,9 +1286,9 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	afe->vote_handle = 0;
 	result->opcode = 0;
 	result->status = 0;
-	spin_unlock_irqrestore(&afe->response_lock, flags);
-
+	/* apr_send_pkt() uses rpmsg_trysend() and must not sleep. */
 	ret = apr_send_pkt(afe->apr, pkt);
+	spin_unlock_irqrestore(&afe->response_lock, flags);
 	if (ret < 0) {
 		dev_err(afe->dev, "packet not transmitted (%d)\n", ret);
 		goto out;
@@ -2398,15 +2398,10 @@ static void q6afe_remove(struct apr_device *adev)
 	struct q6afe_port *port, *pending;
 	unsigned long flags;
 
-	/* Stop child users while APR replies are still deliverable. */
-	of_platform_depopulate(dev);
-	flush_delayed_work(&afe->vote_work);
-	flush_delayed_work(&afe->port_work);
-
+	/* Close submission before draining work, including transport-down removal. */
 	spin_lock_irqsave(&q6afe_callback_lock, flags);
 	spin_lock(&afe->response_lock);
 	WRITE_ONCE(afe->stopping, true);
-	dev_set_drvdata(dev, NULL);
 	wake_up(&afe->wait);
 	if (afe->active_port)
 		wake_up(&afe->active_port->wait);
@@ -2415,7 +2410,16 @@ static void q6afe_remove(struct apr_device *adev)
 
 	cancel_delayed_work_sync(&afe->vote_work);
 	cancel_delayed_work_sync(&afe->port_work);
-	/* Drain the last sender before invalidating this generation's votes. */
+	/* Wait for an aborted sender before removing its child consumers. */
+	mutex_lock(&afe->lock);
+	mutex_unlock(&afe->lock);
+	of_platform_depopulate(dev);
+
+	spin_lock_irqsave(&q6afe_callback_lock, flags);
+	dev_set_drvdata(dev, NULL);
+	spin_unlock_irqrestore(&q6afe_callback_lock, flags);
+
+	/* Remote resources with unknown state still require a DSP service restart. */
 	mutex_lock(&afe->lock);
 	list_for_each_entry_safe(vote, tmp, &afe->late_votes, node) {
 		list_del(&vote->node);

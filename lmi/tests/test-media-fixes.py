@@ -1136,6 +1136,42 @@ static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
     return 0;
 }
 '''
+    # rpmsg_trysend does not invoke the RX callback inline. Deliver queued
+    # replies after the submitting CPU drops response_lock, as an IRQ would.
+    original_shim = shim
+    shim = shim.replace('#define spin_unlock_irqrestore(lock, flags) ((void)(flags), assert((lock)->held), (lock)->held = false)',
+                        'static void deliver_responses(void);\n#define spin_unlock_irqrestore(lock, flags) do { (void)(flags); assert((lock)->held); (lock)->held = false; deliver_responses(); } while (0)')
+    shim += r'''
+static int q6afe_callback(struct apr_device *, const struct apr_resp_pkt *);
+struct queued_response { struct apr_device *apr; struct apr_resp_pkt reply; unsigned char payload[8]; };
+static struct queued_response pending_responses[4];
+static unsigned response_count;
+static bool delivering;
+static int supply_response(struct apr_device *apr, const struct apr_resp_pkt *reply)
+{
+    struct q6afe *afe = dev_get_drvdata(&apr->dev);
+    if (!afe->response_lock.held) return q6afe_callback(apr, reply);
+    assert(response_count < ARRAY_SIZE(pending_responses));
+    struct queued_response *q = &pending_responses[response_count++];
+    q->apr = apr; q->reply = *reply;
+    assert(reply->payload_size >= 0 && (unsigned)reply->payload_size <= sizeof(q->payload));
+    memcpy(q->payload, reply->payload, reply->payload_size);
+    return 0;
+}
+static void deliver_responses(void)
+{
+    if (delivering) return;
+    delivering = true;
+    while (response_count) {
+        struct queued_response q = pending_responses[0];
+        memmove(pending_responses, pending_responses + 1, --response_count * sizeof(q));
+        q.reply.payload = q.payload;
+        callback_ret = q6afe_callback(q.apr, &q.reply);
+    }
+    delivering = false;
+}
+'''
+    send = send.replace('q6afe_callback(apr, &response)', 'supply_response(apr, &response)')
     main = r'''
 int main(void)
 {
@@ -1227,7 +1263,7 @@ int main(void)
           shim + structs + callback + send + helper + mutant + main, negative=True)
     # Isolate the pointer field on an unreadable page, while opcode and signed
     # length remain readable. This detects even evaluating data->payload early.
-    order_shim = shim.replace(
+    order_shim = original_shim.replace(
         "struct apr_resp_pkt { struct apr_hdr hdr; const void *payload; int payload_size; };",
         "struct apr_resp_pkt { struct apr_hdr hdr; char pad1[4096 - sizeof(struct apr_hdr)]; "
         "const void *payload; char pad2[4096 - sizeof(void *)]; int payload_size; };")
@@ -1472,7 +1508,7 @@ int main(void)
     mutant = helper.replace("/* A malformed success does not establish releasable ownership. */\n\t\t\tlist_add_tail(&vote->node, &afe->late_votes);\n\t\t\tvote = NULL;", "/* old zero-handle rejection discarded ownership */")
     assert mutant != helper
     run_c("AFE zero-handle error without isolation loses the unknown vote", shim + structs + callback + send + mutant + vote + unvote + worker + zero_main, negative=True)
-    return shim, structs, callback, helper, vote, unvote
+    return original_shim, structs, callback, helper, vote, unvote
 
 
 def va_clock_lifecycle():
@@ -2163,6 +2199,33 @@ int main(void)
     if (queued[0].token == queued[1].token || queued[1].token == queued[2].token) return 15;
     basic_response(&apr, &queued[0], queued[0].opcode, 3); /* closed slot stays closed */
     return 0;
+}
+'''
+    # The transport queues RX; rpmsg_trysend cannot call the consumer while
+    # response_lock is held. Keep the threaded mode's independent IRQ producer.
+    shim = shim.replace(
+        '#define spin_unlock_irqrestore(lock, flags) ((void)(flags), (void)pthread_mutex_unlock(&(lock)->mutex))',
+        'static void deliver_packet_responses(void);\n'
+        '#define spin_unlock_irqrestore(lock, flags) do { (void)(flags); '
+        'pthread_mutex_unlock(&(lock)->mutex); deliver_packet_responses(); } while (0)')
+    transport = transport.replace('static int apr_send_pkt(', 'static int deliver_packet(')
+    transport += r'''
+static _Thread_local struct apr_hdr pending_packet;
+static _Thread_local struct apr_device *pending_apr;
+static _Thread_local bool packet_pending, delivering_packet;
+static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
+{
+    assert(!packet_pending);
+    pending_packet = pkt->hdr; pending_apr = apr; packet_pending = true;
+    return 0;
+}
+static void deliver_packet_responses(void)
+{
+    if (!packet_pending || delivering_packet) return;
+    struct apr_pkt packet = { .hdr = pending_packet };
+    packet_pending = false; delivering_packet = true;
+    assert(!deliver_packet(pending_apr, &packet));
+    delivering_packet = false;
 }
 '''
     body = shim + structs + callback + transport + helper + vote + unvote + main
