@@ -808,14 +808,9 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 						ctrl->intr_mask);
 				break;
 			case SWRM_INTERRUPT_STATUS_READ_EN_RD_VALID_MISMATCH:
-				if (ctrl->version == SWRM_VERSION_1_5_1)
-					dev_dbg_ratelimited(ctrl->dev,
-						"%s: SWR read enable valid mismatch\n",
-						__func__);
-				else
-					dev_err_ratelimited(ctrl->dev,
-						"%s: SWR read enable valid mismatch\n",
-						__func__);
+				dev_err_ratelimited(ctrl->dev,
+					"%s: SWR read enable valid mismatch\n",
+					__func__);
 				ctrl->intr_mask &=
 					~SWRM_INTERRUPT_STATUS_READ_EN_RD_VALID_MISMATCH;
 				ctrl->reg_write(ctrl,
