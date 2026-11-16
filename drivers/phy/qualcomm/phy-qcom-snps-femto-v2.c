@@ -3,6 +3,7 @@
  * Copyright (c) 2020, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/suspend.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/err.h>
@@ -480,9 +481,15 @@ static int qcom_snps_hsphy_exit(struct phy *phy)
 {
 	struct qcom_snps_hsphy *hsphy = phy_get_drvdata(phy);
 
+	pm_pr_dbg("qcom_snps_hsphy %s exit reset enter\n", dev_name(&phy->dev));
 	reset_control_assert(hsphy->phy_reset);
+	pm_pr_dbg("qcom_snps_hsphy %s exit reset exit\n", dev_name(&phy->dev));
+	pm_pr_dbg("qcom_snps_hsphy %s exit clocks enter\n", dev_name(&phy->dev));
 	clk_bulk_disable_unprepare(hsphy->num_clks, hsphy->clks);
+	pm_pr_dbg("qcom_snps_hsphy %s exit clocks exit\n", dev_name(&phy->dev));
+	pm_pr_dbg("qcom_snps_hsphy %s exit regulators enter\n", dev_name(&phy->dev));
 	regulator_bulk_disable(ARRAY_SIZE(hsphy->vregs), hsphy->vregs);
+	pm_pr_dbg("qcom_snps_hsphy %s exit regulators exit\n", dev_name(&phy->dev));
 	hsphy->phy_initialized = false;
 
 	return 0;

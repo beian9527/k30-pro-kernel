@@ -8,6 +8,7 @@
  *	    Sebastian Andrzej Siewior <bigeasy@linutronix.de>
  */
 
+#include <linux/suspend.h>
 #include <linux/clk.h>
 #include <linux/version.h>
 #include <linux/module.h>
@@ -2558,20 +2559,28 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 			dwc3_enable_susphy(dwc, true);
 	}
 
+	pm_pr_dbg("dwc3 %s suspend_common role=%u enter\n", dev_name(dwc->dev), dwc->current_dr_role);
 	switch (dwc->current_dr_role) {
 	case DWC3_GCTL_PRTCAP_DEVICE:
 		if (pm_runtime_suspended(dwc->dev))
 			break;
 		ret = dwc3_gadget_suspend(dwc);
+		pm_pr_dbg("dwc3 %s gadget_suspend ret=%d\n", dev_name(dwc->dev), ret);
 		if (ret)
 			return ret;
+		pm_pr_dbg("dwc3 %s synchronize_irq enter\n", dev_name(dwc->dev));
 		synchronize_irq(dwc->irq_gadget);
+		pm_pr_dbg("dwc3 %s synchronize_irq exit\n", dev_name(dwc->dev));
+		pm_pr_dbg("dwc3 %s core_exit enter\n", dev_name(dwc->dev));
 		dwc3_core_exit(dwc);
+		pm_pr_dbg("dwc3 %s core_exit exit\n", dev_name(dwc->dev));
 		break;
 	case DWC3_GCTL_PRTCAP_HOST:
 		if (!PMSG_IS_AUTO(msg) &&
 		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit)) {
+			pm_pr_dbg("dwc3 %s core_exit enter\n", dev_name(dwc->dev));
 			dwc3_core_exit(dwc);
+			pm_pr_dbg("dwc3 %s core_exit exit\n", dev_name(dwc->dev));
 			break;
 		}
 
@@ -2601,19 +2610,25 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 
 		if (dwc->current_otg_role == DWC3_OTG_ROLE_DEVICE) {
 			ret = dwc3_gadget_suspend(dwc);
+			pm_pr_dbg("dwc3 %s gadget_suspend ret=%d\n", dev_name(dwc->dev), ret);
 			if (ret)
 				return ret;
+			pm_pr_dbg("dwc3 %s synchronize_irq enter\n", dev_name(dwc->dev));
 			synchronize_irq(dwc->irq_gadget);
+			pm_pr_dbg("dwc3 %s synchronize_irq exit\n", dev_name(dwc->dev));
 		}
 
 		dwc3_otg_exit(dwc);
+		pm_pr_dbg("dwc3 %s core_exit enter\n", dev_name(dwc->dev));
 		dwc3_core_exit(dwc);
+		pm_pr_dbg("dwc3 %s core_exit exit\n", dev_name(dwc->dev));
 		break;
 	default:
 		/* do nothing */
 		break;
 	}
 
+	pm_pr_dbg("dwc3 %s suspend_common ret=0\n", dev_name(dwc->dev));
 	return 0;
 }
 

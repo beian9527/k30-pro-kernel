@@ -4,6 +4,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/suspend.h>
 #include <net/mac80211.h>
 #include <net/cfg80211.h>
 #include <linux/etherdevice.h>
@@ -6763,9 +6764,13 @@ static void ath11k_mac_op_stop(struct ieee80211_hw *hw, bool suspend)
 	struct scan_chan_list_params *params;
 	int ret;
 
+	pm_pr_dbg("ath11k %s stop drain_tx enter\n", dev_name(ar->ab->dev));
 	ath11k_mac_drain_tx(ar);
+	pm_pr_dbg("ath11k %s stop drain_tx exit\n", dev_name(ar->ab->dev));
 
+	pm_pr_dbg("ath11k %s stop conf_mutex enter\n", dev_name(ar->ab->dev));
 	mutex_lock(&ar->conf_mutex);
+	pm_pr_dbg("ath11k %s stop conf_mutex exit\n", dev_name(ar->ab->dev));
 	ret = ath11k_mac_config_mon_status_default(ar, false);
 	if (ret)
 		ath11k_err(ar->ab, "failed to clear rx_filter for monitor status ring: (%d)\n",
@@ -6775,10 +6780,18 @@ static void ath11k_mac_op_stop(struct ieee80211_hw *hw, bool suspend)
 	ar->state = ATH11K_STATE_OFF;
 	mutex_unlock(&ar->conf_mutex);
 
+	pm_pr_dbg("ath11k %s stop scan.timeout enter\n", dev_name(ar->ab->dev));
 	cancel_delayed_work_sync(&ar->scan.timeout);
+	pm_pr_dbg("ath11k %s stop scan.timeout exit\n", dev_name(ar->ab->dev));
+	pm_pr_dbg("ath11k %s stop channel_update_work enter\n", dev_name(ar->ab->dev));
 	cancel_work_sync(&ar->channel_update_work);
+	pm_pr_dbg("ath11k %s stop channel_update_work exit\n", dev_name(ar->ab->dev));
+	pm_pr_dbg("ath11k %s stop regd_update_work enter\n", dev_name(ar->ab->dev));
 	cancel_work_sync(&ar->regd_update_work);
+	pm_pr_dbg("ath11k %s stop regd_update_work exit\n", dev_name(ar->ab->dev));
+	pm_pr_dbg("ath11k %s stop update_11d_work enter\n", dev_name(ar->ab->dev));
 	cancel_work_sync(&ar->ab->update_11d_work);
+	pm_pr_dbg("ath11k %s stop update_11d_work exit\n", dev_name(ar->ab->dev));
 
 	if (ar->state_11d == ATH11K_11D_PREPARING) {
 		ar->state_11d = ATH11K_11D_IDLE;
@@ -6803,9 +6816,12 @@ static void ath11k_mac_op_stop(struct ieee80211_hw *hw, bool suspend)
 
 	rcu_assign_pointer(ar->ab->pdevs_active[ar->pdev_idx], NULL);
 
+	pm_pr_dbg("ath11k %s stop synchronize_rcu enter\n", dev_name(ar->ab->dev));
 	synchronize_rcu();
+	pm_pr_dbg("ath11k %s stop synchronize_rcu exit\n", dev_name(ar->ab->dev));
 
 	atomic_set(&ar->num_pending_mgmt_tx, 0);
+	pm_pr_dbg("ath11k %s stop exit\n", dev_name(ar->ab->dev));
 }
 
 static int ath11k_mac_setup_vdev_params_mbssid(struct ath11k_vif *arvif,
@@ -7368,6 +7384,7 @@ static void ath11k_mac_op_remove_interface(struct ieee80211_hw *hw,
 	int ret;
 	int i;
 
+	pm_pr_dbg("ath11k %s remove_interface vdev=%u enter\n", dev_name(ab->dev), arvif->vdev_id);
 	cancel_delayed_work_sync(&arvif->connection_loss_work);
 	cancel_work_sync(&arvif->bcn_tx_work);
 
@@ -7411,6 +7428,8 @@ static void ath11k_mac_op_remove_interface(struct ieee80211_hw *hw,
 	}
 
 err_vdev_del:
+	pm_pr_dbg("ath11k %s remove_interface vdev=%u delete_ret=%d cleanup enter\n",
+		  dev_name(ab->dev), arvif->vdev_id, ret);
 	spin_lock_bh(&ar->data_lock);
 	list_del(&arvif->list);
 	spin_unlock_bh(&ar->data_lock);
@@ -7433,6 +7452,7 @@ err_vdev_del:
 	/* TODO: recalc traffic pause state based on the available vdevs */
 
 	mutex_unlock(&ar->conf_mutex);
+	pm_pr_dbg("ath11k %s remove_interface exit\n", dev_name(ab->dev));
 }
 
 /* FIXME: Has to be verified. */
