@@ -1645,70 +1645,154 @@ int main(void)
 def va_teardown_order():
     source = (ROOT / "sound/soc/codecs/lpass-va-macro.c").read_text()
     runtime = (ROOT / "drivers/base/power/runtime.c").read_text()
-    funcs = "\n".join(function(source, n) for n in ["va_macro_disable_clks", "va_macro_pds_exit"])
-    funcs += "\n".join(function(runtime, n) for n in ["pm_runtime_disable_action", "devm_pm_runtime_enable"])
     probe = function(source, "va_macro_probe")
-    pds = probe[probe.index("\tva->pds = lpass_macro_pds_init(dev);"):
-                probe.index('\tret = of_property_read_u32')]
-    setup = probe[probe.index('\tva->clks[0].id = "macro";'):
-                  probe.index('\tpm_runtime_set_autosuspend_delay')]
-    shim = COMMON + r'''
+    funcs = "\n".join(function(source, n) for n in (
+        "va_macro_disable_clks", "va_macro_pds_exit", "va_macro_runtime_suspend", "va_macro_runtime_resume"))
+    funcs += "\n".join(function(runtime, n) for n in ("pm_runtime_disable_action", "devm_pm_runtime_enable"))
+    shim = importlib.import_module("test-rest-fixes").BOUNDED_PTHREAD + COMMON + r'''
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((int)(intptr_t)(p))
+#define __iomem
+#define GFP_KERNEL 0
+#define VA_MACRO_CLK_DIV_2 2
+#define VA_MACRO_MCLK_FREQ 9600000
+#define CDC_VA_TOP_CSR_SWR_MIC_CTL0 0
+#define CDC_VA_TOP_CSR_SWR_MIC_CTL1 1
+#define CDC_VA_TOP_CSR_SWR_MIC_CTL2 2
+#define CDC_VA_SWR_MIC_CLK_SEL_0_1_MASK 1
+#define CDC_VA_SWR_MIC_CLK_SEL_0_1_DIV1 1
+#define CDC_VA_CLK_RST_CTRL_SWR_CONTROL 3
+#define CDC_VA_SWR_RESET_MASK 1
+#define CDC_VA_SWR_RESET_ENABLE 1
+#define CDC_VA_SWR_CLK_EN_MASK 2
+#define CDC_VA_SWR_CLK_ENABLE 2
+#define dev_err(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define dev_err_probe(d,e,...) (e)
+typedef uint32_t u32;
 struct clk { int dummy; };
 struct clk_bulk_data { const char *id; struct clk *clk; };
-struct device { void *data; };
-struct va_macro { struct device *dev; void *pds;
-    struct clk *macro, *dcodec, *mclk, *npl;
+struct device { void *data, *of_node; };
+struct platform_device { struct device dev; };
+struct regmap { bool cache_only, dirty; };
+struct va_macro { struct device *dev; void *pds; struct regmap *regmap;
+    struct clk *macro, *dcodec, *mclk, *npl, *fsgen;
+    int dmic_clk_div, hw; bool has_swr_master, has_npl_clk;
     struct clk_bulk_data clks[4]; bool clks_enabled; };
+struct va_macro_data { bool has_swr_master, has_npl_clk; int version; };
+static const struct va_macro_data match_data = {true, true, 1};
+static int va_regmap_config, va_macro_component_drv, va_macro_dais[1];
 struct action { void (*fn)(void *); void *data; };
 static struct action actions[8];
 static int count, registrations, fail_at;
-static bool pds_attached, runtime_enabled, component_bound, clocks_on;
-static void *lpass_macro_pds_init(struct device *dev) { pds_attached = true; return (void *)1; }
+static bool pds_attached, runtime_enabled, component_bound, clocks_on, teardown;
+static bool callback_active, callback_started;
+static _Thread_local bool in_callback;
+static pthread_t callback_thread;
+static sem_t callback_entered, resume_callback, disabling_pm;
+static struct clk test_clock;
+static struct regmap map;
+static void *devm_kzalloc(struct device *d, size_t size, int flags) { return calloc(1, size); }
+static struct clk *devm_clk_get(struct device *d, const char *name) { return &test_clock; }
+#define devm_clk_get_optional devm_clk_get
+static void *lpass_macro_pds_init(struct device *dev) { assert(!pds_attached); pds_attached = true; return (void *)1; }
 static void lpass_macro_pds_exit(void *pds)
-{ assert(pds_attached && !clocks_on && !runtime_enabled && !component_bound); pds_attached = false; }
-static void clk_bulk_disable_unprepare(int num, const struct clk_bulk_data *clks)
-{ assert(pds_attached && clocks_on); clocks_on = false; }
+{ assert(pds_attached && !clocks_on && !runtime_enabled && !component_bound && !callback_active); pds_attached = false; }
 static int devm_add_action_or_reset(struct device *dev, void (*fn)(void *), void *data)
 {
     if (++registrations == fail_at) { fn(data); return -ENOMEM; }
-    actions[count++] = (struct action){ fn, data }; return 0;
+    assert(count < 8); actions[count++] = (struct action){ fn, data }; return 0;
 }
-static void pm_runtime_enable(struct device *dev) { assert(!runtime_enabled); runtime_enabled = true; }
-static void pm_runtime_dont_use_autosuspend(void *dev) { }
-static void pm_runtime_disable(void *dev)
-{ assert(runtime_enabled && !component_bound); runtime_enabled = false; /* barrier drains callbacks */ }
-static void component_unregister(void *dev) { assert(component_bound); component_bound = false; }
+static int of_property_read_u32(void *node, const char *name, u32 *value) { return -ENOENT; }
+static int va_macro_validate_dmic_sample_rate(u32 rate, struct va_macro *va) { return 1; }
+static void *devm_platform_ioremap_resource(struct platform_device *p, int index) { return &map; }
+static void *devm_regmap_init_mmio(struct device *d, void *base, void *config) { return &map; }
+static void dev_set_drvdata(struct device *d, void *data) { d->data = data; }
+static void *dev_get_drvdata(struct device *d) { return d->data; }
+static const void *of_device_get_match_data(struct device *d) { return &match_data; }
+static int clk_set_rate(struct clk *c, unsigned rate) { return 0; }
+static void pm_runtime_set_autosuspend_delay(struct device *d, int delay) { assert(delay == 100); }
+static void pm_runtime_use_autosuspend(struct device *d) { }
+static void pm_runtime_enable(struct device *d) { assert(pds_attached && !runtime_enabled); runtime_enabled = true; }
+static void pm_runtime_dont_use_autosuspend(struct device *d) { }
+static void pm_runtime_disable(struct device *d)
+{
+    assert(runtime_enabled && !component_bound);
+    if (callback_started) {
+        sem_post(&disabling_pm);
+        assert(!pthread_join(callback_thread, NULL));
+        callback_started = false;
+    }
+    assert(!callback_active); runtime_enabled = false;
+}
+static int clk_bulk_prepare_enable(int num, struct clk_bulk_data *clks)
+{ assert(pds_attached && runtime_enabled && !clocks_on); clocks_on = true; return 0; }
+static void clk_bulk_disable_unprepare(int num, const struct clk_bulk_data *clks)
+{ assert(pds_attached && clocks_on && (!teardown || in_callback || !runtime_enabled)); clocks_on = false; }
+static void regcache_cache_only(struct regmap *m, bool b) { m->cache_only = b; }
+static void regcache_mark_dirty(struct regmap *m) { m->dirty = true; }
+static int regcache_sync(struct regmap *m) { assert(clocks_on); m->dirty = false; return 0; }
+static int va_macro_runtime_resume(struct device *d);
+static int va_macro_runtime_suspend(struct device *d);
+static int pm_runtime_resume_and_get(struct device *d) { assert(runtime_enabled); return va_macro_runtime_resume(d); }
+static int pm_runtime_put_autosuspend(struct device *d) { return 0; }
+static int pm_runtime_put_sync_suspend(struct device *d) { return va_macro_runtime_suspend(d); }
+static void lpass_macro_set_codec_version(int version) { }
+static int va_macro_set_lpass_codec_version(struct va_macro *va) { return 0; }
+static int regmap_update_bits(struct regmap *m, int reg, int mask, int value) { assert(clocks_on); return 0; }
+static void component_unregister(void *dev) { assert(component_bound && runtime_enabled); component_bound = false; }
+static int devm_snd_soc_register_component(struct device *d, const void *drv, const void *dais, size_t num)
+{ assert(runtime_enabled && clocks_on && !component_bound); component_bound = true; return devm_add_action_or_reset(d, component_unregister, d); }
+static int va_macro_register_fsgen_output(struct va_macro *va) { return 0; }
+static struct clk *devm_clk_hw_get_clk(struct device *d, void *hw, const char *name) { return &test_clock; }
 static void unwind(void)
 { while (count) { struct action a = actions[--count]; a.fn(a.data); } }
+static void *unwind_thread(void *arg) { unwind(); return NULL; }
+static void *pending_callback(void *arg)
+{
+    in_callback = true; callback_active = true;
+    sem_post(&callback_entered); sem_wait(&resume_callback);
+    assert(!va_macro_runtime_suspend(arg));
+    callback_active = false; return NULL;
+}
 '''
-    configure = '\nstatic int configure(struct va_macro *va)\n{\n int ret; struct device *dev = va->dev;\n' + pds + setup + '\n ret = devm_pm_runtime_enable(dev); if (ret) goto err;\n return 0;\nerr: return ret;\n}\n'
     main = r'''
 int main(void)
 {
-    for (int failure = 0; failure <= 3; failure++) {
-        struct device dev;
-        struct va_macro va = { .dev = &dev };
-        dev.data = &va; count = registrations = 0; fail_at = failure;
-        pds_attached = runtime_enabled = component_bound = clocks_on = false;
-        int ret = configure(&va);
-        if (ret != (failure ? -ENOMEM : 0)) return 1;
+    for (int failure = 0; failure <= 4; failure++) {
+        struct platform_device pdev = {0};
+        count = registrations = 0; fail_at = failure;
+        pds_attached = runtime_enabled = component_bound = clocks_on = teardown = false;
+        int ret = va_macro_probe(&pdev);
+        assert(ret == (failure ? -ENOMEM : 0));
+        struct va_macro *va = pdev.dev.data;
+        teardown = true;
         if (!ret) {
-            clocks_on = va.clks_enabled = true;
-            component_bound = true;
-            assert(!devm_add_action_or_reset(&dev, component_unregister, &dev));
-        }
-        unwind();
-        if (pds_attached || runtime_enabled || component_bound || clocks_on || va.clks_enabled)
-            return 2;
+            assert(registrations == 4 && runtime_enabled && component_bound && clocks_on);
+            sem_init(&callback_entered, 0, 0); sem_init(&resume_callback, 0, 0); sem_init(&disabling_pm, 0, 0);
+            callback_started = true;
+            assert(!pthread_create(&callback_thread, NULL, pending_callback, &pdev.dev));
+            sem_wait(&callback_entered);
+            pthread_t remover; assert(!pthread_create(&remover, NULL, unwind_thread, NULL));
+            sem_wait(&disabling_pm);
+            assert(callback_active && clocks_on && pds_attached);
+            sem_post(&resume_callback); assert(!pthread_join(remover, NULL));
+        } else { unwind(); }
+        assert(!pds_attached && !runtime_enabled && !component_bound && !clocks_on && !callback_active);
+        if (va) { assert(!va->clks_enabled); free(va); }
     }
     return 0;
 }
 '''
-    run_c("VA managed teardown drains runtime PM and clocks before domains", shim + funcs + configure + main)
-    mutant = main.replace("        unwind();", "        if (!ret) va_macro_pds_exit(va.pds);\n        unwind();")
-    run_c("VA old remove detaches active clock domains early", shim + funcs + configure + mutant, negative=True)
+    run_c("VA full production probe + real runtime callbacks + devres LIFO and callback drain", shim + funcs + probe + main)
+    registration = '\tret = devm_pm_runtime_enable(dev);'
+    assert probe.count(registration) == 1
+    mutant = probe.replace(registration, '\tret = 0; /* devm_pm_runtime_enable removed */')
+    run_c("VA deleting production PM registration", shim + funcs + mutant + main, negative=True)
+    block = '\tret = devm_pm_runtime_enable(dev);\n\tif (ret)\n\t\tgoto err;\n'
+    assert probe.count(block) == 1
+    mutant = probe.replace(block, '').replace('\tva->clks[0].id = "macro";', block + '\tva->clks[0].id = "macro";')
+    run_c("VA moving production PM registration before clock release action", shim + funcs + mutant + main, negative=True)
 
 
 def tfa_cache_contract():
