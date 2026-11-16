@@ -286,6 +286,7 @@ struct smb_init_register {
  * @icl_user_ua:	Userspace input current cap in uA
  * @icl_user_set:	Whether a userspace cap is in effect
  * @ready:		Charge limits and protection checks are complete
+ * @removing:		Teardown has stopped accepting setters
  * @apsd_retries:	APSD reruns for the current connection
  * @status_retries:	Consecutive failures to reconcile the input current limit
  * @status_change_work: Worker to handle plug/unplug events
@@ -308,6 +309,7 @@ struct smb_chip {
 	unsigned int icl_user_ua;
 	bool icl_user_set;
 	bool ready;
+	bool removing;
 	unsigned int apsd_retries;
 	unsigned int status_retries;
 
@@ -832,7 +834,7 @@ static int smb_set_user_current_limit(struct smb_chip *chip, unsigned int val)
 	}
 
 	mutex_lock(&chip->icl_user_lock);
-	if (!chip->ready) {
+	if (!chip->ready || chip->removing) {
 		rc = -EAGAIN;
 		goto out_unlock;
 	}
@@ -850,16 +852,14 @@ static int smb_set_user_current_limit(struct smb_chip *chip, unsigned int val)
 			chip->icl_user_set = true;
 		}
 	}
+	if (!rc) {
+		if (val == chip->icl_max_ua)
+			schedule_delayed_work(&chip->status_change_work, 0);
+		power_supply_changed(chip->chg_psy);
+	}
 out_unlock:
 	mutex_unlock(&chip->icl_user_lock);
-	if (rc < 0)
-		return rc;
-
-	if (val == chip->icl_max_ua)
-		schedule_delayed_work(&chip->status_change_work, 0);
-
-	power_supply_changed(chip->chg_psy);
-	return 0;
+	return rc;
 }
 
 static void smb_disable_status_change_work(void *data)
@@ -868,6 +868,7 @@ static void smb_disable_status_change_work(void *data)
 
 	/* Stop sysfs writers before draining work and unregistering the PSY. */
 	mutex_lock(&chip->icl_user_lock);
+	chip->removing = true;
 	WRITE_ONCE(chip->ready, false);
 	mutex_unlock(&chip->icl_user_lock);
 	disable_delayed_work_sync(&chip->status_change_work);
@@ -1080,20 +1081,18 @@ static int smb_set_charge_behaviour(struct smb_chip *chip, int val)
 	}
 
 	mutex_lock(&chip->icl_user_lock);
-	if (!chip->ready) {
+	if (!chip->ready || chip->removing) {
 		rc = -EAGAIN;
 		goto out_unlock;
 	}
 	rc = regmap_update_bits(chip->regmap,
 				chip->base + CHARGING_ENABLE_CMD,
 				CHARGING_ENABLE_CMD_BIT, enable);
+	if (!rc)
+		power_supply_changed(chip->chg_psy);
 out_unlock:
 	mutex_unlock(&chip->icl_user_lock);
-	if (rc < 0)
-		return rc;
-
-	power_supply_changed(chip->chg_psy);
-	return 0;
+	return rc;
 }
 
 static int smb_get_property(struct power_supply *psy,
