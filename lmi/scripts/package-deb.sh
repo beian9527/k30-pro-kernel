@@ -15,6 +15,7 @@
 #   postrm: triggers /etc/kernel/postrm.d/*
 
 set -euo pipefail
+umask 022
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$REPO_ROOT/lmi/scripts/source-state.sh"
@@ -511,6 +512,14 @@ print(sum((p.stat().st_size + 1023) // 1024 if p.is_file() and not p.is_symlink(
 PY
 )
 sed -i "s/^Installed-Size:.*/Installed-Size: $INSTALLED_SIZE/" "$PKG_DIR/DEBIAN/control"
+
+# Normalize copied module modes too (cp -a preserves their original modes).
+# Match dh_fixperms: directories/executables 0755, other files 0644.
+find "${PKG_DIR}" -type d -exec chmod 0755 {} +
+find "${PKG_DIR}" -type f -perm /111 -exec chmod 0755 {} +
+find "${PKG_DIR}" -type f ! -perm /111 -exec chmod 0644 {} +
+chmod 0644 "${PKG_DIR}/DEBIAN/control" "${DOC_DIR}/changelog.Debian.gz"
+chmod 0755 "${PKG_DIR}/DEBIAN/prerm" "${PKG_DIR}/DEBIAN/postinst" "${PKG_DIR}/DEBIAN/postrm"
 
 # 7. Pin mtimes so dpkg-deb produces a reproducible archive (the ar member
 #    timestamps and every payload file derive from these mtimes).

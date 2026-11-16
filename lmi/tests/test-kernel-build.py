@@ -6,12 +6,14 @@ only compilation is substituted. Real Kconfig checks run separately.
 """
 
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tarfile
 import unittest
 
 
@@ -126,6 +128,7 @@ class KernelBuildTests(unittest.TestCase):
 
     def package(self, *args):
         return self.run_script('package-deb.sh', *args)
+
     def test_conflicts_tool_error_is_fatal(self):
         self.ok(self.build())
         paste = self.base / 'bin/paste'
@@ -134,6 +137,7 @@ class KernelBuildTests(unittest.TestCase):
         result = self.package()
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(list(self.out.glob('*.deb')))
+
     def test_completion_hash_failure_never_publishes_stamp(self):
         real_python = shutil.which('python3')
         wrapper = self.base / 'bin/python3'
@@ -148,6 +152,7 @@ class KernelBuildTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse((self.out / '.build-complete').exists())
         self.assertFalse(list(self.out.glob('.build-complete.*')))
+
     def test_unknown_fragment_values_and_help_pseudo_symbols(self):
         fragment = self.base / 'unknown.config'
         for symbol in ('UNKNOWN', 'select', 'if'):
@@ -156,6 +161,7 @@ class KernelBuildTests(unittest.TestCase):
                     fragment.write_text(f'CONFIG_{symbol}={value}\n')
                     self.assert_rejected(self.build('--dry-run', '-c', str(fragment)),
                                          'no Kconfig entry declares')
+
     def test_legacy_drift_cannot_waive_security_changes(self):
         config = self.base / 'legacy.config'
         config.write_text('CONFIG_SECURITY=y\nCONFIG_CC_VERSION_TEXT="gcc old"\n')
@@ -172,6 +178,28 @@ class KernelBuildTests(unittest.TestCase):
              '--ledger', str(ledger), '--config', str(config), '--allow-legacy-drift'],
             capture_output=True, text=True, timeout=5)
         self.assert_rejected(result, 'Unregistered kernel configuration')
+
+    def test_package_modes_and_bytes_ignore_callers_umask(self):
+        self.ok(self.build())
+        snapshots = []
+        for mask in (0o022, 0o002, 0o077):
+            previous = os.umask(mask)
+            try:
+                self.ok(self.package())
+            finally:
+                os.umask(previous)
+            deb = next(self.out.glob('*.deb'))
+            snapshots.append(deb.read_bytes())
+            control = subprocess.run(['dpkg-deb', '--ctrl-tarfile', str(deb)],
+                                     capture_output=True, check=True, timeout=15)
+            # Inspect the package itself: an extracting filesystem may impose
+            # inherited ACLs or mount modes on newly created files.
+            with tarfile.open(fileobj=io.BytesIO(control.stdout)) as archive:
+                self.assertEqual(archive.getmember('./control').mode, 0o644)
+                for name in ('prerm', 'postinst', 'postrm'):
+                    self.assertEqual(archive.getmember('./' + name).mode, 0o755)
+        self.assertEqual(snapshots[0], snapshots[1])
+        self.assertEqual(snapshots[0], snapshots[2])
 
     def register_config(self):
         config = self.out / '.config'
