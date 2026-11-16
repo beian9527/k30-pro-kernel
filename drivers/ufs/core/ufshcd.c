@@ -6563,9 +6563,8 @@ static bool ufshcd_is_wb_buf_lifetime_available(struct ufs_hba *hba)
 	}
 
 	if (lifetime == UFS_WB_EXCEED_LIFETIME) {
-		dev_info_ratelimited(hba->dev,
-				     "%s: WriteBooster disabled, buffer lifetime exhausted 0x%02X\n",
-				     __func__, lifetime);
+		dev_err(hba->dev, "%s: WB buf lifetime is exhausted 0x%02X\n",
+			__func__, lifetime);
 		return false;
 	}
 
@@ -8585,19 +8584,14 @@ static void ufshcd_wb_probe(struct ufs_hba *hba, const u8 *desc_buf)
 	 */
 	if (!(dev_info->wspecversion >= 0x310 ||
 	      dev_info->wspecversion == 0x220 ||
-	     (hba->dev_quirks & UFS_DEVICE_QUIRK_SUPPORT_EXTENDED_FEATURES))) {
-		dev_dbg(hba->dev, "WriteBooster unsupported by UFS version 0x%x\n",
-			dev_info->wspecversion);
+	     (hba->dev_quirks & UFS_DEVICE_QUIRK_SUPPORT_EXTENDED_FEATURES)))
 		goto wb_disabled;
-	}
 
 	ext_ufs_feature = get_unaligned_be32(desc_buf +
 					DEVICE_DESC_PARAM_EXT_UFS_FEATURE_SUP);
 
-	if (!(ext_ufs_feature & UFS_DEV_WRITE_BOOSTER_SUP)) {
-		dev_dbg(hba->dev, "WriteBooster not advertised by device\n");
+	if (!(ext_ufs_feature & UFS_DEV_WRITE_BOOSTER_SUP))
 		goto wb_disabled;
-	}
 
 	/*
 	 * WB may be supported but not configured while provisioning. The spec
@@ -8614,10 +8608,8 @@ static void ufshcd_wb_probe(struct ufs_hba *hba, const u8 *desc_buf)
 
 	if (dev_info->wb_buffer_type == WB_BUF_MODE_SHARED) {
 		if (!get_unaligned_be32(desc_buf +
-				   DEVICE_DESC_PARAM_WB_SHARED_ALLOC_UNITS)) {
-			dev_dbg(hba->dev, "WriteBooster shared buffer not allocated\n");
+				   DEVICE_DESC_PARAM_WB_SHARED_ALLOC_UNITS))
 			goto wb_disabled;
-		}
 	} else {
 		for (lun = 0; lun < UFS_UPIU_MAX_WB_LUN_ID; lun++) {
 			d_lu_wb_buf_alloc = 0;
@@ -8632,10 +8624,8 @@ static void ufshcd_wb_probe(struct ufs_hba *hba, const u8 *desc_buf)
 			}
 		}
 
-		if (!d_lu_wb_buf_alloc) {
-			dev_dbg(hba->dev, "WriteBooster dedicated buffer not allocated\n");
+		if (!d_lu_wb_buf_alloc)
 			goto wb_disabled;
-		}
 	}
 
 	if (!ufshcd_is_wb_buf_lifetime_available(hba))
