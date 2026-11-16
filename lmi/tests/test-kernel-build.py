@@ -141,6 +141,22 @@ class KernelBuildTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse((self.out / '.build-complete').exists())
         self.assertFalse(list(self.out.glob('.build-complete.*')))
+    def test_legacy_drift_cannot_waive_security_changes(self):
+        config = self.base / 'legacy.config'
+        config.write_text('CONFIG_SECURITY=y\nCONFIG_CC_VERSION_TEXT="gcc old"\n')
+        digest = subprocess.run(
+            ['python3', str(self.scripts / 'kernel_ledger.py'), 'hash-config',
+             str(config), '--abi', '37', '--raw'], check=True, capture_output=True, text=True,
+            timeout=5).stdout.strip()
+        ledger = self.base / 'legacy.ledger'
+        ledger.write_text(f'37 | 7.3.3-lmi37 | {self.commit} | {digest} | '
+                          '2026-11-14 | current | legacy fixture\n')
+        config.write_text('CONFIG_SECURITY=n\nCONFIG_CC_VERSION_TEXT="gcc old"\n')
+        result = subprocess.run(
+            ['python3', str(self.scripts / 'kernel_ledger.py'), 'verify-config',
+             '--ledger', str(ledger), '--config', str(config), '--allow-legacy-drift'],
+            capture_output=True, text=True, timeout=5)
+        self.assert_rejected(result, 'Unregistered kernel configuration')
 
     def register_config(self):
         config = self.out / '.config'

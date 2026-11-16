@@ -57,8 +57,8 @@ Rows registered before ABI 38 were hashed the old way (raw ``.config``).
 Backwards-compatible policy:
 
 * superseded legacy rows are historical records and are never re-verified;
-* a *current* legacy row is still verified with the raw hash, and if only the
-  toolchain lines differ it is accepted with an explicit transition warning;
+* legacy rows must match their recorded raw hash or a recorded normalized hash;
+  a raw-only mismatch cannot identify which configuration keys changed;
 * every row from ABI 38 on must match the normalized hash.
 
 Use ``hash-config`` to compute the value to register for a new ABI::
@@ -250,15 +250,6 @@ class ConfigVerification:
         if self.ok:
             if self.scheme == "normalized":
                 return [f"  [OK] .config SHA256 verified (normalized): {self.normalized_sha256}"]
-            if self.scheme == "raw-drift":
-                return [
-                    f"  [WARN] legacy ABI {self.entry.abi} records a raw .config hash that "
-                    "embeds the compiler version;",
-                    f"         this toolchain produced {self.raw_sha256} instead. Configuration "
-                    "content cannot be verified.",
-                    "         Accepted for dry-run only; register the next ABI with "
-                    "'kernel_ledger.py hash-config --abi <target-ABI>' (ABI-01).",
-                ]
             if self.scheme == "raw":
                 return [
                     f"  [OK] .config SHA256 verified (legacy raw scheme): {self.raw_sha256}",
@@ -473,10 +464,8 @@ def verify_config(
 
     Legacy rows (ABI < NORMALIZED_HASH_MIN_ABI) stored the raw .config hash,
     which embeds CONFIG_CC_VERSION_TEXT and therefore cannot be reproduced on a
-    different toolchain (ABI-01).  *allow_legacy_drift* lets a dry-run report
-    that situation instead of failing; real builds and packaging keep the
-    strict comparison until the next ABI is registered with the normalized
-    scheme.
+    different toolchain (ABI-01). A mismatch alone is not evidence of toolchain
+    drift. The deprecated *allow_legacy_drift* argument cannot waive it.
     """
     raw = config_sha256(config_path, raw=True)
     normalized = config_sha256(config_path, abi=entry.abi)
@@ -490,8 +479,6 @@ def verify_config(
         # Transitional window: the row was computed on the same configuration
         # with a different compiler build.  Accept, but say so loudly.
         return ConfigVerification(True, "raw-normalized", raw, normalized, entry)
-    if allow_legacy_drift:
-        return ConfigVerification(True, "raw-drift", raw, normalized, entry)
     return ConfigVerification(False, "raw", raw, normalized, entry)
 
 
@@ -656,8 +643,7 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument(
         "--allow-legacy-drift",
         action="store_true",
-        help="accept a legacy (ABI<38) raw-hash mismatch; dry-run only (the raw hash is "
-        "compiler-version dependent)",
+        help="deprecated compatibility option; legacy mismatches still fail verification",
     )
     verify.set_defaults(func=_cmd_verify_config)
     return parser

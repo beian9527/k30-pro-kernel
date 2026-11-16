@@ -269,13 +269,6 @@ validate_config_sha256() {
 		if [ $BYPASS_LEDGER -eq 1 ]; then
 			args+=(--bypass)
 		fi
-		# Legacy ABI rows recorded a compiler-dependent raw hash.  A dry-run only
-		# generates the config (CI uses that to verify the next ABI's hash), so a
-		# toolchain drift is reported instead of blocking the run; a real build
-		# keeps the strict comparison (ABI-01).
-		if [ $DRY_RUN -eq 1 ]; then
-			args+=(--allow-legacy-drift)
-		fi
 		"${LEDGER_CLI[@]}" "${args[@]}"
 	fi
 }
