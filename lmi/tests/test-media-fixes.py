@@ -546,14 +546,12 @@ int main(void)
 
 
 def afe_mi2s_startup_errors():
-    source = (ROOT / "sound/soc/qcom/sm8250.c").read_text()
-    real = function(source, "sm8250_snd_startup")
-    ports = ["PRIMARY_MI2S_RX", "SECONDARY_MI2S_RX", "TERTIARY_MI2S_RX",
-             "QUINARY_MI2S_RX", "LPI_MI2S_RX_0", "LPI_MI2S_TX_3"]
-    clocks = ["PRI", "SEC", "TER", "QUI", "INT0", "INT3"]
-    defines = "\n".join(f"#define {name} {i + 1}" for i, name in enumerate(ports))
-    defines += "\n" + "\n".join(f"#define Q6AFE_LPASS_CLK_ID_{name}_MI2S_IBIT {i + 20}" for i, name in enumerate(clocks))
-    shim = COMMON + r'''
+    source=(ROOT/'sound/soc/qcom/sm8250.c').read_text()
+    ports=['PRIMARY_MI2S_RX','SECONDARY_MI2S_RX','TERTIARY_MI2S_RX','QUINARY_MI2S_RX','LPI_MI2S_RX_0','LPI_MI2S_TX_3']
+    clocks=['PRI','SEC','TER','QUI','INT0','INT3']
+    defines='\n'.join(f'#define {p} {i+1}' for i,p in enumerate(ports))+'\n'
+    defines+='\n'.join(f'#define Q6AFE_LPASS_CLK_ID_{p}_MI2S_IBIT {20+i}' for i,p in enumerate(clocks))+'\n'
+    shim=COMMON+r'''
 #define SND_SOC_DAIFMT_BP_FP 1
 #define SND_SOC_DAIFMT_BC_FC 2
 #define SND_SOC_DAIFMT_NB_NF 4
@@ -561,39 +559,71 @@ def afe_mi2s_startup_errors():
 #define SNDRV_PCM_STREAM_PLAYBACK 0
 #define SNDRV_PCM_STREAM_CAPTURE 1
 #define MI2S_BCLK_RATE 1536000
+#define AFE_PORT_MAX 256
 struct snd_soc_dai { int id; };
-struct snd_soc_pcm_runtime { struct snd_soc_dai *cpu, *codec; };
-struct snd_pcm_substream { struct snd_soc_pcm_runtime *rtd; };
+struct sm8250_snd_data { bool stream_prepared[AFE_PORT_MAX]; unsigned int mi2s_clk_id[AFE_PORT_MAX]; };
+struct snd_soc_pcm_runtime { struct snd_soc_dai *cpu, *codec; void *dev; struct sm8250_snd_data *card; };
+struct snd_pcm_substream { struct snd_soc_pcm_runtime *rtd; int stream; };
+struct snd_pcm_hw_params { int unused; };
 #define snd_soc_substream_to_rtd(s) ((s)->rtd)
-#define snd_soc_rtd_to_cpu(r, i) ((r)->cpu)
-#define snd_soc_rtd_to_codec(r, i) ((r)->codec)
-static int error, formats, sdw_calls, clock_calls;
-static int snd_soc_dai_set_sysclk(struct snd_soc_dai *d, int id, int rate, int dir)
-{ clock_calls++; assert(rate == MI2S_BCLK_RATE); return error; }
-static void snd_soc_dai_set_fmt(struct snd_soc_dai *d, unsigned int f) { formats++; }
-static int qcom_snd_sdw_startup(struct snd_pcm_substream *s) { sdw_calls++; return 0; }
-'''
-    main = r'''
-int main(void)
+#define snd_soc_rtd_to_cpu(r,i) ((r)->cpu)
+#define snd_soc_rtd_to_codec(r,i) ((r)->codec)
+#define snd_soc_card_get_drvdata(c) (c)
+#define for_each_rtd_codec_dais(r,i,d) for(i=0;i<2 && ((d)=&(r)->codec[i]);i++)
+static int clk_on, fmt_calls, fmt_fail, enable_error, disable_error, disables, warnings, sdw_calls;
+#define dev_err(...) (warnings++)
+static int snd_soc_dai_set_sysclk(struct snd_soc_dai *d,int id,int rate,int dir)
 {
-    struct snd_soc_dai cpu, codec;
-    struct snd_soc_pcm_runtime rtd = { &cpu, &codec };
-    struct snd_pcm_substream sub = { &rtd };
-    int faults[] = { -ETIMEDOUT, -EAGAIN, -ENOMEM, -EINVAL, 0 };
-    for (cpu.id = 1; cpu.id <= 6; cpu.id++) {
-        for (unsigned int n = 0; n < ARRAY_SIZE(faults); n++) {
-            error = faults[n]; formats = sdw_calls = clock_calls = 0;
-            assert(sm8250_snd_startup(&sub) == error);
-            assert(clock_calls == 1 && formats == (error ? 0 : 2) && sdw_calls == !error);
-        }
-    }
-    return 0;
+ assert(id==d->id+19); assert(dir==(d->id==6));
+ if(rate) { if(enable_error) return enable_error; assert(rate==MI2S_BCLK_RATE); clk_on=1; }
+ else { disables++; if(disable_error) return disable_error; clk_on=0; }
+ return 0;
+}
+static int snd_soc_dai_set_fmt(struct snd_soc_dai *d,unsigned int f)
+{ return ++fmt_calls==fmt_fail ? -EREMOTEIO : 0; }
+static int qcom_snd_sdw_startup(struct snd_pcm_substream *s) { sdw_calls++;return 0; }
+static int qcom_snd_sdw_hw_free(struct snd_pcm_substream *s,bool *prepared) { return 0; }
+'''
+    funcs=function(source,'sm8250_snd_hw_params')+function(source,'sm8250_snd_hw_free')
+    main=r'''
+int main(void) {
+ struct snd_soc_dai cpu,codec[2]={{0},{0}};
+ struct sm8250_snd_data data={0};
+ struct snd_soc_pcm_runtime rtd={.cpu=&cpu,.codec=codec,.card=&data};
+ struct snd_pcm_substream sub={.rtd=&rtd};struct snd_pcm_hw_params params={0};
+ int cases=0;
+ for(cpu.id=1;cpu.id<=6;cpu.id++) {
+  sub.stream=cpu.id==6;
+  for(fmt_fail=1;fmt_fail<=3;fmt_fail++) {
+   fmt_calls=disables=0; enable_error=disable_error=0;
+   int ret=sm8250_snd_hw_params(&sub,&params);
+   assert(ret==-EREMOTEIO && !clk_on && disables==1 && !data.mi2s_clk_id[cpu.id]);cases++;
+  }
+  fmt_calls=0;fmt_fail=0;enable_error=-ETIMEDOUT;disables=0;
+  assert(sm8250_snd_hw_params(&sub,&params)==-ETIMEDOUT && !fmt_calls && !disables);
+  enable_error=0; assert(!sm8250_snd_hw_params(&sub,&params) && clk_on);
+  /* ASoC invokes machine hw_free if the subsequent codec hw_params fails. */
+  assert(!sm8250_snd_hw_free(&sub) && !clk_on && !data.mi2s_clk_id[cpu.id]);
+  int old_disables=disables; assert(!sm8250_snd_hw_free(&sub) && disables==old_disables);
+ }
+ cpu.id=1;sub.stream=0;fmt_calls=0;fmt_fail=2;disable_error=-EIO;warnings=0;
+ assert(sm8250_snd_hw_params(&sub,&params)==-EREMOTEIO && clk_on && warnings==1 && data.mi2s_clk_id[1]);
+ disable_error=0;assert(!sm8250_snd_hw_free(&sub) && !clk_on);
+ cpu.id=100;fmt_calls=0;assert(!sm8250_snd_hw_params(&sub,&params) && !fmt_calls);
+ printf("%d CPU/codec set_fmt faults: errno preserved, BCLK rolled back; 6 clock enable faults propagated\n",cases);
+ puts("6 downstream hw_params rollback + repeated hw_free: PASS; rollback error visible/original errno preserved: PASS");
+ return 0;
 }
 '''
-    run_c("SM8250 six MI2S startups propagate CLOCK_SET timeout/DSP/transport errors", shim + defines + real + main)
-    mutant = real.replace("\t\tif (ret)\n\t\t\treturn ret;", "\t\t(void)ret;")
-    assert mutant != real
-    run_c("SM8250 original startup swallows CLOCK_SET failure", shim + defines + mutant + main, negative=True)
+    run_c('G14 machine hw_params/hw_free error unwind',shim+defines+funcs+main)
+    mutant=funcs.replace('\t\tif (ret)\n\t\t\tgoto err_disable_bclk;', '\t\t(void)ret;')
+    assert mutant != funcs
+    run_c('G14 swallowed codec format error rejected',shim+defines+mutant+main,negative=True)
+    assert '.hw_params = sm8250_snd_hw_params' in source
+    core=(ROOT/'sound/soc/soc-pcm.c').read_text()
+    assert 'soc_pcm_hw_clean(rtd, substream, 1)' in function(core,'__soc_pcm_hw_params')
+    assert 'snd_soc_link_hw_free(substream, rollback)' in function(core,'soc_pcm_hw_clean')
+    print('G14 production ops and ASoC downstream hw_params -> machine hw_free wiring: PASS')
 
 
 def afe_service_readiness():
@@ -1967,6 +1997,9 @@ static int regmap_write(struct regmap *m, unsigned int reg, unsigned int value)
 }
 static int tfa9874_write_init_sequence(struct device *dev, struct regmap *m, unsigned int revision)
 { return mode == 6 ? -EIO : 0; }
+/* Cache policy itself is executed separately by tfa_cache_contract. */
+static int tfa9874_init_cache(struct regmap *m)
+{ assert(m->live && !m->bypass && !component_bound); return mode == 11 ? -EIO : 0; }
 static void gpiod_set_value_cansleep(struct gpio_desc *g, int value) { assert(g); g->asserted = value; }
 static void unwind(struct device *dev)
 {
@@ -1980,7 +2013,7 @@ static void unwind(struct device *dev)
     main = r'''
 int main(void)
 {
-    int errors[] = { 0, 0, -EIO, -ENOMEM, -EIO, -ENODEV, -EIO, -EIO, 0, -ENOMEM, 0 };
+    int errors[] = { 0, 0, -EIO, -ENOMEM, -EIO, -ENODEV, -EIO, -EIO, 0, -ENOMEM, 0, -EIO };
     for (mode = 0; mode < (int)ARRAY_SIZE(errors); mode++) {
         struct i2c_client i2c = {0};
         count = powerdowns = 0; component_bound = false;

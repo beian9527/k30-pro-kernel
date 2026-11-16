@@ -124,6 +124,7 @@ static int tfa9874_set_tdm_bitwidth(struct snd_soc_component *component,
 static int tfa9874_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 {
 	struct snd_soc_component *component = dai->component;
+	struct tfa9874 *tfa9874 = snd_soc_component_get_drvdata(component);
 	unsigned int clkinv, delay;
 	int ret;
 
@@ -156,14 +157,27 @@ static int tfa9874_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 		return -EINVAL;
 	}
 
+	/* Retry any cached write which previously failed on the I2C bus. */
+	ret = regcache_sync(tfa9874->regmap);
+	if (ret)
+		return ret;
+
 	ret = snd_soc_component_update_bits(component, TFA9874_TDM_CONFIG0,
 					     TFA9874_TDM_CONFIG0_TDMCLINV, clkinv);
 	if (ret < 0)
-		return ret;
+		goto err_dirty;
 
 	ret = snd_soc_component_update_bits(component, TFA9874_TDM_CONFIG1,
 					     TFA9874_TDM_CONFIG1_TDMDEL, delay);
-	return ret < 0 ? ret : 0;
+	if (ret < 0)
+		goto err_dirty;
+
+	return 0;
+
+err_dirty:
+	/* regmap updates its cache before attempting the hardware write. */
+	regcache_mark_dirty(tfa9874->regmap);
+	return ret;
 }
 
 static int tfa9874_hw_params(struct snd_pcm_substream *substream,
@@ -384,6 +398,24 @@ static const struct regmap_config tfa9874_regmap = {
 	.volatile_reg = tfa9874_volatile_reg,
 	.cache_type = REGCACHE_RBTREE,
 };
+
+static int tfa9874_init_cache(struct regmap *regmap)
+{
+	unsigned int reg, val;
+	int ret;
+
+	/* Bypassed initialization left no cached runtime register values. */
+	for (reg = TFA9874_SYS_CTRL; reg <= TFA9874_TDM_CONFIG6; reg++) {
+		if (!tfa9874_runtime_reg(reg))
+			continue;
+		ret = regmap_read(regmap, reg, &val);
+		if (ret)
+			return ret;
+	}
+
+	regcache_mark_dirty(regmap);
+	return regcache_sync(regmap);
+}
 
 static int tfa9874_unlock_protected_regs(struct regmap *regmap)
 {
@@ -615,6 +647,11 @@ static int tfa9874_i2c_probe(struct i2c_client *i2c)
 	}
 
 	regcache_cache_bypass(tfa9874->regmap, false);
+	ret = tfa9874_init_cache(tfa9874->regmap);
+	if (ret) {
+		dev_err(dev, "failed to initialize regcache: %d\n", ret);
+		return ret;
+	}
 	WRITE_ONCE(tfa9874->ready, true);
 
 	return devm_snd_soc_register_component(dev, &tfa9874_component,

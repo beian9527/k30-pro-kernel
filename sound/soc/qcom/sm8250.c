@@ -20,6 +20,7 @@
 
 struct sm8250_snd_data {
 	bool stream_prepared[AFE_PORT_MAX];
+	unsigned int mi2s_clk_id[AFE_PORT_MAX];
 	struct snd_soc_card *card;
 	struct snd_soc_jack jack;
 	struct snd_soc_jack usb_offload_jack;
@@ -105,81 +106,68 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	return 0;
 }
 
-static int sm8250_snd_startup(struct snd_pcm_substream *substream)
+static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
+			       struct snd_pcm_hw_params *params)
 {
 	unsigned int fmt = SND_SOC_DAIFMT_BP_FP;
-	unsigned int codec_dai_fmt = SND_SOC_DAIFMT_BC_FC;
+	unsigned int codec_dai_fmt = SND_SOC_DAIFMT_BC_FC |
+				     SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
-	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
-	int ret;
+	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *codec_dai;
+	unsigned int clk_id;
+	int dir = SNDRV_PCM_STREAM_PLAYBACK;
+	int i, ret, err;
 
 	switch (cpu_dai->id) {
 	case PRIMARY_MI2S_RX:
-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
-		ret = snd_soc_dai_set_sysclk(cpu_dai,
-			Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT,
-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
-		if (ret)
-			return ret;
-		snd_soc_dai_set_fmt(cpu_dai, fmt);
-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+		clk_id = Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT;
 		break;
 	case SECONDARY_MI2S_RX:
-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
-		ret = snd_soc_dai_set_sysclk(cpu_dai,
-			Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT,
-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
-		if (ret)
-			return ret;
-		snd_soc_dai_set_fmt(cpu_dai, fmt);
-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+		clk_id = Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT;
 		break;
 	case TERTIARY_MI2S_RX:
-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
-		ret = snd_soc_dai_set_sysclk(cpu_dai,
-			Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT,
-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
-		if (ret)
-			return ret;
-		snd_soc_dai_set_fmt(cpu_dai, fmt);
-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+		clk_id = Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT;
 		break;
 	case QUINARY_MI2S_RX:
-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
-		ret = snd_soc_dai_set_sysclk(cpu_dai,
-			Q6AFE_LPASS_CLK_ID_QUI_MI2S_IBIT,
-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
-		if (ret)
-			return ret;
-		snd_soc_dai_set_fmt(cpu_dai, fmt);
-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+		clk_id = Q6AFE_LPASS_CLK_ID_QUI_MI2S_IBIT;
 		break;
 	case LPI_MI2S_RX_0:
-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
-		ret = snd_soc_dai_set_sysclk(cpu_dai,
-			Q6AFE_LPASS_CLK_ID_INT0_MI2S_IBIT,
-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
-		if (ret)
-			return ret;
-		snd_soc_dai_set_fmt(cpu_dai, fmt);
-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+		clk_id = Q6AFE_LPASS_CLK_ID_INT0_MI2S_IBIT;
 		break;
 	case LPI_MI2S_TX_3:
-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
-		ret = snd_soc_dai_set_sysclk(cpu_dai,
-			Q6AFE_LPASS_CLK_ID_INT3_MI2S_IBIT,
-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_CAPTURE);
-		if (ret)
-			return ret;
-		snd_soc_dai_set_fmt(cpu_dai, fmt);
-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+		clk_id = Q6AFE_LPASS_CLK_ID_INT3_MI2S_IBIT;
+		dir = SNDRV_PCM_STREAM_CAPTURE;
 		break;
 	default:
-		break;
+		return 0;
 	}
 
-	return qcom_snd_sdw_startup(substream);
+	ret = snd_soc_dai_set_sysclk(cpu_dai, clk_id, MI2S_BCLK_RATE, dir);
+	if (ret)
+		return ret;
+
+	data->mi2s_clk_id[cpu_dai->id] = clk_id;
+	ret = snd_soc_dai_set_fmt(cpu_dai, fmt);
+	if (ret)
+		goto err_disable_bclk;
+
+	for_each_rtd_codec_dais(rtd, i, codec_dai) {
+		ret = snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+		if (ret)
+			goto err_disable_bclk;
+	}
+
+	return 0;
+
+err_disable_bclk:
+	err = snd_soc_dai_set_sysclk(cpu_dai, clk_id, 0, dir);
+	if (err)
+		dev_err(rtd->dev, "failed to disable MI2S BCLK: %d\n", err);
+	else
+		data->mi2s_clk_id[cpu_dai->id] = 0;
+	return ret;
 }
 
 static int sm8250_snd_prepare(struct snd_pcm_substream *substream)
@@ -199,15 +187,25 @@ static int sm8250_snd_hw_free(struct snd_pcm_substream *substream)
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	int ret;
 
 	if (!cpu_dai)
 		return -EINVAL;
+
+	if (data->mi2s_clk_id[cpu_dai->id]) {
+		ret = snd_soc_dai_set_sysclk(cpu_dai,
+				data->mi2s_clk_id[cpu_dai->id], 0, substream->stream);
+		if (ret)
+			return ret;
+		data->mi2s_clk_id[cpu_dai->id] = 0;
+	}
 
 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
 }
 
 static const struct snd_soc_ops sm8250_be_ops = {
-	.startup = sm8250_snd_startup,
+	.startup = qcom_snd_sdw_startup,
+	.hw_params = sm8250_snd_hw_params,
 	.shutdown = qcom_snd_sdw_shutdown,
 	.hw_free = sm8250_snd_hw_free,
 	.prepare = sm8250_snd_prepare,
