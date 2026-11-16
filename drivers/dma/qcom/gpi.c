@@ -1921,6 +1921,17 @@ static void gpi_issue_pending(struct dma_chan *chan)
 	read_unlock_irqrestore(&gpii->pm_lock, pm_lock_flags);
 }
 
+/* Hardware is stopped and no new callbacks can be scheduled for this channel. */
+static void gpi_free_chan_memory(struct gchan *gchan)
+{
+	vchan_synchronize(&gchan->vc);
+	vchan_free_chan_resources(&gchan->vc);
+	kfree(gchan->config);
+	gchan->config = NULL;
+	if (gchan->ch_ring.configured)
+		gpi_free_ring(&gchan->ch_ring, gchan->gpii);
+}
+
 /* Caller holds ctrl_lock to serialize allocation and resource teardown. */
 static int gpi_unprepare(struct gpii *gpii)
 {
@@ -1967,8 +1978,8 @@ static int gpi_unprepare(struct gpii *gpii)
 		gpi_free_ring(&gpii->ev_ring, gpii);
 	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++) {
 		gchan = &gpii->gchan[i];
-		if (gchan->ch_ring.configured && !gchan->resources_allocated)
-			gpi_free_ring(&gchan->ch_ring, gpii);
+		if (!gchan->resources_allocated)
+			gpi_free_chan_memory(gchan);
 	}
 
 	return 0;
@@ -2079,11 +2090,7 @@ static void gpi_free_chan_resources(struct dma_chan *chan)
 	}
 
 	/* free all allocated memory */
-	if (gchan->ch_ring.configured)
-		gpi_free_ring(&gchan->ch_ring, gpii);
-	vchan_free_chan_resources(&gchan->vc);
-	kfree(gchan->config);
-	gchan->config = NULL;
+	gpi_free_chan_memory(gchan);
 
 	write_lock_irq(&gpii->pm_lock);
 	gchan->pm_state = DISABLE_STATE;

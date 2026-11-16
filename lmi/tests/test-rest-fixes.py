@@ -261,7 +261,7 @@ struct gpi_tre { int dummy; };
 union gpi_event { int dummy; };
 struct dma_chan {};
 struct gpii;
-struct virt_dma_chan { int task; };
+struct virt_dma_chan { int task; bool resources; };
 struct gchan { struct virt_dma_chan vc; void *config; struct gpii *gpii; struct dma_chan chan; struct gpi_ring ch_ring;
  enum gpi_pm_state pm_state; u32 protocol, chid, ch_state;
  bool allocated, started, resources_allocated; void *ch_cmd_reg; };
@@ -319,6 +319,7 @@ static void gpi_disable_interrupts(struct gpii *g) {
  g->configured_irq = false;
 }
 static void tasklet_kill(int *p) { *p = 1; }
+static void gpi_free_chan_memory(struct gchan *gchan);
 '''
 
 
@@ -397,6 +398,7 @@ class RestFixes(unittest.TestCase):
         self.assertEqual(caught.exception.returncode, 23)
         self.assertEqual(caught.exception.stdout, "fixture input\n")
         self.assertEqual(caught.exception.stderr, "supplier failed\n")
+
     def test_runner_timeout_cleans_descendants(self):
         worker = '''import signal, subprocess, sys
 p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
@@ -417,6 +419,7 @@ while True: signal.pause()
         self.assertLess(time.monotonic() - start, 3)
         # An independent case must still run after the timed-out stage.
         run_command([sys.executable, "-c", "print('runner continues after timeout')"], check=True)
+
     def test_missing_signal_fails_inside_fixture(self):
         start = time.monotonic()
         with self.assertRaises(subprocess.CalledProcessError) as caught:
@@ -424,6 +427,7 @@ while True: signal.pause()
                   'assert(!sem_init(&s, 0, 0)); sem_wait(&s); return 0; }', pthread=True)
         self.assertEqual(caught.exception.returncode, 124)
         self.assertLess(time.monotonic() - start, 5)
+
     def test_apr_callback_remove_barrier(self):
         path = "drivers/soc/qcom/apr.c"
         run_c(COMMON + APR + function(path, "apr_do_rx_callback") +
@@ -471,6 +475,9 @@ int main(void) {
     def test_gpi_init_rollback(self):
         path = "drivers/dma/qcom/gpi.c"
         run_c(COMMON + GPI + function(path, "gpi_send_cmd") + r'''
+static void vchan_synchronize(struct virt_dma_chan *vc) { tasklet_kill(&vc->task); }
+static void vchan_free_chan_resources(struct virt_dma_chan *vc) { assert(vc->task == 1); }
+#define kfree(p) ((void)(p))
 static int gpi_alloc_chan(struct gchan *c, bool alloc) {
  return gpi_send_cmd(c->gpii, c, GPI_CH_CMD_ALLOCATE);
 }
@@ -479,7 +486,7 @@ static int gpi_alloc_ev_chan(struct gpii *g) {
  if (!ret) g->pm_state = ACTIVE_STATE;
  return ret;
 }
-''' + function(path, "gpi_start_chan") + function(path, "gpi_stop_chan") +
+''' + function(path, "gpi_free_chan_memory") + function(path, "gpi_start_chan") + function(path, "gpi_stop_chan") +
               function(path, "gpi_unprepare") + function(path, "gpi_ch_init") +
               function(path, "gpi_alloc_chan_resources") + r'''
 static void init(struct gpii *g, struct gpi_dev *dev) {
@@ -599,6 +606,7 @@ int main(void) {
 ''', pthread=True)
 
 
+
     def test_gpi_remove(self):
         path = "drivers/dma/qcom/gpi.c"
         run_c(COMMON + GPI + function(path, "gpi_send_cmd") +
@@ -620,11 +628,13 @@ static void wait_for_completion(struct completion *c) {
  assert(c->done);
 }
 static void enable_irq(int irq) { irq_enables++; }
+static void vchan_synchronize(struct virt_dma_chan *vc) { tasklet_kill(&vc->task); }
 static void vchan_free_chan_resources(struct virt_dma_chan *vc) {
- assert(!provider && !dma_registered && vc->task == 1); freed_channels++;
+ assert(!provider && !dma_registered && vc->task == 1);
+ if (vc->resources) { freed_channels++; vc->resources = false; }
 }
 #define kfree(p) do { if (p) freed_configs++; } while (0)
-''' + function(path, "gpi_release") + function(path, "gpi_remove") + r'''
+''' + function(path, "gpi_free_chan_memory") + function(path, "gpi_release") + function(path, "gpi_remove") + r'''
 static void setup(struct platform_device *pdev, struct gpi_dev *dev, struct gpii *instances) {
  memset(instances, 0, sizeof(*instances) * 3);
  dev->gpiis = instances; dev->max_gpii = 3; dev->gpii_mask = BIT(2);
@@ -635,6 +645,7 @@ static void setup(struct platform_device *pdev, struct gpi_dev *dev, struct gpii
  for (int i = 0; i < 2; i++) {
    g->gchan[i].gpii = g; g->gchan[i].chid = i;
    g->gchan[i].allocated = g->gchan[i].started = true;
+   g->gchan[i].vc.resources = true;
    g->gchan[i].ch_ring.configured = true; g->gchan[i].config = (void *)1;
    hw_ch[i] = true;
  }
