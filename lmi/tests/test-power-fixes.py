@@ -863,6 +863,286 @@ printf 'pause -> %s -> shutdown requests=%s (stub)\n' "$bat_status" "$shutdown_c
 
 
 
+class EntryBackendTests(unittest.TestCase):
+    def test_fg_probe_samples_and_notifications(self):
+        source = (ROOT / "drivers/power/supply/qcom_fg.c").read_text()
+        defines = '\n'.join(line for line in source.splitlines() if line.startswith('#define ')) + '\n'
+        chip = declaration(source, 'struct qcom_fg_chip {')
+        props = source[source.index('static enum power_supply_property qcom_fg_props[]'):source.index('\n};', source.index('static enum power_supply_property qcom_fg_props[]')) + 3]
+        desc = declaration(source, 'static const struct power_supply_desc qcom_fg_psy_desc =')
+        functions = '\n'.join(function(source, n) for n in (
+            'qcom_fg_read', 'qcom_fg_read_snapshot', 'qcom_fg_get_capacity', 'qcom_fg_get_temperature',
+            'qcom_fg_get_current', 'qcom_fg_get_voltage', 'qcom_fg_get_property',
+            'qcom_fg_handle_soc_delta', 'qcom_fg_status_changed_work',
+            'qcom_fg_notifier_call', 'qcom_fg_unregister_notifier'))
+        probe = function(source, 'qcom_fg_probe')
+        shim = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <errno.h>
+typedef uint8_t u8; typedef uint16_t u16; typedef int16_t s16;
+typedef uint64_t u64; typedef int64_t s64;
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define DIV_ROUND_CLOSEST(n,d) (((n)+(d)/2)/(d))
+#define min(a,b) ((a)<(b)?(a):(b))
+#define div_s64(a,b) ((a)/(b))
+#define div_u64(a,b) ((a)/(b))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
+#define to_delayed_work(p) container_of(p,struct delayed_work,work)
+#define msecs_to_jiffies(x) (x)
+#define GFP_KERNEL 0
+#define IRQ_HANDLED 1
+#define IRQF_ONESHOT 1
+#define PSY_EVENT_PROP_CHANGED 1
+#define NOTIFY_OK 0
+#define EPROBE_DEFER 517
+#define IS_ERR(p) ((uintptr_t)(p)>=(uintptr_t)-4095)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define ERR_PTR(e) ((void *)(intptr_t)(e))
+#define dev_err(...) ((void)0)
+#define dev_warn_once(...) ((void)0)
+#define dev_err_probe(d,e,...) (e)
+typedef int irqreturn_t;
+enum power_supply_property { POWER_SUPPLY_PROP_STATUS, POWER_SUPPLY_PROP_TECHNOLOGY,
+ POWER_SUPPLY_PROP_CAPACITY, POWER_SUPPLY_PROP_CURRENT_NOW, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+ POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_TEMP };
+enum { POWER_SUPPLY_STATUS_UNKNOWN, POWER_SUPPLY_STATUS_DISCHARGING,
+ POWER_SUPPLY_STATUS_CHARGING, POWER_SUPPLY_STATUS_FULL, POWER_SUPPLY_STATUS_NOT_CHARGING,
+ POWER_SUPPLY_TECHNOLOGY_LION, POWER_SUPPLY_TYPE_BATTERY };
+union power_supply_propval { int intval; };
+struct device { struct device *parent; };
+struct platform_device { struct device dev; };
+struct regmap { int unused; };
+struct work_struct { void (*fn)(struct work_struct *); };
+struct delayed_work { struct work_struct work; bool pending; };
+struct notifier_block { int (*notifier_call)(struct notifier_block *,unsigned long,void *); };
+struct power_supply { void *data; };
+struct power_supply_config { void *drv_data, *fwnode; };
+struct power_supply_desc { const char *name; int type;
+ enum power_supply_property *properties; size_t num_properties;
+ int (*get_property)(struct power_supply *,enum power_supply_property,union power_supply_propval *); };
+static struct power_supply battery, charger;
+static struct notifier_block *registered_nb;
+static struct delayed_work *queued;
+static void (*cleanup)(void *); static void *cleanup_data, *allocated;
+static int changes, reads, read_error, supplier_error, registrations;
+static unsigned last_reg; static u8 registers[0x1000];
+static irqreturn_t (*soc_irq)(int,void *); static void *irq_data;
+static void *system_percpu_wq;
+static void *devm_kzalloc(struct device *d,size_t size,int flags) { return allocated=calloc(1,size); }
+static struct regmap *dev_get_regmap(struct device *d,void *unused) { return (void *)1; }
+static int device_property_read_u32(struct device *d,const char *name,unsigned *v) { *v=0x100; return 0; }
+static bool device_property_present(struct device *d,const char *name) { return true; }
+static struct power_supply *devm_power_supply_get_by_reference(struct device *d,const char *name)
+{ return supplier_error ? ERR_PTR(supplier_error) : &charger; }
+static void *dev_fwnode(struct device *d) { return d; }
+static struct power_supply *devm_power_supply_register(struct device *d,const struct power_supply_desc *desc,const struct power_supply_config *cfg)
+{ registrations++; battery.data=cfg->drv_data; return &battery; }
+static int platform_get_irq_byname(struct platform_device *d,const char *name) { return 7; }
+static int devm_request_threaded_irq(struct device *d,int irq,void *top,irqreturn_t (*fn)(int,void *),int flags,const char *name,void *data)
+{ assert(irq==7); soc_irq=fn; irq_data=data; return 0; }
+#define INIT_DELAYED_WORK(w,f) do { (w)->work.fn=(f); } while(0)
+static int power_supply_reg_notifier(struct notifier_block *n) { assert(n->notifier_call); registered_nb=n; return 0; }
+static void power_supply_unreg_notifier(struct notifier_block *n) { assert(n==registered_nb); registered_nb=NULL; }
+static void cancel_delayed_work_sync(struct delayed_work *w) { assert(!registered_nb); w->pending=false; }
+static int devm_add_action_or_reset(struct device *d,void (*fn)(void *),void *data) { cleanup=fn; cleanup_data=data; return 0; }
+static void *power_supply_get_drvdata(struct power_supply *p) { return p->data; }
+static int power_supply_get_property(struct power_supply *p,enum power_supply_property prop,union power_supply_propval *v) { return -ENODEV; }
+static int regmap_bulk_read(struct regmap *m,unsigned reg,void *out,int len)
+{ reads++; last_reg=reg; if(read_error) return read_error; memcpy(out,registers+reg,len); return 0; }
+static void power_supply_changed(struct power_supply *p) { assert(p==&battery); changes++; }
+static void mod_delayed_work(void *wq,struct delayed_work *work,unsigned delay)
+{ assert(delay==1000 && work->work.fn); queued=work; work->pending=true; }
+'''
+        main = r'''
+int main(void) {
+ struct platform_device pdev={0}; union power_supply_propval value;
+ supplier_error=-EPROBE_DEFER;
+ assert(qcom_fg_probe(&pdev)==-EPROBE_DEFER && !registrations); free(allocated);
+ supplier_error=0; assert(!qcom_fg_probe(&pdev));
+ assert(registrations==1 && registered_nb && soc_irq && cleanup);
+ assert(qcom_fg_psy_desc.get_property);
+ registers[0x109]=registers[0x10a]=255;
+ assert(!qcom_fg_psy_desc.get_property(&battery,POWER_SUPPLY_PROP_CAPACITY,&value));
+ assert(value.intval==100 && last_reg==0x10a && reads);
+ registers[0x2a2]=0xfe; registers[0x2a3]=0xff;
+ registers[0x2a8]=0xfe; registers[0x2a9]=0xff;
+ assert(!qcom_fg_psy_desc.get_property(&battery,POWER_SUPPLY_PROP_CURRENT_NOW,&value));
+ assert(value.intval==976 && last_reg==0x2a8);
+ registers[0x2a0]=0x00; registers[0x2a1]=0x80;
+ registers[0x2a6]=0x00; registers[0x2a7]=0x80;
+ assert(!qcom_fg_psy_desc.get_property(&battery,POWER_SUPPLY_PROP_VOLTAGE_NOW,&value));
+ assert(value.intval==3999989 && last_reg==0x2a6);
+ unsigned before=reads;
+ registers[0x10a]=254;
+ assert(qcom_fg_psy_desc.get_property(&battery,POWER_SUPPLY_PROP_CAPACITY,&value)==-EAGAIN);
+ assert(reads-before==2*FG_READ_RETRIES);
+ registers[0x10a]=255;
+ before=reads; registers[0x2a8]=0;
+ assert(qcom_fg_psy_desc.get_property(&battery,POWER_SUPPLY_PROP_CURRENT_NOW,&value)==-EAGAIN);
+ assert(reads-before==2*FG_READ_RETRIES);
+ registers[0x2a8]=0xfe;
+ read_error=-EIO;
+ assert(qcom_fg_psy_desc.get_property(&battery,POWER_SUPPLY_PROP_CAPACITY,&value)==-EIO);
+ read_error=0;
+ assert(registered_nb->notifier_call(registered_nb,PSY_EVENT_PROP_CHANGED,&battery)==NOTIFY_OK && !changes);
+ assert(registered_nb->notifier_call(registered_nb,PSY_EVENT_PROP_CHANGED,&charger)==NOTIFY_OK);
+ assert(changes==1 && queued && queued->pending);
+ queued->work.fn(&queued->work); assert(changes==2);
+ assert(soc_irq(7,irq_data)==IRQ_HANDLED && changes==3);
+ cleanup(cleanup_data); assert(!registered_nb && !queued->pending); free(allocated);
+ puts("FG full probe -> property table -> real samples/IRQ/notifier/work -> devres PASS");
+}
+'''
+        # Functions refer to the real chip; the actual property table and probe
+        # supply their consumers rather than rebuilding those registrations.
+        body = shim + defines + chip + props + functions + desc + probe + main
+        runner = importlib.import_module('test-rest-fixes').run_c
+        runner(body)
+        for label, call, replacement in (
+            ('callback', 'chip->nb.notifier_call = qcom_fg_notifier_call;',
+             'chip->nb.notifier_call = NULL;'),
+            ('registration', 'ret = power_supply_reg_notifier(&chip->nb);',
+             'ret = 0; /* notifier registration removed */'),
+        ):
+            self.assertEqual(probe.count(call), 1)
+            mutant = probe.replace(call, replacement)
+            with self.assertRaises(subprocess.CalledProcessError):
+                runner(shim + defines + chip + props + functions + desc + mutant + main)
+            print(f'FG production notifier {label} deletion: rejected')
+
+
+    def test_rtc_probe_real_efi_nvmem_backends(self):
+        source = (ROOT / 'drivers/rtc/rtc-pm8xxx.c').read_text()
+        functions = '\n'.join(function(source, n) for n in (
+            'pm8xxx_rtc_read_uefi_offset', 'pm8xxx_rtc_write_uefi_offset',
+            'pm8xxx_rtc_read_nvmem_offset', 'pm8xxx_rtc_write_nvmem_offset',
+            'pm8xxx_rtc_probe_offset', 'pm8xxx_rtc_write_offset', 'pm8xxx_rtc_update_offset'))
+        probe = function(source, 'pm8xxx_rtc_probe')
+        shim = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <errno.h>
+typedef uint8_t u8; typedef uint32_t u32; typedef uint32_t __le32;
+typedef int32_t s32;
+typedef unsigned long efi_status_t;
+#define CONFIG_EFI 1
+#define IS_ENABLED(x) (x)
+#define __packed __attribute__((packed))
+#define IS_ERR(p) ((uintptr_t)(p)>=(uintptr_t)-4095)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define ERR_PTR(e) ((void *)(intptr_t)(e))
+#define EPROBE_DEFER 517
+#define EFI_SUCCESS 0
+#define RTC_TIMESTAMP_EPOCH_GPS 315964800
+#define QCOM_UEFI_NAME L"RTCInfo"
+#define QCOM_UEFI_ATTRS 7
+#define cpu_to_le32(x) (x)
+#define le32_to_cpu(x) (x)
+#define GFP_KERNEL 0
+#define U32_MAX UINT32_MAX
+#define IRQF_TRIGGER_RISING 1
+#define RTC_FEATURE_ALARM 1
+#define dev_dbg(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define kfree free
+struct device { struct device *parent; void *of_node, *data; };
+struct platform_device { struct device dev; };
+struct rtc_device { void *ops; unsigned long range_max, features[1]; };
+struct of_device_id { const void *data; };
+struct qcom_uefi_rtc_info { __le32 offset_gps; u8 reserved[8]; } __packed;
+struct pm8xxx_rtc { struct rtc_device *rtc; void *regmap; bool allow_set_time,use_uefi;
+ int alarm_irq; const void *regs; struct device *dev; struct qcom_uefi_rtc_info rtc_info;
+ void *nvmem_cell; u32 offset, persisted_offset;
+ bool has_offset, has_persisted_offset; };
+static int QCOM_UEFI_GUID, pm8xxx_rtc_ops;
+static const struct of_device_id pm8xxx_id_table[1]={{(void *)1}};
+static int nvmem_error=-ENOENT, efi_error, lock_error, read_error, write_error;
+static bool request_efi=true, efi_available=true, locked;
+static bool efi_writable=true;
+static size_t nvmem_size=4; static unsigned long efi_size=12;
+static u32 saved=100, raw=1000; static unsigned reads,writes,registered;
+static struct pm8xxx_rtc *instance;
+static void *devm_nvmem_cell_get(struct device *d,const char *name) { return nvmem_error ? ERR_PTR(nvmem_error) : (void *)1; }
+static void *nvmem_cell_read(void *cell,size_t *len)
+{ if(read_error)return ERR_PTR(read_error); *len=nvmem_size; void *p=malloc(4); memcpy(p,&saved,4); reads++; return p; }
+static int nvmem_cell_write(void *cell,void *buf,size_t size)
+{ assert(size==4); if(write_error)return write_error; memcpy(&saved,buf,4); writes++; return 0; }
+static u32 get_unaligned_le32(const void *p) { u32 v; memcpy(&v,p,4); return v; }
+static void put_unaligned_le32(u32 v,void *p) { memcpy(p,&v,4); }
+static int efivar_lock(void) { if(lock_error)return lock_error; assert(!locked); locked=true; return 0; }
+static void efivar_unlock(void) { assert(locked); locked=false; }
+static efi_status_t efivar_get_variable(const void *name,void *guid,void *attrs,unsigned long *size,void *data)
+{ assert(locked); *size=efi_size; ((struct qcom_uefi_rtc_info *)data)->offset_gps=saved; reads++; return efi_error; }
+static bool efivar_supports_writes(void) { assert(locked); return efi_writable; }
+static efi_status_t efivar_set_variable_locked(const void *name,void *guid,unsigned attrs,unsigned long size,void *data,bool nonblocking)
+{ assert(locked && !nonblocking); if(write_error)return 1; assert(size==12 && attrs==7); saved=((struct qcom_uefi_rtc_info *)data)->offset_gps; writes++; return 0; }
+static int efi_status_to_err(efi_status_t status) { return status ? -EIO : 0; }
+static bool efivar_is_available(void) { return efi_available; }
+static bool of_property_read_bool(void *node,const char *name)
+{ if(!strcmp(name,"qcom,no-alarm")) return true; if(!strcmp(name,"qcom,uefi-rtc-info")) return request_efi; return false; }
+static const struct of_device_id *of_match_node(const void *table,void *node) { return pm8xxx_id_table; }
+static void *devm_kzalloc(struct device *d,size_t size,int flags) { return instance=calloc(1,size); }
+static void *dev_get_regmap(struct device *d,void *name) { return (void *)1; }
+static int platform_get_irq(struct platform_device *p,int i) { return 7; }
+static int pm8xxx_rtc_enable(struct pm8xxx_rtc *r) { return 0; }
+static void platform_set_drvdata(struct platform_device *p,void *data) { p->dev.data=data; }
+static struct rtc_device *devm_rtc_allocate_device(struct device *d) { static struct rtc_device rtc; memset(&rtc,0,sizeof(rtc)); return &rtc; }
+static int pm8xxx_alarm_trigger(int irq,void *data) { return 0; }
+static int devm_request_any_context_irq(struct device *d,int irq,int (*fn)(int,void *),int flags,const char *name,void *data) { return 0; }
+static int devm_pm_set_wake_irq(struct device *d,int irq) { return 0; }
+static void devm_device_init_wakeup(struct device *d) { }
+static void clear_bit(int n,unsigned long *bits) { *bits &= ~(1UL<<n); }
+static int devm_rtc_register_device(struct rtc_device *r) { assert(r->ops==&pm8xxx_rtc_ops && r->range_max==U32_MAX); registered++; return 0; }
+static int pm8xxx_rtc_read_raw(struct pm8xxx_rtc *r,u32 *v) { *v=raw; return 0; }
+'''
+        main = r'''
+int main(void) {
+ struct platform_device p={0};
+ assert(!pm8xxx_rtc_probe(&p)); struct pm8xxx_rtc *r=instance;
+ assert(registered==1 && r->use_uefi && r->has_offset && !r->nvmem_cell && reads==1);
+ assert(r->offset==315964900 && !locked);
+ assert(!pm8xxx_rtc_update_offset(r,raw+315965000));
+ assert(writes==1 && saved==200 && r->offset==315965000);
+ write_error=-EIO; u32 previous=r->offset;
+ assert(pm8xxx_rtc_update_offset(r,raw+previous+100)==-EIO && r->offset==previous);
+ write_error=0; free(r);
+ efi_writable=false; unsigned before=registered;
+ assert(pm8xxx_rtc_probe(&p)==-EROFS && registered==before && !locked); free(instance);
+ efi_writable=true;
+ nvmem_error=0; reads=writes=0; saved=123;
+ assert(!pm8xxx_rtc_probe(&p)); r=instance;
+ assert(r->nvmem_cell && r->has_offset && r->offset==123 && reads==1 && !r->use_uefi);
+ assert(!pm8xxx_rtc_update_offset(r,raw+223) && saved==223 && writes==1);
+ nvmem_size=3; assert(pm8xxx_rtc_read_nvmem_offset(r)==-EINVAL);
+ free(r);
+ nvmem_error=-EPROBE_DEFER; before=registered;
+ assert(pm8xxx_rtc_probe(&p)==-EPROBE_DEFER && registered==before); free(instance);
+ nvmem_error=-ENOENT; efi_error=1;
+ assert(pm8xxx_rtc_probe(&p)==-EIO && registered==before); free(instance);
+ puts("RTC full probe -> real EFI/nvmem read/write + error propagation PASS");
+}
+'''
+        runner = importlib.import_module('test-rest-fixes').run_c
+        runner(shim + functions + probe + main)
+        call = 'rc = pm8xxx_rtc_probe_offset(rtc_dd);'
+        self.assertEqual(probe.count(call), 1)
+        mutant = probe.replace(call, 'rc = 0; /* backend entry removed */')
+        with self.assertRaises(subprocess.CalledProcessError):
+            runner(shim + functions + mutant + main)
+        print('RTC production probe-to-backend deletion: rejected')
 
 
 if __name__ == "__main__":

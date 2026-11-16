@@ -11,6 +11,8 @@ import re
 import subprocess
 import importlib
 import tempfile
+import unittest
+
 run_command = importlib.import_module("test-rest-fixes").run_command
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1541,6 +1543,92 @@ int main(void)
     return original_shim, structs, callback, helper, vote, unvote
 
 
+def afe_remove_lifecycle():
+    source = (ROOT / 'sound/soc/qcom/qdsp6/q6afe.c').read_text()
+    remove = function(source, 'q6afe_remove')
+    callback = function(source, 'q6afe_callback')
+    table = re.search(r'static struct apr_driver qcom_q6afe_driver = \{.*?\n\};', source, re.S).group()
+    shim = COMMON + r'''
+#include <stddef.h>
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define READ_ONCE(x) (x)
+#define APR_BASIC_RSP_RESULT 1
+#define AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST 2
+#define of_match_ptr(x) NULL
+struct list_head { struct list_head *next,*prev; };
+#define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
+#define INIT_LIST_HEAD(h) ((h)->next=(h)->prev=(h))
+#define list_for_each_entry(p,h,m) for(p=container_of((h)->next,__typeof__(*p),m); &(p)->m!=(h); p=container_of(p->m.next,__typeof__(*p),m))
+#define list_for_each_entry_safe(p,n,h,m) for(p=container_of((h)->next,__typeof__(*p),m),n=container_of(p->m.next,__typeof__(*p),m); &(p)->m!=(h); p=n,n=container_of(n->m.next,__typeof__(*n),m))
+static void list_del(struct list_head *n) { n->prev->next=n->next; n->next->prev=n->prev; }
+static void list_add_tail(struct list_head *n,struct list_head *h) { n->prev=h->prev;n->next=h;h->prev->next=n;h->prev=n; }
+struct device { void *data; };
+struct apr_device { struct device dev; };
+struct apr_hdr { uint32_t opcode,token; };
+struct apr_resp_pkt { struct apr_hdr hdr; int payload_size; const void *payload; };
+struct aprv2_ibasic_rsp_result_t { uint32_t opcode,status; };
+struct afe_cmd_rsp_remote_lpass_core_hw_vote_request { uint32_t client_handle; };
+struct mutex { int held; };
+struct delayed_work { bool pending; };
+struct q6afe_port { struct list_head node; bool recovery_pending; int refs,wait; };
+struct q6afe_late_vote { struct list_head node; };
+struct q6afe { struct mutex lock; int response_lock,port_list_lock,wait;
+ bool stopping; struct q6afe_port *active_port;
+ struct delayed_work vote_work,port_work; struct list_head late_votes,port_list; };
+static int q6afe_callback_lock, cancellations,children_removed,frees,completions;
+#define spin_lock_irqsave(l,f) do { (f)=0; assert(!(*(l))++); } while(0)
+#define spin_unlock_irqrestore(l,f) do { (void)(f); assert((*(l))--==1); } while(0)
+#define spin_lock(l) assert(!(*(l))++)
+#define spin_unlock(l) assert((*(l))--==1)
+static void mutex_lock(struct mutex *m) { assert(!m->held++); }
+static void mutex_unlock(struct mutex *m) { assert(m->held--==1); }
+static void *dev_get_drvdata(struct device *d) { return d->data; }
+static void dev_set_drvdata(struct device *d,void *p) { assert(q6afe_callback_lock); d->data=p; }
+static void wake_up(int *wait) { (*wait)++; }
+static struct q6afe *active_afe;
+static struct device *active_dev;
+static void cancel_delayed_work_sync(struct delayed_work *w)
+{ assert(active_afe->stopping && active_dev->data==active_afe); w->pending=false; cancellations++; }
+static void of_platform_depopulate(struct device *d)
+{ assert(cancellations==2 && d->data==active_afe && active_afe->stopping); children_removed++; }
+static void test_free(void *p) { assert(!active_dev->data && children_removed); frees++; free(p); }
+#define kfree test_free
+static void q6afe_port_put(struct q6afe_port *p)
+{ assert(!active_dev->data && children_removed && !p->recovery_pending); assert(p->refs--==1); list_del(&p->node); }
+static void q6afe_complete_response(struct q6afe *a,const struct apr_hdr *h,uint32_t op,uint32_t status,uint32_t handle) { completions++; }
+static int q6afe_probe(struct apr_device *a) { return 0; }
+struct apr_driver { int (*probe)(struct apr_device *); void (*remove)(struct apr_device *);
+ int (*callback)(struct apr_device *,const struct apr_resp_pkt *);
+ struct { const char *name; const void *of_match_table; } driver; };
+'''
+    main = r'''
+int main(void) {
+ struct q6afe afe={0}; struct apr_device adev={.dev.data=&afe};
+ struct q6afe_port pending={.recovery_pending=true,.refs=1}, user={.refs=1};
+ INIT_LIST_HEAD(&afe.port_list); INIT_LIST_HEAD(&afe.late_votes);
+ list_add_tail(&pending.node,&afe.port_list); list_add_tail(&user.node,&afe.port_list);
+ struct q6afe_late_vote *v=calloc(1,sizeof(*v)); list_add_tail(&v->node,&afe.late_votes);
+ active_afe=&afe; active_dev=&adev.dev; afe.active_port=&pending;
+ afe.vote_work.pending=afe.port_work.pending=true;
+ assert(qcom_q6afe_driver.remove && qcom_q6afe_driver.callback);
+ qcom_q6afe_driver.remove(&adev);
+ assert(afe.stopping && !adev.dev.data && cancellations==2 && children_removed==1 && frees==1);
+ assert(afe.wait==1 && pending.wait==1 && !pending.refs && user.refs==1);
+ assert(afe.port_list.next==&user.node && afe.late_votes.next==&afe.late_votes);
+ struct apr_resp_pkt reply={.hdr.opcode=APR_BASIC_RSP_RESULT,.payload=(void *)1,.payload_size=8};
+ assert(!qcom_q6afe_driver.callback(&adev,&reply) && !completions);
+ puts("AFE real driver remove table -> stop/wake/cancel/depopulate/revoke/references PASS");
+}
+'''
+    run_c('AFE full real remove and late callback after drvdata revocation', shim + remove + callback + table + main)
+    mutant = table.replace('.remove = q6afe_remove,', '.remove = NULL, /* q6afe_remove omitted */')
+    assert mutant != table
+    run_c('AFE deleting production remove registration', shim + remove + callback + mutant + main, negative=True)
+    mutant = remove.replace('WRITE_ONCE(afe->stopping, true);', 'WRITE_ONCE(afe->stopping, false);')
+    assert mutant != remove
+    run_c('AFE deleting production submission stop', shim + mutant + callback + table + main, negative=True)
+
+
 def va_clock_lifecycle():
     source = (ROOT / "sound/soc/codecs/lpass-va-macro.c").read_text()
     bulk_source = (ROOT / "drivers/clk/clk-bulk.c").read_text()
@@ -2537,19 +2625,25 @@ int main(void)
     run_c("AFE concurrent opens publish duplicate ports", shim + defines + maps + refs + funcs + mutant + main, negative=True)
 
 
+def core_service_checks():
+    core_version_diagnostics(afe_service_readiness())
+
+
+def afe_protocol_checks():
+    afe_transaction_isolation(afe_vote_protocol())
+
+
 if __name__ == "__main__":
-    gpu_cleanup()
-    gpu_regulators()
-    panel_recovery()
-    afe_clock_errors()
-    afe_mi2s_startup_errors()
-    apr_receive_boundaries()
-    core_parts = afe_service_readiness()
-    core_version_diagnostics(core_parts)
-    afe_parts = afe_vote_protocol()
-    afe_transaction_isolation(afe_parts)
-    afe_port_lifetime()
-    va_clock_lifecycle()
-    va_teardown_order()
-    tfa_cache_contract()
-    tfa_teardown_order()
+    # Keep independent modules running after a failure; no missing entry is a SKIP.
+    checks = (gpu_cleanup, gpu_regulators, panel_recovery, afe_clock_errors,
+              afe_mi2s_startup_errors, apr_receive_boundaries, core_service_checks,
+              afe_protocol_checks, afe_port_lifetime, afe_remove_lifecycle,
+              va_clock_lifecycle, va_teardown_order, tfa_cache_contract,
+              tfa_teardown_order)
+    suite = unittest.TestSuite(unittest.FunctionTestCase(check, description=check.__name__)
+                               for check in checks)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    failures = len(result.failures) + len(result.errors)
+    print(f"GATE pass={result.testsRun - failures - len(result.skipped)} "
+          f"fail={failures} skip={len(result.skipped)}")
+    raise SystemExit(0 if result.wasSuccessful() else 1)

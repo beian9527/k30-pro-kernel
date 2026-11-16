@@ -19,7 +19,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def function(path, name, linkage="static "):
     source = (ROOT / path).read_text()
-    start = re.search(r"^" + linkage + r"[^\n]*\b" + name + r"\(", source, re.M).start()
+    match = re.search(r"^" + linkage + (r"[\w *\t\n]+?" if linkage == "static " else "") + r"\b" + re.escape(name) +
+                      r"\([^;{}]*\)\s*\{", source, re.M)
+    if not match:
+        raise ValueError(f"production function definition missing: {path}:{name}")
+    start = match.start()
     opening = source.index("{", start)
     depth, end = 1, opening + 1
     while depth:
@@ -665,6 +669,93 @@ class CoreFixes(unittest.TestCase):
     def test_recovery_transaction_planes(self):
         self.compile_run(recovery_transaction())
 
+    def test_panel_real_irq_to_hotplug(self):
+        path = "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c"
+        names = ("ams667uu01_esd_disarm", "ams667uu01_esd_active",
+                 "ams667uu01_esd_schedule_arm", "ams667uu01_esd_recover")
+        funcs = "\n".join(function(path, name) for name in names)
+        irq = function(path, "ams667uu01_esd_irq")
+        shim = r'''
+#define AMS667UU01_ESD_MAX_RECOVERIES 3
+#define AMS667UU01_ESD_ARM_RETRY_DELAY 1000
+#define AMS667UU01_ESD_ARM_DELAY 2000
+#define DRM_MODE_LINK_STATUS_GOOD 0
+#define DRM_MODE_LINK_STATUS_BAD 1
+#define system_dfl_wq NULL
+#define IRQ_NONE 0
+#define IRQ_HANDLED 1
+typedef int irqreturn_t;
+struct gpio_desc { int value; };
+struct work_struct { int unused; };
+struct delayed_work { struct work_struct work; };
+#define to_delayed_work(p) container_of(p, struct delayed_work, work)
+struct drm_modeset_lock { struct mutex mutex; };
+struct drm_device { struct { struct drm_modeset_lock connection_mutex; } mode_config; };
+struct drm_connector_state { int link_status; };
+struct drm_connector { struct drm_device *dev; struct drm_connector_state *state; };
+struct mipi_dsi_device { int dev; };
+struct ams667uu01 {
+    struct mutex lock; struct gpio_desc *esd_gpio; struct mipi_dsi_device *dsi;
+    struct drm_connector *connector;
+    struct delayed_work esd_recover_work, esd_arm_work;
+    bool esd_armed, monitoring, stopping, recovery_requested, powered, enabled;
+    bool display_requested;
+    unsigned esd_recoveries, esd_arm_retries;
+    int esd_irq, last_error, supplies_error;
+};
+static struct ams667uu01 *panel;
+static struct work_struct *queued;
+static unsigned queued_count, notifications, disarmed;
+static int gpiod_get_value_cansleep(struct gpio_desc *g) { return g->value; }
+static void disable_irq_nosync(int irq) { assert(irq == 7 && panel->lock.held); disarmed++; }
+static bool mod_delayed_work(void *wq, struct delayed_work *work, unsigned long delay)
+{ assert(panel->lock.held); queued = &work->work; queued_count++; return true; }
+static bool ww_mutex_trylock(struct mutex *lock, void *ctx)
+{ assert(!panel->lock.held); if (lock->held) return false; mutex_lock(lock); return true; }
+static void drm_modeset_unlock(struct drm_modeset_lock *lock) { mutex_unlock(&lock->mutex); }
+static void drm_sysfs_connector_hotplug_event(struct drm_connector *connector)
+{
+    assert(!panel->lock.held && !connector->dev->mode_config.connection_mutex.mutex.held);
+    assert(connector == panel->connector && connector->state->link_status == DRM_MODE_LINK_STATUS_BAD);
+    notifications++;
+}
+'''
+        main = r'''
+int main(void)
+{
+    struct gpio_desc gpio = {1}; struct drm_device dev = {0};
+    struct drm_connector_state state = {DRM_MODE_LINK_STATUS_GOOD};
+    struct drm_connector connector = {&dev, &state}; struct mipi_dsi_device dsi = {0};
+    struct ams667uu01 ctx = { .esd_gpio = &gpio, .dsi = &dsi, .connector = &connector,
+        .esd_armed = true, .monitoring = true, .powered = true, .enabled = true,
+        .display_requested = true, .esd_irq = 7 };
+    panel = &ctx;
+    assert(ams667uu01_esd_irq(7, &ctx) == IRQ_HANDLED);
+    assert(disarmed == 1 && !ctx.esd_armed && queued_count == 1);
+    assert(queued == &ctx.esd_recover_work.work);
+    ams667uu01_esd_recover(queued);
+    assert(notifications == 1 && state.link_status == DRM_MODE_LINK_STATUS_BAD);
+    assert(ctx.last_error == -EIO && !ctx.recovery_requested);
+    assert(ctx.powered && ctx.enabled && !ctx.lock.held);
+    assert(ams667uu01_esd_irq(7, &ctx) == IRQ_NONE && queued_count == 1);
+    ctx.last_error = 0; ctx.esd_armed = true; ctx.monitoring = false;
+    assert(ams667uu01_esd_irq(7, &ctx) == IRQ_NONE && queued_count == 1);
+    ctx.monitoring = true; ctx.stopping = true;
+    assert(ams667uu01_esd_irq(7, &ctx) == IRQ_NONE && queued_count == 1);
+    puts("panel real IRQ -> queued recovery -> link BAD -> hotplug PASS");
+}
+'''
+        self.compile_run(shim + funcs + irq + main)
+        mutant = irq.replace("mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work, 0);", "")
+        self.assertNotEqual(mutant, irq)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.compile_run(shim + funcs + mutant + main)
+        print("panel deleting real IRQ scheduling: negative control rejected")
+        mutant = funcs.replace("drm_sysfs_connector_hotplug_event(connector);", "")
+        self.assertNotEqual(mutant, funcs)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.compile_run(shim + mutant + irq + main)
+        print("panel deleting real hotplug delivery: negative control rejected")
 
     def test_panel_faults(self):
         path = "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c"

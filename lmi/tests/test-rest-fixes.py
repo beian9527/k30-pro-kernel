@@ -91,7 +91,11 @@ static int checked_create(pthread_t *thread, const pthread_attr_t *attr,
 
 def function(path, name, static=True):
     source = (ROOT / path).read_text()
-    start = re.search(r"^" + ("static " if static else "") + r"[A-Za-z_][\w *]*\b" + name + r"\(", source, re.M).start()
+    match = re.search(r"^" + ("static " if static else "") +
+                      r"[\w *\t\n]+?\b" + re.escape(name) + r"\([^;{}]*\)\s*\{", source, re.M)
+    if not match:
+        raise ValueError(f"production function definition missing: {path}:{name}")
+    start = match.start()
     opening = source.index("{", start)
     depth, end = 1, opening + 1
     while depth:
@@ -606,6 +610,66 @@ int main(void) {
 ''', pthread=True)
 
 
+    def test_qca_real_power_off_rx_connection(self):
+        path = 'drivers/bluetooth/hci_qca.c'
+        qca = QCA.replace('bool rx_enabled; unsigned long flags;', 'bool rx_enabled; int hci_ibs_lock; unsigned long flags;')
+        qca = qca.replace('struct hci_dev *hdev; u8 alignment, padding;',
+                          'struct hci_dev *hdev; void *serdev; u8 alignment, padding;')
+        suppliers = r'''
+enum qca_btsoc_type { QCA_WCN3988,QCA_WCN3990,QCA_WCN3991,QCA_WCN3998,QCA_WCN6750,QCA_WCN6855,QCA_OTHER };
+#define QCA_IBS_DISABLED 3
+#define QCA_BT_OFF 4
+#define HCI_UART_PROTO_READY 0
+#define BT_DBG(...) ((void)printf(__VA_ARGS__))
+#define spin_lock_irqsave(l,f) do { (f)=0; assert(!(*(l))++); } while(0)
+#define spin_unlock_irqrestore(l,f) do { (void)(f); assert((*(l))--==1); } while(0)
+static void set_bit(int b,unsigned long *p) { *p|=1UL<<b; }
+struct qca_power { void *pwrseq; };
+struct qca_serdev { struct qca_power *bt_power; void *bt_en,*sw_ctrl; };
+static enum qca_btsoc_type soc;
+static int flushes,powerdowns;
+static enum qca_btsoc_type qca_soc_type(struct hci_uart *hu) { return soc; }
+static void *serdev_device_get_drvdata(void *s) { return s; }
+static void qca_flush(struct hci_uart *hu) { assert(!hu->priv->rx_enabled && !hu->priv->rx_skb && !live_skbs); flushes++; }
+static void host_set_baudrate(struct hci_uart *hu,int speed) { assert(!hu->priv->rx_enabled); }
+static int qca_send_power_pulse(struct hci_uart *hu,bool on) { assert(!on && !hu->priv->rx_enabled); return 0; }
+static void pwrseq_disable(void *p) { powerdowns++; }
+static void qca_regulator_disable(struct qca_serdev *q) { powerdowns++; }
+static void gpiod_set_value_cansleep(void *gpio,int value) { assert(!value); powerdowns++; }
+static int gpiod_get_value_cansleep(void *gpio) { return 0; }
+static void msleep(int delay) { }
+'''
+        functions = function('drivers/bluetooth/hci_h4.c','h4_recv_buf',False)
+        functions += function(path,'qca_set_rx') + function(path,'qca_recv')
+        power_off = function(path,'qca_power_off')
+        main = r'''
+int main(void) {
+ const u8 response[]={4,0x0e,4,1,0x48,0xfc,1};
+ struct qca_data data={0}; struct hci_uart hu={.priv=&data,.flags=1};
+ struct qca_power power={0}; struct qca_serdev dev={.bt_power=&power,.bt_en=(void *)1};
+ assert(!pthread_mutex_init(&data.rx_lock,NULL));
+ for(int path=0;path<4;path++) {
+   hu.serdev=path==0?NULL:&dev; power.pwrseq=path==3?(void *)1:NULL;
+   soc=path==2?QCA_WCN6750:QCA_WCN3990;
+   qca_set_rx(&hu,true);
+   assert(qca_recv(&hu,response,6)==6 && data.rx_skb && live_skbs==1);
+   data.flags=(1UL<<QCA_BAUDRATE_PENDING)|(1UL<<QCA_DROP_VENDOR_EVENT);
+   qca_power_off(&hu);
+   assert(!data.rx_enabled && !data.rx_skb && !live_skbs && flushes==path+1);
+   assert(data.baudrate_status==-ESHUTDOWN && data.baudrate_done.done==path+1 && data.drop_ev_comp.done==path+1);
+   assert(qca_recv(&hu,response,7)==7 && !live_skbs && !events);
+   if(path) assert(test_bit(QCA_BT_OFF,&data.flags));
+ }
+ assert(powerdowns==4);
+ puts("QCA real power_off -> RX revoke/drain/flush before GPIO, regulator or pwrseq PASS");
+}
+'''
+        run_c(COMMON + qca + suppliers + functions + power_off + main)
+        mutant = power_off.replace('qca_set_rx(hu, false);', '/* qca_set_rx(hu, false) removed */')
+        self.assertNotEqual(mutant, power_off)
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_c(COMMON + qca + suppliers + functions + mutant + main)
+        print('QCA production power-off RX revocation deletion: rejected')
 
     def test_gpi_remove(self):
         path = "drivers/dma/qcom/gpi.c"
