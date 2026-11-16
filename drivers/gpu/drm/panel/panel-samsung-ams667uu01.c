@@ -72,8 +72,10 @@ struct ams667uu01 {
 	bool powered;
 	bool enabled;
 	bool stopping;
-	/* One bit per regulator reference owned by this driver. */
+	/* References known to be owned, and releases with unknown results. */
 	unsigned long supplies_enabled;
+	unsigned long supplies_unknown;
+	int supplies_error;
 	int last_error;
 	/* KMS locks precede ctx->lock; lifecycle callbacks never wait on work. */
 	bool recovering;
@@ -227,18 +229,27 @@ static int ams667uu01_disable_supplies(struct ams667uu01 *ctx)
 {
 	int i, ret;
 
+	/* A failed disable may already have consumed the consumer reference. */
+	if (ctx->supplies_error)
+		return ctx->supplies_error;
+
 	for (i = AMS667UU01_NUM_SUPPLIES - 1; i >= 0; i--) {
 		if (!(ctx->supplies_enabled & BIT(i)))
 			continue;
 
 		ret = regulator_disable(ctx->supplies[i].consumer);
+		ctx->supplies_enabled &= ~BIT(i);
 		if (ret) {
-			dev_err(&ctx->dsi->dev, "failed to disable %s: %d\n",
+			ctx->supplies_unknown |= BIT(i);
+			ctx->supplies_error = ret;
+			ams667uu01_assert_reset(ctx);
+			ctx->powered = false;
+			dev_err(&ctx->dsi->dev,
+				"failed to disable %s: %d; reference state unknown, power transitions stopped\n",
 				ctx->supplies[i].supply, ret);
-			/* Preserve the shutdown order of the remaining rails. */
+			/* Do not retry an unknown release or reorder the rails. */
 			return ret;
 		}
-		ctx->supplies_enabled &= ~BIT(i);
 	}
 
 	return 0;
@@ -248,7 +259,7 @@ static int ams667uu01_power_on(struct ams667uu01 *ctx, u16 brightness)
 {
 	int i, ret;
 
-	/* Retry any outstanding release before acquiring new references. */
+	/* Never acquire new references after an uncertain release. */
 	ret = ams667uu01_disable_supplies(ctx);
 	if (ret)
 		return ret;
@@ -273,7 +284,7 @@ static int ams667uu01_power_on(struct ams667uu01 *ctx, u16 brightness)
 
 power_off:
 	ams667uu01_assert_reset(ctx);
-	/* Failed releases retain their bits and are retried before next enable. */
+	/* A failed release latches an error and cannot be retried safely. */
 	ams667uu01_disable_supplies(ctx);
 	return ret;
 }
@@ -673,10 +684,8 @@ static int ams667uu01_unprepare(struct drm_panel *panel)
 
 	mutex_lock(&ctx->lock);
 	ctx->enabled = false;
-	if (!ctx->recovering) {
-		ctx->recovery_requested = false;
-		ctx->display_requested = false;
-	}
+	ctx->recovery_requested = false;
+	ctx->display_requested = false;
 	ctx->esd_arm_retries = 0;
 	ams667uu01_esd_disarm(ctx);
 	ret = ams667uu01_power_off(ctx);
@@ -684,11 +693,8 @@ static int ams667uu01_unprepare(struct drm_panel *panel)
 		ctx->last_error = ret;
 	mutex_unlock(&ctx->lock);
 
-	/*
-	 * Reset has made the panel unavailable. Complete the transition so the
-	 * next prepare retries any outstanding regulator release.
-	 */
-	return 0;
+	/* Keep the failed transition visible to the panel core. */
+	return ret;
 }
 
 static const struct drm_display_mode ams667uu01_modes[] = {

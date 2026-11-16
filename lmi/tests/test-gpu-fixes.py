@@ -325,70 +325,23 @@ int main(void) {
         print('WARN oracle: expected warning=1; zero-warning negative control rejected')
 
     def test_regulator_late_failure(self):
-        path = 'drivers/regulator/core.c'
-        shim = r"""
-#include <assert.h>
-#include <stdbool.h>
-#include <stdio.h>
-#include <errno.h>
-#include <string.h>
-#define WARN(c,...) (c)
-#define lockdep_assert_held_once(...) ((void)0)
-#define rdev_err(...) ((void)0)
-#define dev_err(...) ((void)0)
-#define ERR_PTR(x) (x)
-#define REGULATOR_CHANGE_STATUS 1
-#define NOTIFY_STOP_MASK 0x8000
-#define REGULATOR_EVENT_PRE_DISABLE 1
-#define REGULATOR_EVENT_ABORT_DISABLE 2
-#define REGULATOR_EVENT_DISABLE 3
-#define REGULATOR_EVENT_ENABLE 4
-#define PM_SUSPEND_ON 0
-#define BIT(x) (1UL << (x))
-#define AMS667UU01_NUM_SUPPLIES 2
-#define usleep_range(...) ((void)0)
-typedef unsigned short u16;
-struct regulator;
-struct regulator_dev {
-    unsigned use_count; struct regulator *supply, *consumer;
-    struct { bool always_on; } *constraints;
-    struct { int n_coupled; } coupling_desc;
-    bool hw; int fail_disable, fail_load, fail_balance, fail_enable;
-    int load, disables, enables;
-};
-struct regulator { struct regulator_dev *rdev; unsigned enable_count; int uA_load; };
-static int warnings;
-static int regulator_ops_is_valid(struct regulator_dev *r, int op) { return 1; }
-static int _notifier_call_chain(struct regulator_dev *r, int event, void *p) { return 0; }
-static int _regulator_is_enabled(struct regulator_dev *r) { return r->hw; }
-static int _regulator_do_disable(struct regulator_dev *r) {
-    r->disables++; if(r->fail_disable) { r->fail_disable--; return -EIO; } r->hw=false; return 0;
-}
-static int _regulator_do_enable(struct regulator_dev *r) {
-    r->enables++; if(r->fail_enable) { r->fail_enable--; return -EIO; } r->hw=true; return 0;
-}
-static int drms_uA_update(struct regulator_dev *r) {
-    r->load = r->consumer->enable_count ? r->consumer->uA_load : 0;
-    if (r->fail_load) { r->fail_load--; return -EIO; } return 0;
-}
-static int regulator_balance_voltage(struct regulator_dev *r, int state) {
-    if (r->fail_balance) { r->fail_balance--; return -EIO; } return 0;
-}
-static int _regulator_disable(struct regulator *r);
-"""
-        functions = '\n'.join(function(path,n) for n in (
-            '_regulator_handle_consumer_enable', '_regulator_handle_consumer_disable',
-            '_regulator_enable', '_regulator_disable'))
+        shim, functions = regulator_fixture()
         panel_shim = r"""
 static int regulator_enable(struct regulator *r) { return _regulator_enable(r); }
 static int regulator_disable(struct regulator *r) { return _regulator_disable(r); }
 struct regulator_bulk_data { struct regulator *consumer; const char *supply; };
-struct ams667uu01 { struct regulator_bulk_data *supplies; unsigned long supplies_enabled; struct { int dev; } *dsi; };
-static void ams667uu01_assert_reset(struct ams667uu01 *c) { }
-static void ams667uu01_hw_reset(struct ams667uu01 *c) { }
+struct ams667uu01 {
+    struct regulator_bulk_data *supplies;
+    unsigned long supplies_enabled, supplies_unknown;
+    int supplies_error;
+    bool reset, powered;
+    struct { int dev; } *dsi;
+};
+static void ams667uu01_assert_reset(struct ams667uu01 *c) { c->reset = true; }
+static void ams667uu01_hw_reset(struct ams667uu01 *c) { c->reset = false; }
 static int ams667uu01_on(struct ams667uu01 *c, u16 brightness) { return 0; }
 """
-        functions += panel_shim + function(PANEL,'ams667uu01_disable_supplies') + function(PANEL,'ams667uu01_power_on')
+        panel_functions = function(PANEL, 'ams667uu01_disable_supplies') + function(PANEL, 'ams667uu01_power_on')
         main = r"""
 int main(void) {
     for (int fault=0; fault<6; fault++) {
@@ -400,37 +353,65 @@ int main(void) {
         }
         rd[1].supply=&regs[2];
         struct regulator_bulk_data supplies[2]={{&regs[0],"io"},{&regs[1],"ci"}};
-        struct ams667uu01 panel={supplies,3,NULL};
+        struct ams667uu01 panel={.supplies=supplies,.supplies_enabled=3};
         switch(fault) {
-        case 0: rd[2].fail_disable=1; break; // child off, parent provider fails
-        case 1: rd[1].fail_load=1; break; // consumer decremented, DRMS fails
+        case 0: rd[2].fail_disable=1; break;
+        case 1: rd[1].fail_load=1; break;
         case 2: rd[1].coupling_desc.n_coupled=2; rd[1].fail_balance=1; break;
-        case 3: rd[2].fail_load=1; break; // recursive late failure
-        case 4: rd[1].fail_disable=1; break; // early provider failure
-        case 5: rd[2].fail_disable=1; rd[1].fail_enable=1; break; // rollback hardware failure
+        case 3: rd[2].fail_load=1; break;
+        case 4: rd[1].fail_disable=1; break;
+        case 5: rd[2].fail_disable=1; rd[1].fail_enable=1; break;
         }
-        assert(ams667uu01_disable_supplies(&panel)==-EIO && panel.supplies_enabled==3);
-        for(int i=0;i<3;i++) assert(regs[i].enable_count==1 && rd[i].use_count==1 && rd[i].load==100);
-        if(fault!=5) assert(rd[0].hw && rd[1].hw && rd[2].hw);
-        assert(!ams667uu01_power_on(&panel,100));
-        for(int i=0;i<3;i++) assert(regs[i].enable_count==1 && rd[i].use_count==1 && rd[i].hw);
-        assert(!ams667uu01_disable_supplies(&panel) && !panel.supplies_enabled);
-        for(int i=0;i<3;i++) assert(!regs[i].enable_count && !rd[i].use_count && !rd[i].hw);
+        assert(ams667uu01_disable_supplies(&panel)==-EIO);
+        assert(panel.supplies_enabled==1 && panel.supplies_unknown==2);
+        assert(panel.supplies_error==-EIO && panel.reset && !warnings);
+        struct regulator before_regs[3]; struct regulator_dev before_rd[3];
+        memcpy(before_regs,regs,sizeof(regs)); memcpy(before_rd,rd,sizeof(rd));
+        assert(ams667uu01_power_on(&panel,100)==-EIO);
+        assert(ams667uu01_disable_supplies(&panel)==-EIO);
+        assert(!memcmp(before_regs,regs,sizeof(regs)) && !memcmp(before_rd,rd,sizeof(rd)));
+        assert(!warnings && panel.reset);
     }
-    // A shared rail's other consumer is not switched off or re-enabled.
-    struct regulator_dev r={.use_count=2,.hw=true}; struct regulator c={&r,1,100};
-    r.consumer=&c; r.load=100; r.fail_load=1;
-    assert(_regulator_disable(&c)==-EIO && c.enable_count==1 && r.use_count==2 && r.hw);
-    assert(!r.disables && !r.enables); assert(!_regulator_disable(&c) && !c.enable_count && r.use_count==1 && r.hw);
-    // Nested consumer enables also preserve the exact count on failure/success.
-    c.enable_count=2; r.use_count=1; r.coupling_desc.n_coupled=2; r.fail_balance=1;
-    assert(_regulator_disable(&c)==-EIO && c.enable_count==2 && r.use_count==1);
-    assert(!_regulator_disable(&c) && c.enable_count==1 && r.use_count==1);
-    assert(!warnings);
-    puts("P2-3: provider/DRMS/coupling/parent late failures, failed hardware rollback, shared and nested refs; panel re-prepare PASS");
+    for (int shared=0; shared<3; shared++) {
+        struct regulator_dev rd[2]={0}; struct regulator regs[2];
+        for(int i=0;i<2;i++) {
+            rd[i].constraints=&(typeof(*rd[i].constraints)){false};
+            rd[i].use_count=1; rd[i].hw=true;
+            regs[i]=(struct regulator){&rd[i],1,0}; rd[i].consumer=&regs[i];
+        }
+        if(shared==1) rd[1].use_count=2;
+        if(shared==2) regs[1].enable_count=2;
+        struct regulator_bulk_data supplies[2]={{&regs[0],"io"},{&regs[1],"ci"}};
+        struct ams667uu01 panel={.supplies=supplies,.supplies_enabled=3};
+        assert(!ams667uu01_disable_supplies(&panel));
+        assert(!panel.supplies_enabled && !panel.supplies_unknown && !panel.supplies_error);
+        assert(regs[1].enable_count==(shared==2) && rd[1].use_count==(shared!=0));
+        assert(rd[1].hw==(shared!=0) && !warnings);
+    }
+    {
+        struct regulator_dev rd[2]={0}; struct regulator regs[2];
+        for(int i=0;i<2;i++) {
+            rd[i].constraints=&(typeof(*rd[i].constraints)){false};
+            regs[i]=(struct regulator){&rd[i],0,0}; rd[i].consumer=&regs[i];
+        }
+        rd[1].fail_enable=1;
+        struct regulator_bulk_data supplies[2]={{&regs[0],"io"},{&regs[1],"ci"}};
+        struct ams667uu01 panel={.supplies=supplies};
+        assert(ams667uu01_power_on(&panel,100)==-EIO && panel.reset);
+        assert(!panel.supplies_enabled && !panel.supplies_unknown && !panel.supplies_error);
+        assert(!regs[0].enable_count && !regs[1].enable_count);
+        assert(!ams667uu01_power_on(&panel,100) && panel.supplies_enabled==3);
+        assert(!ams667uu01_disable_supplies(&panel) && !warnings);
+    }
+    puts("G15 six late/early supply failures latch uncertainty; no extra enable/disable/WARN on retry PASS");
 }
 """
-        run_c(shim + functions + main)
+        run_c(shim + functions + panel_shim + panel_functions + main)
+        mutant = panel_functions.replace('ctx->supplies_unknown |= BIT(i);', '')
+        self.assertNotEqual(mutant, panel_functions)
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_c(shim + functions + panel_shim + mutant + main)
+        print('G15 missing uncertainty tracking: negative control rejected')
 
 
     def test_ordinary_prepare_failure(self):
