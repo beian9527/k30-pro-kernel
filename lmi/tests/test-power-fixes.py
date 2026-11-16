@@ -13,6 +13,7 @@ import importlib
 import tempfile
 import unittest
 
+
 run_command = importlib.import_module("test-rest-fixes").run_command
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -60,6 +61,7 @@ STUBS = r'''
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
+typedef int32_t s32;
 typedef int irqreturn_t;
 #define IRQ_HANDLED 1
 #define BIT(n) (1U << (n))
@@ -201,7 +203,8 @@ static int qcom_fg_get_current(struct qcom_fg_chip *c, int *val)
 { *val = fg_ua; return fg_current_error; }
 static int qcom_fg_get_voltage(struct qcom_fg_chip *c, int *val) { return -EIO; }
 static int qcom_fg_get_temperature(struct qcom_fg_chip *c, int *val) { return -EIO; }
-struct pm8xxx_rtc { struct device *dev; void *nvmem_cell; bool use_uefi, has_offset; u32 offset; };
+struct pm8xxx_rtc { struct device *dev; void *nvmem_cell; bool use_uefi, has_offset;
+ u32 offset, persisted_offset; bool has_persisted_offset; };
 static u32 raw_seconds, stored_offset;
 static int backend_writes, backend_error;
 static int pm8xxx_rtc_read_raw(struct pm8xxx_rtc *r, u32 *v) { *v = raw_seconds; return 0; }
@@ -668,10 +671,13 @@ static void rtc_cases(void)
     rtc.has_offset = true;
     assert(!pm8xxx_rtc_update_offset(&rtc, raw_seconds) && backend_writes == 1);
     rtc.nvmem_cell = NULL; rtc.use_uefi = true; rtc.has_offset = false;
+    rtc.has_persisted_offset = false;
     assert(!pm8xxx_rtc_update_offset(&rtc, raw_seconds) && backend_writes == 2);
     backend_error = -EIO;
-    assert(pm8xxx_rtc_update_offset(&rtc, raw_seconds + 1) == -EIO);
-    assert(rtc.offset == 0 && !rtc.has_offset);
+    assert(!pm8xxx_rtc_update_offset(&rtc, raw_seconds + 1));
+    assert(rtc.offset == 1 && rtc.persisted_offset == 0 && backend_writes == 2);
+    assert(pm8xxx_rtc_update_offset(&rtc, raw_seconds + 30) == -EIO);
+    assert(rtc.offset == 1 && rtc.persisted_offset == 0 && !rtc.has_offset);
     rtc.use_uefi = false;
     assert(pm8xxx_rtc_update_offset(&rtc, raw_seconds) == -ENODEV);
 }
@@ -743,8 +749,8 @@ class PowerFixes(unittest.TestCase):
             pieces.append(function(source, name))
         pieces.append(function((ROOT / "drivers/power/supply/qcom_fg.c").read_text(),
                                "qcom_fg_get_property"))
-        pieces.append(function((ROOT / "drivers/rtc/rtc-pm8xxx.c").read_text(),
-                               "pm8xxx_rtc_update_offset"))
+        for name in ("pm8xxx_rtc_write_offset", "pm8xxx_rtc_update_offset"):
+            pieces.append(function((ROOT / "drivers/rtc/rtc-pm8xxx.c").read_text(), name))
         pieces.append(CASES)
         harness = Path(cls.workspace.name) / "power.c"
         harness.write_text("\n\n".join(pieces))
@@ -854,6 +860,9 @@ printf 'pause -> %s -> shutdown requests=%s (stub)\n' "$bat_status" "$shutdown_c
         self.assertLess(limits, protection)
         self.assertLess(protection, enable)
         self.assertLess(enable, ready)
+
+
+
 
 
 if __name__ == "__main__":

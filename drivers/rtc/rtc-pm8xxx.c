@@ -8,6 +8,7 @@
 #include <linux/efi.h>
 #include <linux/of.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/init.h>
 #include <linux/rtc.h>
@@ -66,6 +67,8 @@ struct qcom_uefi_rtc_info {
  * @nvmem_cell:		nvmem cell for offset
  * @offset:		offset from epoch in seconds
  * @has_offset:		the time counter's epoch and @offset are valid
+ * @persisted_offset:	last successfully stored offset
+ * @has_persisted_offset: whether the storage contains a valid offset
  */
 struct pm8xxx_rtc {
 	struct rtc_device *rtc;
@@ -79,6 +82,8 @@ struct pm8xxx_rtc {
 	struct nvmem_cell *nvmem_cell;
 	u32 offset;
 	bool has_offset;
+	u32 persisted_offset;
+	bool has_persisted_offset;
 };
 
 #ifdef CONFIG_EFI
@@ -258,10 +263,30 @@ static int pm8xxx_rtc_read_raw(struct pm8xxx_rtc *rtc_dd, u32 *secs)
 	return 0;
 }
 
+static int pm8xxx_rtc_write_offset(struct pm8xxx_rtc *rtc_dd, u32 offset)
+{
+	int rc;
+
+	if (rtc_dd->nvmem_cell)
+		rc = pm8xxx_rtc_write_nvmem_offset(rtc_dd, offset);
+	else if (rtc_dd->use_uefi)
+		rc = pm8xxx_rtc_write_uefi_offset(rtc_dd, offset);
+	else
+		return -ENODEV;
+	if (rc)
+		return rc;
+
+	rtc_dd->persisted_offset = offset;
+	rtc_dd->has_persisted_offset = true;
+
+	return 0;
+}
+
 static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
 {
 	u32 raw_secs;
 	u32 offset;
+	s32 delta;
 	int rc;
 
 	/*
@@ -282,27 +307,17 @@ static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
 
 	offset = secs - raw_secs;
 
-	if (rtc_dd->has_offset && offset == rtc_dd->offset)
-		return 0;
-
 	/*
-	 * Persist every change immediately.  The threshold used to be 30
-	 * seconds, which is what the SM8250 port inherited: with the PM8150
-	 * counter free-running for months at its ~1 ppm drift, a 30 second
-	 * tolerance let the persisted offset go stale by exactly that drift
-	 * (measured: 16 s after 183 days of counter uptime, i.e. 1.0 ppm),
-	 * and every cold boot then started that many seconds in the past until
-	 * NTP stepped the clock.  At the current one-second granularity the
-	 * offset is rewritten roughly once every 12 days (~30 flash writes per
-	 * year) and the boot error stays below the u32 second granularity.
+	 * Defer small changes, including second-boundary quantisation, until
+	 * shutdown. Compare against storage so gradual drift still accumulates.
+	 * Signed modular subtraction also handles the u32 counter wrapping.
 	 */
-	if (rtc_dd->nvmem_cell)
-		rc = pm8xxx_rtc_write_nvmem_offset(rtc_dd, offset);
-	else
-		rc = pm8xxx_rtc_write_uefi_offset(rtc_dd, offset);
-
-	if (rc)
-		return rc;
+	delta = (s32)(offset - rtc_dd->persisted_offset);
+	if (!rtc_dd->has_persisted_offset || delta <= -30 || delta >= 30) {
+		rc = pm8xxx_rtc_write_offset(rtc_dd, offset);
+		if (rc)
+			return rc;
+	}
 
 	rtc_dd->offset = offset;
 
@@ -680,6 +695,9 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 			return rc;
 		} else {
 			rtc_dd->has_offset = true;
+			rtc_dd->persisted_offset = rtc_dd->offset;
+			rtc_dd->has_persisted_offset = rtc_dd->nvmem_cell ||
+						       rtc_dd->use_uefi;
 		}
 	} else {
 		rtc_dd->has_offset = true;
@@ -718,8 +736,26 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	return devm_rtc_register_device(rtc_dd->rtc);
 }
 
+static void pm8xxx_shutdown(struct platform_device *pdev)
+{
+	struct pm8xxx_rtc *rtc_dd = platform_get_drvdata(pdev);
+	int rc;
+
+	mutex_lock(&rtc_dd->rtc->ops_lock);
+	if (!rtc_dd->allow_set_time && rtc_dd->has_offset &&
+	    (rtc_dd->nvmem_cell || rtc_dd->use_uefi) &&
+	    (!rtc_dd->has_persisted_offset ||
+	     rtc_dd->offset != rtc_dd->persisted_offset)) {
+		rc = pm8xxx_rtc_write_offset(rtc_dd, rtc_dd->offset);
+		if (rc)
+			dev_err(rtc_dd->dev, "failed to persist RTC offset: %d\n", rc);
+	}
+	mutex_unlock(&rtc_dd->rtc->ops_lock);
+}
+
 static struct platform_driver pm8xxx_rtc_driver = {
 	.probe		= pm8xxx_rtc_probe,
+	.shutdown	= pm8xxx_shutdown,
 	.driver	= {
 		.name		= "rtc-pm8xxx",
 		.of_match_table	= pm8xxx_id_table,
