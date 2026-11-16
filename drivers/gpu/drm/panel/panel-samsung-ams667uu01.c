@@ -31,7 +31,7 @@
 #include <drm/drm_modeset_lock.h>
 #include <drm/drm_of.h>
 #include <drm/drm_panel.h>
-#include <drm/drm_probe_helper.h>
+#include <drm/drm_sysfs.h>
 
 #define AMS667UU01_MAX_BRIGHTNESS	2047
 
@@ -41,9 +41,8 @@
 #define AMS667UU01_KEY_LOCK			0xa5
 #define AMS667UU01_PAGE_MISC			0xfc
 
-/* Maximum recovery attempts for a single ESD fault. */
+/* Maximum attempts to report a single ESD fault to KMS userspace. */
 #define AMS667UU01_ESD_MAX_RECOVERIES		3
-#define AMS667UU01_ESD_FENCE_TIMEOUT		msecs_to_jiffies(1000)
 /* Panel settle time before trusting the ESD line after display-on */
 #define AMS667UU01_ESD_ARM_DELAY		msecs_to_jiffies(1000)
 /*
@@ -78,7 +77,6 @@ struct ams667uu01 {
 	int supplies_error;
 	int last_error;
 	/* KMS locks precede ctx->lock; lifecycle callbacks never wait on work. */
-	bool recovering;
 	bool recovery_requested;
 	bool display_requested;
 	bool monitoring;
@@ -319,7 +317,7 @@ static void ams667uu01_esd_disarm(struct ams667uu01 *ctx)
 
 static bool ams667uu01_esd_active(struct ams667uu01 *ctx)
 {
-	return ctx->esd_gpio && ctx->monitoring && !ctx->stopping && !ctx->recovering &&
+	return ctx->esd_gpio && ctx->monitoring && !ctx->stopping &&
 		!ctx->recovery_requested && !ctx->last_error &&
 		ctx->powered && ctx->enabled;
 }
@@ -382,92 +380,26 @@ static void ams667uu01_esd_schedule_arm(struct ams667uu01 *ctx)
 	mod_delayed_work(system_dfl_wq, &ctx->esd_arm_work, AMS667UU01_ESD_ARM_DELAY);
 }
 
-static bool ams667uu01_recovery_cancelled(void *data)
-{
-	struct ams667uu01 *ctx = data;
-
-	return READ_ONCE(ctx->stopping) || !READ_ONCE(ctx->monitoring) ||
-		!READ_ONCE(ctx->display_requested);
-}
-
-/* Force a complete modeset and resend every plane on the affected CRTC. */
-static int ams667uu01_esd_commit(struct ams667uu01 *ctx,
-				 struct drm_connector *connector,
-				 struct drm_modeset_acquire_ctx *acquire_ctx)
-{
-	struct drm_atomic_commit *state;
-	struct drm_crtc *crtc = connector->state->crtc;
-	struct drm_crtc_state *crtc_state;
-	struct drm_connector *conn;
-	struct drm_connector_state *conn_state;
-	int i, ret;
-
-	state = drm_atomic_commit_alloc(connector->dev);
-	if (!state)
-		return -ENOMEM;
-
-	state->acquire_ctx = acquire_ctx;
-	crtc_state = drm_atomic_get_crtc_state(state, crtc);
-	if (IS_ERR(crtc_state)) {
-		ret = PTR_ERR(crtc_state);
-		goto out;
-	}
-
-	crtc_state->mode_changed = true;
-	ret = drm_atomic_add_affected_connectors(state, crtc);
-	if (ret)
-		goto out;
-	ret = drm_atomic_add_affected_planes(state, crtc);
-	if (ret)
-		goto out;
-
-	for_each_new_connector_in_state(state, conn, conn_state, i)
-		conn_state->link_status = DRM_MODE_LINK_STATUS_GOOD;
-
-	/* The blocking commit drains pending updates before disabling hardware. */
-	ret = drm_atomic_helper_commit_with_fence_timeout(state,
-			AMS667UU01_ESD_FENCE_TIMEOUT, ams667uu01_recovery_cancelled, ctx);
-out:
-	drm_atomic_commit_put(state);
-	return ret;
-}
-
+/*
+ * Request a normal userspace modeset instead of committing from this work item.
+ * Even a nonblocking atomic commit may wait for an old commit's hw_done. That
+ * would also prevent monitor_stop() from draining this work during detach.
+ */
 static void ams667uu01_esd_recover(struct work_struct *work)
 {
 	struct ams667uu01 *ctx =
 		container_of(to_delayed_work(work), struct ams667uu01,
 			     esd_recover_work);
-	struct drm_modeset_acquire_ctx acquire_ctx;
 	struct drm_connector *connector;
-	struct drm_device *drm;
-	bool notify = false;
-	int fault, ret;
+	struct drm_modeset_lock *connection_mutex;
+	int fault;
 
 	mutex_lock(&ctx->lock);
 	connector = ctx->connector;
-	if (ctx->stopping || !ctx->monitoring || !connector) {
-		mutex_unlock(&ctx->lock);
-		return;
-	}
-	drm = connector->dev;
-	mutex_unlock(&ctx->lock);
-
-	drm_modeset_acquire_init(&acquire_ctx, 0);
-retry:
-	ret = drm_modeset_lock_all_ctx(drm, &acquire_ctx);
-	if (ret)
-		goto unlock;
-
-	/* Never publish recovery ownership before taking the KMS locks. */
-	mutex_lock(&ctx->lock);
 	if (ctx->stopping || !ctx->monitoring || !ctx->display_requested ||
-	    connector != ctx->connector || !connector->state ||
-	    !connector->state->crtc ||
-	    !connector->state->crtc->state->active ||
-	    (!ctx->recovery_requested && !ams667uu01_esd_active(ctx))) {
-		mutex_unlock(&ctx->lock);
-		goto unlock;
-	}
+	    !connector ||
+	    (!ctx->recovery_requested && !ams667uu01_esd_active(ctx)))
+		goto out;
 
 	ams667uu01_esd_disarm(ctx);
 	if (!ctx->recovery_requested) {
@@ -475,78 +407,59 @@ retry:
 		if (fault <= 0) {
 			ctx->esd_arm_retries = 0;
 			ams667uu01_esd_schedule_arm(ctx);
-			mutex_unlock(&ctx->lock);
-			goto unlock;
+			goto out;
 		}
 	}
-
-	if (ctx->esd_recoveries >= AMS667UU01_ESD_MAX_RECOVERIES) {
-		ctx->last_error = -EIO;
-		ctx->recovery_requested = false;
-		connector->state->link_status = DRM_MODE_LINK_STATUS_BAD;
-		dev_err(&ctx->dsi->dev, "ESD recovery stopped: attempt budget exhausted\n");
-		notify = true;
-		mutex_unlock(&ctx->lock);
-		goto unlock;
-	}
-
 	ctx->recovery_requested = true;
-	ctx->recovering = true;
-	ctx->last_error = -EIO;
-	ctx->esd_recoveries++;
-	dev_warn(&ctx->dsi->dev, "ESD recovery modeset, attempt %u/%u\n",
-		 ctx->esd_recoveries, AMS667UU01_ESD_MAX_RECOVERIES);
+	ctx->last_error = ctx->supplies_error ?: -EIO;
 	mutex_unlock(&ctx->lock);
 
-	ret = ams667uu01_esd_commit(ctx, connector, &acquire_ctx);
+	/*
+	 * Do not wait behind an atomic ioctl holding the connection lock. No
+	 * other KMS lock is needed to publish link-status. Try before ctx->lock
+	 * to preserve the ordering used by the panel lifecycle callbacks.
+	 */
+	connection_mutex = &connector->dev->mode_config.connection_mutex;
+	if (!ww_mutex_trylock(&connection_mutex->mutex, NULL)) {
+		mutex_lock(&ctx->lock);
+		if (!ctx->stopping && ctx->monitoring && ctx->display_requested &&
+		    ctx->recovery_requested && connector == ctx->connector) {
+			if (++ctx->esd_recoveries < AMS667UU01_ESD_MAX_RECOVERIES) {
+				mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work,
+						 AMS667UU01_ESD_ARM_RETRY_DELAY);
+			} else {
+				ctx->recovery_requested = false;
+				dev_err(&ctx->dsi->dev,
+					"ESD recovery request stopped: KMS connection lock busy\n");
+			}
+		}
+		mutex_unlock(&ctx->lock);
+		return;
+	}
 
 	mutex_lock(&ctx->lock);
-	ctx->recovering = false;
-	if (ret == -EDEADLK) {
-		ctx->esd_recoveries--;
+	if (ctx->stopping || !ctx->monitoring || !ctx->display_requested ||
+	    !ctx->recovery_requested || connector != ctx->connector ||
+	    !connector->state) {
 		mutex_unlock(&ctx->lock);
-		goto unlock;
+		drm_modeset_unlock(connection_mutex);
+		return;
 	}
-	if (!ret)
-		ret = ctx->last_error;
-	if (!ret && (!ctx->powered || !ctx->enabled))
-		ret = -EIO;
-	ctx->last_error = ret;
-	if (ret && !ctx->stopping && ctx->monitoring && ctx->display_requested &&
-	    ctx->esd_recoveries < AMS667UU01_ESD_MAX_RECOVERIES) {
-		mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work,
-				 AMS667UU01_ESD_ARM_RETRY_DELAY <<
-				 (ctx->esd_recoveries - 1));
-	} else {
-		ctx->recovery_requested = false;
-		if (ret && ret != -ECANCELED) {
-			dev_err(&ctx->dsi->dev,
-				"ESD recovery stopped after %u attempts: %d%s\n",
-				ctx->esd_recoveries, ret,
-				ctx->stopping || !ctx->monitoring || !ctx->display_requested ?
-				" (cancelled)" : " (budget exhausted)");
-		} else if (!ret) {
-			ctx->esd_arm_retries = 0;
-			ams667uu01_esd_schedule_arm(ctx);
-		}
-	}
-	/* Panel callbacks cannot propagate errors through an atomic commit. */
-	if (ret && !ctx->stopping && ctx->monitoring && ctx->display_requested) {
-		/* The connection mutex is already held by acquire_ctx. */
-		connector->state->link_status = DRM_MODE_LINK_STATUS_BAD;
-		notify = true;
-	}
+	connector->state->link_status = DRM_MODE_LINK_STATUS_BAD;
+	ctx->recovery_requested = false;
+	dev_err(&ctx->dsi->dev, "panel fault: userspace modeset required\n");
 	mutex_unlock(&ctx->lock);
-unlock:
-	if (ret == -EDEADLK) {
-		ret = drm_modeset_backoff(&acquire_ctx);
-		if (!ret)
-			goto retry;
-	}
-	drm_modeset_drop_locks(&acquire_ctx);
-	drm_modeset_acquire_fini(&acquire_ctx);
-	if (notify)
-		drm_kms_helper_connector_hotplug_event(connector);
+	drm_modeset_unlock(connection_mutex);
+
+	/*
+	 * Only send the uevent: the KMS helper also invokes in-kernel clients
+	 * synchronously, which could enter another commit and wait for hw_done.
+	 * HPD disable drains this work before the borrowed connector is freed.
+	 */
+	drm_sysfs_connector_hotplug_event(connector);
+	return;
+out:
+	mutex_unlock(&ctx->lock);
 }
 
 static irqreturn_t ams667uu01_esd_irq(int irq, void *data)
@@ -613,8 +526,7 @@ static int ams667uu01_prepare(struct drm_panel *panel)
 		ret = -ENODEV;
 	} else if (!ctx->powered) {
 		ctx->display_requested = true;
-		if (!ctx->recovering)
-			ctx->esd_recoveries = 0;
+		ctx->esd_recoveries = 0;
 		/*
 		 * ams667uu01_on() restores the cached level, so keep whatever
 		 * the backlight core last asked for instead of forcing a level
@@ -626,11 +538,9 @@ static int ams667uu01_prepare(struct drm_panel *panel)
 		ctx->last_error = ret;
 		if (!ret) {
 			ctx->powered = true;
-			if (!ctx->recovering) {
-				ctx->esd_recoveries = 0;
-				ctx->recovery_requested = false;
-			}
-		} else if (!ctx->recovering) {
+			ctx->esd_recoveries = 0;
+			ctx->recovery_requested = false;
+		} else {
 			ctx->recovery_requested = true;
 			dev_err(&ctx->dsi->dev, "prepare failed, requesting recovery: %d\n", ret);
 			if (ctx->monitoring)
@@ -666,10 +576,8 @@ static int ams667uu01_disable(struct drm_panel *panel)
 
 	mutex_lock(&ctx->lock);
 	ctx->enabled = false;
-	if (!ctx->recovering) {
-		ctx->recovery_requested = false;
-		ctx->display_requested = false;
-	}
+	ctx->recovery_requested = false;
+	ctx->display_requested = false;
 	ctx->esd_arm_retries = 0;
 	ams667uu01_esd_disarm(ctx);
 	mutex_unlock(&ctx->lock);
@@ -866,10 +774,8 @@ static void ams667uu01_bridge_disable(struct drm_bridge *bridge,
 
 	/* The panel core skips disable/unprepare after a failed prepare. */
 	mutex_lock(&ctx->lock);
-	if (!ctx->recovering) {
-		ctx->display_requested = false;
-		ctx->recovery_requested = false;
-	}
+	ctx->display_requested = false;
+	ctx->recovery_requested = false;
 	mutex_unlock(&ctx->lock);
 	drm_panel_disable(&ctx->panel);
 }
@@ -924,8 +830,6 @@ static int ams667uu01_bl_update(struct backlight_device *bl)
 		ret = ctx->last_error;
 	} else if (ctx->powered && ctx->enabled) {
 		ret = ams667uu01_write_brightness(ctx, brightness);
-		if (ret && ctx->recovering)
-			ctx->last_error = ret;
 	}
 	mutex_unlock(&ctx->lock);
 
