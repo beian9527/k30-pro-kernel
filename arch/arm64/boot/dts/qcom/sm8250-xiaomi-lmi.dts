@@ -430,10 +430,22 @@
 		compatible = "ramoops";
 		no-map;
 		reg = <0x0 0xb0000000 0x0 0x00400000>;
-		record-size = <0x00200000>;
+		/*
+		 * Keep the firmware/U-Boot carve-out unchanged. Two 1 MiB
+		 * crash slots exceed the 128 KiB printk ring even with ECC;
+		 * console and per-CPU function traces also survive a hang
+		 * that never reaches kmsg_dump(). All frontends wrap in RAM.
+		 */
+		record-size = <0x00100000>;
 		console-size = <0x00100000>;
-		pmsg-size = <0x00100000>;
-		ecc-size = <0x0>;
+		pmsg-size = <0x00080000>;
+		ftrace-size = <0x00080000>;
+		/* RAMOOPS_FLAG_FTRACE_PER_CPU: eight independent trace rings. */
+		flags = <1>;
+		/* Upstream defaults: 16 parity bytes per 128 data bytes. */
+		ecc-size = <16>;
+		/* Write-combined: do not leave crash evidence in CPU caches. */
+		mem-type = <0>;
 		max-reason = <3>;
 	};
 
