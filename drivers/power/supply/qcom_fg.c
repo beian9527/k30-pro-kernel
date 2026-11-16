@@ -29,6 +29,8 @@
 /* Parameter registers (word access) */
 #define PARAM_ADDR_BATT_VOLTAGE				0x1a0
 #define PARAM_ADDR_BATT_CURRENT				0x1a2
+#define PARAM_ADDR_BATT_VOLTAGE_CP				0x1a6
+#define PARAM_ADDR_BATT_CURRENT_CP				0x1a8
 
 #define FG_READ_RETRIES					3
 
@@ -132,7 +134,8 @@ static int qcom_fg_get_current(struct qcom_fg_chip *chip, int *val)
 	u8 readval[2];
 	int ret;
 
-	ret = qcom_fg_read(chip, readval, PARAM_ADDR_BATT_CURRENT, 2);
+	ret = qcom_fg_read_snapshot(chip, readval, PARAM_ADDR_BATT_CURRENT,
+				    PARAM_ADDR_BATT_CURRENT_CP, sizeof(readval));
 	if (ret) {
 		dev_err(chip->dev, "failed to read current: %d\n", ret);
 		return ret;
@@ -155,7 +158,8 @@ static int qcom_fg_get_voltage(struct qcom_fg_chip *chip, int *val)
 	u8 readval[2];
 	int ret;
 
-	ret = qcom_fg_read(chip, readval, PARAM_ADDR_BATT_VOLTAGE, 2);
+	ret = qcom_fg_read_snapshot(chip, readval, PARAM_ADDR_BATT_VOLTAGE,
+				    PARAM_ADDR_BATT_VOLTAGE_CP, sizeof(readval));
 	if (ret) {
 		dev_err(chip->dev, "failed to read voltage: %d\n", ret);
 		return ret;
