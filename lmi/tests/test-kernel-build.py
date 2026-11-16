@@ -127,6 +127,20 @@ class KernelBuildTests(unittest.TestCase):
         result = self.package()
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(list(self.out.glob('*.deb')))
+    def test_completion_hash_failure_never_publishes_stamp(self):
+        real_python = shutil.which('python3')
+        wrapper = self.base / 'bin/python3'
+        wrapper.write_text('#!' + real_python + '\n' +
+                           'import os, sys\nfrom pathlib import Path\n'
+                           f'out = Path({str(self.out)!r})\n'
+                           'if "hash-config" in sys.argv and (out / ".payload-manifest.json").exists():\n'
+                           '    sys.exit(42)\n'
+                           f'os.execv({real_python!r}, [{real_python!r}, *sys.argv[1:]])\n')
+        wrapper.chmod(0o755)
+        result = self.build()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.out / '.build-complete').exists())
+        self.assertFalse(list(self.out.glob('.build-complete.*')))
 
     def register_config(self):
         config = self.out / '.config'

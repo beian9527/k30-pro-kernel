@@ -632,17 +632,35 @@ python3 "$REPO_ROOT/lmi/scripts/payload_manifest.py" write "$OUT_DIR" "$KERNELRE
 
 # Completion stamp consumed by package-deb.sh.  It binds the packaged
 # artifacts to the exact commit and merged config that produced them.
-cat > "$OUT_DIR/.build-complete" <<EOF
+(
+STAMP_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+STAMP_CONFIG="$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-config "$OUT_DIR/.config" --abi "${CURRENT_ABI}")"
+STAMP_SCHEME="$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-scheme --abi "${CURRENT_ABI}")"
+STAMP_MANIFEST="$(sha256sum "$OUT_DIR/.payload-manifest.json" | awk '{print $1}')"
+STAMP_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+if [[ ! "$STAMP_COMMIT" =~ ^[0-9a-f]{40}$ ]] ||
+   [[ ! "$STAMP_CONFIG" =~ ^[0-9a-f]{64}$ ]] ||
+   [[ ! "$STAMP_MANIFEST" =~ ^[0-9a-f]{64}$ ]] ||
+   [[ ! "$STAMP_SCHEME" =~ ^(raw|normalized)$ ]] ||
+   [[ ! "$STAMP_TIME" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+    echo "FATAL: invalid build completion metadata" >&2
+    exit 1
+fi
+STAMP_TMP="$(mktemp "$OUT_DIR/.build-complete.XXXXXX")"
+trap 'rm -f "$STAMP_TMP"' EXIT
+cat > "$STAMP_TMP" <<EOF
 verified=$((1 - BYPASS_LEDGER))
-commit=$(git -C "$REPO_ROOT" rev-parse HEAD)
+commit=$STAMP_COMMIT
 kernelrelease=$KERNELRELEASE
 # The completion stamp records the normalized hash used by ABI 38+ ledger rows,
 # so package-deb.sh compares the same value the ledger records.
-config_sha256=$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-config "$OUT_DIR/.config" --abi "${CURRENT_ABI}")
+config_sha256=$STAMP_CONFIG
 config_hash_abi=${CURRENT_ABI}
-config_hash_scheme=$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-scheme --abi "${CURRENT_ABI}")
-payload_manifest_sha256=$(sha256sum "$OUT_DIR/.payload-manifest.json" | awk '{print $1}')
-built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+config_hash_scheme=$STAMP_SCHEME
+payload_manifest_sha256=$STAMP_MANIFEST
+built_at=$STAMP_TIME
 EOF
+mv "$STAMP_TMP" "$OUT_DIR/.build-complete"
+)
 
 echo "== done: KERNELRELEASE $KERNELRELEASE (verified=$((1 - BYPASS_LEDGER))) =="
