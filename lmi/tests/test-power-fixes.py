@@ -726,7 +726,7 @@ class PowerFixes(unittest.TestCase):
             pieces.append(function(source, name))
         for name in (
             "smb_get_prop_usb_online", "smb_get_usb_present", "smb_apsd_get_charger_type",
-            "smb_usb_type_current_ua", "smb_get_current_max", "smb_get_configured_current_limit",
+            "smb_usb_type_current_ua", "smb_get_current_max_apsd", "smb_get_current_max", "smb_get_configured_current_limit",
             "smb_run_aicl", "smb_set_current_limit", "smb_set_user_current_limit",
             "smb_disable_status_change_work", "smb_status_change_work", "smb_get_prop_status",
             "smb2_get_prop_health", "smb5_get_prop_health", "smb_get_prop_health",

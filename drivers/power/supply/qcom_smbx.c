@@ -559,7 +559,8 @@ static unsigned int smb_usb_type_current_ua(int charger_type)
 	}
 }
 
-static int smb_get_current_max(struct smb_chip *chip, int *val)
+static int smb_get_current_max_apsd(struct smb_chip *chip, int *val,
+				  const int *apsd_type)
 {
 	union power_supply_propval online, budget, type;
 	int charger_type;
@@ -604,7 +605,12 @@ static int smb_get_current_max(struct smb_chip *chip, int *val)
 		}
 	}
 
-	rc = smb_apsd_get_charger_type(chip, &charger_type);
+	if (apsd_type) {
+		charger_type = *apsd_type;
+		rc = 0;
+	} else {
+		rc = smb_apsd_get_charger_type(chip, &charger_type);
+	}
 	if (rc == -EAGAIN ||
 	    (rc == 0 && charger_type == POWER_SUPPLY_USB_TYPE_UNKNOWN)) {
 		/* No established contract yet: retain the conservative USB cap. */
@@ -616,6 +622,11 @@ static int smb_get_current_max(struct smb_chip *chip, int *val)
 
 	*val = min(smb_usb_type_current_ua(charger_type), chip->icl_max_ua);
 	return 0;
+}
+
+static int smb_get_current_max(struct smb_chip *chip, int *val)
+{
+	return smb_get_current_max_apsd(chip, val, NULL);
 }
 
 static inline int smb_get_configured_current_limit(struct smb_chip *chip,
@@ -879,6 +890,7 @@ static void smb_status_change_work(struct work_struct *work)
 	int charger_type;
 	int current_ua;
 	int usb_online = 0;
+	int apsd_rc = 0;
 	int rc;
 	struct smb_chip *chip;
 
@@ -901,6 +913,17 @@ static void smb_status_change_work(struct work_struct *work)
 		dev_err_ratelimited(chip->dev, "Couldn't read source budget: %d\n", rc);
 		goto suspend_input;
 	}
+	if (usb_online) {
+		apsd_rc = smb_apsd_get_charger_type(chip, &charger_type);
+		if (!apsd_rc) {
+			/* Apply the completed APSD snapshot before clearing retries. */
+			rc = smb_get_current_max_apsd(chip, &current_ua, &charger_type);
+			if (rc < 0) {
+				dev_err(chip->dev, "Couldn't read source budget: %d\n", rc);
+				goto suspend_input;
+			}
+		}
+	}
 	if (chip->icl_user_set)
 		current_ua = min_t(unsigned int, current_ua, chip->icl_user_ua);
 	rc = smb_set_current_limit(chip, current_ua);
@@ -912,7 +935,7 @@ static void smb_status_change_work(struct work_struct *work)
 	if (!usb_online)
 		goto out_notify;
 
-	rc = smb_apsd_get_charger_type(chip, &charger_type);
+	rc = apsd_rc;
 	if (!rc) {
 		chip->apsd_retries = 0;
 	} else if (rc == -EAGAIN &&
