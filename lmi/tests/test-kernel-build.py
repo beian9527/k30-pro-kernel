@@ -119,6 +119,14 @@ class KernelBuildTests(unittest.TestCase):
 
     def package(self, *args):
         return self.run_script('package-deb.sh', *args)
+    def test_conflicts_tool_error_is_fatal(self):
+        self.ok(self.build())
+        paste = self.base / 'bin/paste'
+        paste.write_text('#!/bin/sh\ncat >/dev/null\nexit 73\n')
+        paste.chmod(0o755)
+        result = self.package()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(list(self.out.glob('*.deb')))
 
     def register_config(self):
         config = self.out / '.config'

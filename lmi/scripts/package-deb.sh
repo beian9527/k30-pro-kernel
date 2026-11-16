@@ -388,7 +388,9 @@ fi
 CONFLICTS=""
 if [ -n "$CONFLICT_LIST" ]; then
     # -x: this build's own release must never conflict with itself.
-    CONFLICTS="$(printf '%s\n' "$CONFLICT_LIST" | grep -vx -- "$KERNELRELEASE" | sed 's/^/linux-image-/' | sort -u | paste -sd, - || true)"
+    CONFLICTS="$(printf '%s\n' "$CONFLICT_LIST" |
+        { grep -Fvx -- "$KERNELRELEASE" || test "$?" -eq 1; } |
+        sed 's/^/linux-image-/' | sort -u | paste -sd, -)"
 fi
 
 cat > "${PKG_DIR}/DEBIAN/control" <<EOF
