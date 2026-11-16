@@ -457,7 +457,8 @@ fi
 sed -i -e "s|^CONFIG_LOCALVERSION=.*|CONFIG_LOCALVERSION=\"${LOCALVERSION_SUFFIX}\"|" "$OUT_DIR/.config"
 
 echo "== olddefconfig =="
-make O="$OUT_DIR" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" olddefconfig
+KCONFIG_WARN_UNKNOWN_SYMBOLS=1 KCONFIG_WERROR=1 \
+    make O="$OUT_DIR" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" olddefconfig
 
 CONFIG_ASSERT_ARGS=("$OUT_DIR/.config" "${FRAGS[@]}" "--localversion=$LOCALVERSION_SUFFIX"
 	"--kconfig-root=$REPO_ROOT")

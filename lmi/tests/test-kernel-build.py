@@ -80,7 +80,14 @@ class KernelBuildTests(unittest.TestCase):
         (self.scripts / 'sm8250-server.config').write_text(server)
         (self.scripts / 'sm8250-xiaomi-lmi.config').write_text(
             '# CONFIG_CMDLINE_FORCE is not set\n')
-        (self.repo / 'Kconfig').write_text('config CMDLINE_FORCE\n\tbool\n')
+        symbols = ('ZRAM', 'ZRAM_BACKEND_ZSTD', 'NF_TABLES', 'IPV6', 'BRIDGE',
+                   'VETH', 'OVERLAY_FS', 'BLK_DEV_INITRD', 'CMDLINE_FROM_BOOTLOADER',
+                   'CMDLINE_FORCE', 'LOCALVERSION', 'EXTRA_FIRMWARE',
+                   'EXTRA_FIRMWARE_DIR', 'FIXTURE')
+        (self.repo / 'Kconfig').write_text(''.join('config ' + key + '\n\tbool\n'
+                                                  for key in symbols) +
+                                         'config HELP_EXAMPLE\n\tbool\n\thelp\n'
+                                         '\t  config select\n\t  config if\n')
         (self.repo / 'source.txt').write_text('registered source\n')
         bin_dir = self.base / 'bin'
         bin_dir.mkdir()
@@ -141,6 +148,14 @@ class KernelBuildTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse((self.out / '.build-complete').exists())
         self.assertFalse(list(self.out.glob('.build-complete.*')))
+    def test_unknown_fragment_values_and_help_pseudo_symbols(self):
+        fragment = self.base / 'unknown.config'
+        for symbol in ('UNKNOWN', 'select', 'if'):
+            for value in ('n', 'y', 'm'):
+                with self.subTest(symbol=symbol, value=value):
+                    fragment.write_text(f'CONFIG_{symbol}={value}\n')
+                    self.assert_rejected(self.build('--dry-run', '-c', str(fragment)),
+                                         'no Kconfig entry declares')
     def test_legacy_drift_cannot_waive_security_changes(self):
         config = self.base / 'legacy.config'
         config.write_text('CONFIG_SECURITY=y\nCONFIG_CC_VERSION_TEXT="gcc old"\n')

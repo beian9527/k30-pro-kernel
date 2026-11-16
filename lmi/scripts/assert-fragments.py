@@ -4,6 +4,7 @@
 import argparse
 import json
 import re
+import tempfile
 from pathlib import Path
 
 
@@ -39,15 +40,9 @@ def read_config(path):
     return values
 
 
-# Kconfig keywords may be indented: every `config` entry nested in a `choice`
-# block (e.g. security/Kconfig's DEFAULT_SECURITY_*) or in an `if` block is
-# indented with a tab, and a few trees indent with a space.  Anchoring at
-# column 0 therefore reported real symbols as "not declared".  Allowing
-# leading whitespace also picks up a handful of help-text words ("config
-# option from ..."), which is harmless: those names are not real symbols, so
-# they can only suppress an unknown-symbol diagnostic for a name nobody uses.
-# `--self-test` pins both behaviours.
-_KCONFIG_SYMBOL_RE = re.compile(r"^\s*(?:menu)?config\s+([A-Za-z0-9_]+)\b")
+# Match a complete declaration, including those nested in choice/if blocks.
+# Help bodies are excluded separately using Kconfig's tab-expanded indentation.
+_KCONFIG_SYMBOL_RE = re.compile(r"^[ \t]*(?:menu)?config[ \t]+([A-Za-z0-9_]+)[ \t]*(?:#.*)?$")
 
 # Fixtures under scripts/kconfig/tests are not part of the build's symbol
 # namespace and contain deliberately bogus declarations.
@@ -69,12 +64,23 @@ def declared_symbols(kconfig_root):
         parts = path.relative_to(root).parts
         if any(parts[:len(prefix)] == prefix for prefix in _SKIP_KCONFIG_PATHS):
             continue
-        try:
-            content = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
+        content = path.read_text(encoding="utf-8")
+        in_help, help_indent = False, None
         for line in content.splitlines():
-            match = _KCONFIG_SYMBOL_RE.match(line)
+            if not line.strip():
+                continue
+            expanded = line.expandtabs(8)
+            indent = len(expanded) - len(expanded.lstrip())
+            if in_help:
+                if help_indent is None and indent:
+                    help_indent = indent
+                if indent and help_indent is not None and indent >= help_indent:
+                    continue
+                in_help = False
+            if line.split("#", 1)[0].strip() in ("help", "---help---"):
+                in_help, help_indent = True, None
+                continue
+            match = _KCONFIG_SYMBOL_RE.fullmatch(line)
             if match:
                 # Callers compare CONFIG_-prefixed names, exactly like the
                 # fragment and .config keys.
@@ -94,12 +100,10 @@ def mismatches(config, fragments, localversion, firmware_dir=None, kconfig_root=
     failures = []
     for symbol, expected in wanted.items():
         found = actual.get(symbol)
+        if declared is not None and symbol not in declared:
+            failures.append(f"{symbol}: no Kconfig entry declares this symbol (typo or stale fragment?)")
+            continue
         if expected == "n" and found is None:
-            if declared is not None and symbol not in declared:
-                failures.append(
-                    f"{symbol}: requested 'n' but no Kconfig entry declares this symbol "
-                    "(typo or stale fragment?)"
-                )
             continue
         if (symbol == "CONFIG_EXTRA_FIRMWARE_DIR" and found is None
                 and actual.get("CONFIG_EXTRA_FIRMWARE", '""') == '""'):
@@ -132,6 +136,24 @@ def self_test(kconfig_root=None):
     for line in ("config", "configurable", "  config ", "help text about config FOO"):
         if _KCONFIG_SYMBOL_RE.match(line) is not None:
             raise SystemExit(f"FATAL: self-test: {line!r} must not declare a symbol")
+
+    with tempfile.TemporaryDirectory(prefix="lmi-kconfig-symbols-") as directory:
+        root = Path(directory)
+        (root / "Kconfig").write_text(
+            'config LOCALVERSION\n\tstring\nchoice\n\tconfig REAL_CHOICE\n'
+            '\t\tbool\n\t\thelp # native lexer ignores this comment\n\t\t  config select\n'
+            '\t\t  config if\n\t\t  menuconfig FAKE\nendchoice\n'
+            'if REAL_CHOICE\n config REAL_IF # valid declaration\n  bool\nendif\n')
+        assert declared_symbols(root) == {"CONFIG_LOCALVERSION", "CONFIG_REAL_CHOICE", "CONFIG_REAL_IF"}
+        config, fragment = root / ".config", root / "fragment"
+        config.write_text('CONFIG_LOCALVERSION="-test"\nCONFIG_REAL_CHOICE=y\nCONFIG_REAL_IF=y\n')
+        for symbol in ("select", "if", "FAKE", "UNKNOWN"):
+            for value in ("n", "y", "m"):
+                fragment.write_text(f"CONFIG_{symbol}={value}\n")
+                assert mismatches(config, [fragment], "-test", kconfig_root=root)
+        fragment.write_text('CONFIG_REAL_CHOICE=y\nCONFIG_REAL_IF=y\n')
+        assert not mismatches(config, [fragment], "-test", kconfig_root=root)
+    print("  [OK] help pseudo-symbols and unknown n/y/m rejected; choice/if declarations accepted")
 
     if kconfig_root is None:
         return
