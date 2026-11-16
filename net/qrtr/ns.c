@@ -231,10 +231,7 @@ static int announce_servers(struct sockaddr_qrtr *sq)
 			if (ret == -ENODEV)
 				continue;
 
-			pr_warn_ratelimited("failed to announce service %x:%x at %u:%u to %u:%u: %d\n",
-					    srv->service, srv->instance,
-					    srv->node, srv->port,
-					    sq->sq_node, sq->sq_port, ret);
+			pr_err("failed to announce new service\n");
 			return ret;
 		}
 	}
@@ -491,12 +488,10 @@ static int ctrl_cmd_new_server(struct sockaddr_qrtr *from,
 
 	if (srv->node == qrtr_ns.local_node) {
 		ret = service_announce_new(&qrtr_ns.bcast_sq, srv);
-		/* Notify local lookups even if the broadcast fails. */
-		if (ret < 0 && ret != -ENODEV)
-			pr_warn_ratelimited("failed to announce service %x:%x at %u:%u to %u:%u: %d\n",
-					    service, instance, node_id, port,
-					    qrtr_ns.bcast_sq.sq_node,
-					    qrtr_ns.bcast_sq.sq_port, ret);
+		if (ret < 0) {
+			pr_err("failed to announce new service\n");
+			return ret;
+		}
 	}
 
 	/* Notify any potential lookups about the new server */
@@ -694,9 +689,9 @@ static void qrtr_ns_worker(struct work_struct *work)
 			break;
 		}
 
-		if (ret < 0 && ret != -ENODEV)
-			pr_warn_ratelimited("failed to handle command %u from %u:%u: %d\n",
-					    cmd, sq.sq_node, sq.sq_port, ret);
+		if (ret < 0)
+			pr_err_ratelimited("failed while handling packet from %d:%d",
+			       sq.sq_node, sq.sq_port);
 	}
 
 	kfree(recv_buf);
