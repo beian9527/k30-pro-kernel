@@ -105,6 +105,11 @@ static int pm8xxx_rtc_read_uefi_offset(struct pm8xxx_rtc *rtc_dd)
 	if (rc)
 		return rc;
 
+	if (!efivar_supports_writes()) {
+		efivar_unlock();
+		return -EROFS;
+	}
+
 	status = efivar_get_variable(QCOM_UEFI_NAME, &QCOM_UEFI_GUID, NULL,
 				     &size, rtc_info);
 	efivar_unlock();
@@ -130,25 +135,38 @@ static int pm8xxx_rtc_read_uefi_offset(struct pm8xxx_rtc *rtc_dd)
 
 static int pm8xxx_rtc_write_uefi_offset(struct pm8xxx_rtc *rtc_dd, u32 offset)
 {
-	struct qcom_uefi_rtc_info *rtc_info = &rtc_dd->rtc_info;
-	unsigned long size = sizeof(*rtc_info);
+	struct qcom_uefi_rtc_info rtc_info = rtc_dd->rtc_info;
+	unsigned long size = sizeof(rtc_info);
 	struct device *dev = rtc_dd->dev;
 	efi_status_t status;
 	u32 offset_gps;
+	int rc;
+
+	rc = efivar_lock();
+	if (rc)
+		return rc;
+	if (!efivar_supports_writes()) {
+		efivar_unlock();
+		return -EROFS;
+	}
 
 	/* Convert from Unix to GPS time offset */
 	offset_gps = offset - (u32)RTC_TIMESTAMP_EPOCH_GPS;
 
-	rtc_info->offset_gps = cpu_to_le32(offset_gps);
+	rtc_info.offset_gps = cpu_to_le32(offset_gps);
 
-	dev_dbg(dev, "efi_rtc_info = %*ph\n", (int)size, rtc_info);
+	dev_dbg(dev, "efi_rtc_info = %*ph\n", (int)size, &rtc_info);
 
-	status = efivar_set_variable(QCOM_UEFI_NAME, &QCOM_UEFI_GUID,
-				     QCOM_UEFI_ATTRS, size, rtc_info);
+	status = efivar_set_variable_locked(QCOM_UEFI_NAME, &QCOM_UEFI_GUID,
+					    QCOM_UEFI_ATTRS, size, &rtc_info,
+					    false);
+	efivar_unlock();
 	if (status != EFI_SUCCESS) {
 		dev_dbg(dev, "failed to write UEFI offset: %lx\n", status);
 		return efi_status_to_err(status);
 	}
+
+	rtc_dd->rtc_info = rtc_info;
 
 	return 0;
 }
