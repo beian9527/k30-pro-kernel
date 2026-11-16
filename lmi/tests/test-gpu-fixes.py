@@ -7,6 +7,7 @@ import subprocess
 import importlib
 import tempfile
 import unittest
+
 run_command = importlib.import_module("test-rest-fixes").run_command
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,6 +40,65 @@ def run_c(source):
                         "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         str(src), "-o", str(exe)], check=True, timeout=60)
         run_command([str(exe)], check=True, timeout=15)
+
+
+def regulator_fixture():
+    path = 'drivers/regulator/core.c'
+    shim = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <errno.h>
+#include <string.h>
+static int warnings;
+#define WARN(c,...) ({ bool condition = !!(c); if (condition) { warnings++; \
+    fprintf(stderr, "WARN %s:%d\n", __FILE__, __LINE__); } condition; })
+#define lockdep_assert_held_once(...) ((void)0)
+#define rdev_err(...) ((void)0)
+#define dev_err(...) ((void)0)
+#define ERR_PTR(x) (x)
+#define REGULATOR_CHANGE_STATUS 1
+#define NOTIFY_STOP_MASK 0x8000
+#define REGULATOR_EVENT_PRE_DISABLE 1
+#define REGULATOR_EVENT_ABORT_DISABLE 2
+#define REGULATOR_EVENT_DISABLE 3
+#define REGULATOR_EVENT_ENABLE 4
+#define PM_SUSPEND_ON 0
+#define BIT(x) (1UL << (x))
+#define AMS667UU01_NUM_SUPPLIES 2
+#define usleep_range(...) ((void)0)
+typedef unsigned short u16;
+struct regulator;
+struct regulator_dev {
+unsigned use_count; struct regulator *supply, *consumer;
+struct { bool always_on; } *constraints;
+struct { int n_coupled; } coupling_desc;
+bool hw; int fail_disable, fail_load, fail_balance, fail_enable;
+int load, disables, enables;
+};
+struct regulator { struct regulator_dev *rdev; unsigned enable_count; int uA_load; };
+static int regulator_ops_is_valid(struct regulator_dev *r, int op) { return 1; }
+static int _notifier_call_chain(struct regulator_dev *r, int event, void *p) { return 0; }
+static int _regulator_is_enabled(struct regulator_dev *r) { return r->hw; }
+static int _regulator_do_disable(struct regulator_dev *r) {
+r->disables++; if(r->fail_disable) { r->fail_disable--; return -EIO; } r->hw=false; return 0;
+}
+static int _regulator_do_enable(struct regulator_dev *r) {
+r->enables++; if(r->fail_enable) { r->fail_enable--; return -EIO; } r->hw=true; return 0;
+}
+static int drms_uA_update(struct regulator_dev *r) {
+r->load = r->consumer->enable_count ? r->consumer->uA_load : 0;
+if (r->fail_load) { r->fail_load--; return -EIO; } return 0;
+}
+static int regulator_balance_voltage(struct regulator_dev *r, int state) {
+if (r->fail_balance) { r->fail_balance--; return -EIO; } return 0;
+}
+static int _regulator_disable(struct regulator *r);
+"""
+    functions = '\n'.join(function(path,n) for n in (
+        '_regulator_handle_consumer_enable', '_regulator_handle_consumer_disable',
+        '_regulator_enable', '_regulator_disable'))
+    return shim, functions
 
 
 class GpuFixes(unittest.TestCase):
@@ -241,6 +301,28 @@ int main(void) {
 """
         run_c(shim + wait_struct + funcs + main)
 
+
+    def test_regulator_warn_oracle(self):
+        shim, functions = regulator_fixture()
+        main = r"""
+int main(void) {
+    struct regulator_dev rd = {0}; struct regulator reg = { .rdev = &rd };
+    assert(_regulator_disable(&reg) == -EIO);
+    assert(warnings == 1);
+    fprintf(stderr, "unbalanced disable: ret=%d warnings=%d\n", -EIO, warnings);
+    warnings = 0;
+    rd.constraints = &(typeof(*rd.constraints)){false}; rd.consumer = &reg;
+    rd.use_count = 1; rd.hw = true; reg.enable_count = 1;
+    assert(!_regulator_disable(&reg)); assert(!warnings);
+    return 0;
+}
+"""
+        run_c(shim + functions + main)
+        # The same zero-WARN oracle must reject a deterministic real warning.
+        mutant = main.replace('assert(warnings == 1);', 'assert(!warnings);')
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_c(shim + functions + mutant)
+        print('WARN oracle: expected warning=1; zero-warning negative control rejected')
 
     def test_regulator_late_failure(self):
         path = 'drivers/regulator/core.c'
