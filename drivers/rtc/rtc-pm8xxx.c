@@ -173,19 +173,14 @@ static int pm8xxx_rtc_write_uefi_offset(struct pm8xxx_rtc *rtc_dd, u32 offset)
 
 #else	/* CONFIG_EFI */
 
-/*
- * Without CONFIG_EFI the UEFI variable is not a usable storage medium, so
- * report the same -ENOENT as a missing nvmem cell: the caller then keeps the
- * RTC probe alive with reads disabled instead of failing it.
- */
 static int pm8xxx_rtc_read_uefi_offset(struct pm8xxx_rtc *rtc_dd)
 {
-	return -ENOENT;
+	return -ENODEV;
 }
 
 static int pm8xxx_rtc_write_uefi_offset(struct pm8xxx_rtc *rtc_dd, u32 offset)
 {
-	return -ENOENT;
+	return -ENODEV;
 }
 
 #endif	/* CONFIG_EFI */
@@ -635,8 +630,7 @@ static int pm8xxx_rtc_probe_offset(struct pm8xxx_rtc *rtc_dd)
 		if (IS_ENABLED(CONFIG_EFI))
 			return -EPROBE_DEFER;
 
-		dev_warn(rtc_dd->dev, "efivars not available\n");
-		rtc_dd->use_uefi = false;
+		return -ENODEV;
 	}
 
 	return pm8xxx_rtc_read_uefi_offset(rtc_dd);
