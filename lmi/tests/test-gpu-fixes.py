@@ -34,7 +34,7 @@ def function(path, name, linkage="static "):
 def run_c(source):
     with tempfile.TemporaryDirectory(prefix="lmi-gpu-") as tmp:
         src, exe = Path(tmp) / "test.c", Path(tmp) / "test"
-        src.write_text(source)
+        src.write_text(importlib.import_module("test-rest-fixes").BOUNDED_PTHREAD + source)
         run_command(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-parameter", "-Wno-unused-function", "-pthread",
                         "-fsanitize=undefined", "-fno-sanitize-recover=all",
@@ -103,99 +103,119 @@ static int _regulator_disable(struct regulator *r);
 
 class GpuFixes(unittest.TestCase):
     def test_master_teardown(self):
-        # Exercise the real recovery entry, IRQ gate and drain while recovery
-        # is paused before KMS locks. Thread joining models cancel_work_sync.
-        shim = core.COMMON.replace(
-            'struct mutex { bool held; };',
-            'struct mutex { bool held; pthread_mutex_t native; };').replace(
-            '#include <assert.h>', '#include <assert.h>\n#include <pthread.h>\n#include <stdatomic.h>\n#include <semaphore.h>')
-        shim = shim.replace('assert(!m->held); m->held = true;',
-                            'pthread_mutex_lock(&m->native); m->held = true;')
-        shim = shim.replace('assert(m->held); m->held = false;',
-                            'assert(m->held); m->held = false; pthread_mutex_unlock(&m->native);')
-        panel = core.PANEL.replace('struct drm_modeset_acquire_ctx { int unused; };', r'''
-struct drm_modeset_acquire_ctx { int unused; };
-struct drm_bridge { struct ams667uu01 *ctx; };
-static struct ams667uu01 *bridge_to_ams667uu01(struct drm_bridge *b) { return b->ctx; }
-struct drm_panel;
-static int panel_puts;
-static void drm_panel_put(struct drm_panel *p) { panel_puts++; }
+        # Pause the real recovery at its trylock; real detach must drain it
+        # before revoking the borrowed connector. No in-worker commit exists.
+        common = core.COMMON.replace('#include <assert.h>',
+            '#include <assert.h>\n#include <stdatomic.h>')
+        common = common.replace('struct mutex { bool held; };',
+            'struct mutex { bool held; pthread_mutex_t native; };')
+        common = common.replace('assert(!m->held); m->held = true;',
+            'assert(!pthread_mutex_lock(&m->native)); m->held = true;')
+        common = common.replace('assert(m->held); m->held = false;',
+            'assert(m->held); m->held = false; assert(!pthread_mutex_unlock(&m->native));')
+        panel = core.PANEL.replace('static struct ams667uu01 *current;', r'''
+static struct ams667uu01 *current;
 static sem_t acquiring, resume, draining;
 static pthread_t worker;
 static atomic_bool detached;
-static void synchronize_irq(int irq) { }
-static void cancel_delayed_work_sync(struct delayed_work *w) {
-    if (w == &w[0]) { /* set below by the real ctx comparison wrapper */ }
-}
+static void drain(struct delayed_work *w);
 ''')
-        panel = panel.replace(r'''    assert(!current->lock.held && !current->recovering && !kms_locked);
-    if (deadlocks) { deadlocks--; return -EDEADLK; }
-    kms_locked = true; return 0;''', r'''
-    sem_post(&acquiring); sem_wait(&resume);
-    assert(!current->recovering && !kms_locked);
-    kms_locked = true; return 0;''')
-        panel = panel.replace("static int gpio_value = 1, modeset_error, deadlocks;", "static int gpio_value = 1;")
-        start = panel.index('static void cancel_delayed_work_sync(')
-        end = panel.index('\n}', start) + 2
-        panel = panel[:start] + 'static void cancel_delayed_work_sync(struct delayed_work *w);' + panel[end:]
-        panel += r'''
-static int drm_atomic_commit(struct drm_atomic_commit *s) { assert(0); return 0; }
-static void cancel_delayed_work_sync(struct delayed_work *w) {
+        panel = panel.replace('w->queued = false; }', 'drain(w); }')
+        panel = panel.replace('assert(!current->lock.held); trylocks++;',
+            'sem_post(&acquiring); sem_wait(&resume); trylocks++;')
+        shim = r'''
+struct drm_bridge { struct ams667uu01 *ctx; };
+static struct ams667uu01 *bridge_to_ams667uu01(struct drm_bridge *b) { return b->ctx; }
+static int panel_puts;
+static void drm_panel_put(struct drm_panel *p) { panel_puts++; }
+static void drain(struct delayed_work *w) {
     if (w == &current->esd_recover_work) {
         sem_post(&draining); assert(!pthread_join(worker, NULL));
     }
-}
-static int ams667uu01_esd_commit(struct ams667uu01 *ctx, struct drm_connector *c, struct drm_modeset_acquire_ctx *a) {
-    commits++; return 0;
+    w->queued = false;
 }
 '''
-        functions = '\n'.join(function(PANEL, n) for n in (
-            'ams667uu01_esd_disarm', 'ams667uu01_esd_active'))
-        functions += core.PANEL_COMMIT[:core.PANEL_COMMIT.index('static int drm_atomic_commit(')]
-        functions += '\n'.join(function(PANEL, n) for n in (
-            'ams667uu01_esd_recover', 'ams667uu01_monitor_stop',
-            'ams667uu01_bridge_detach', 'ams667uu01_bridge_hpd_enable',
-            'ams667uu01_bridge_destroy'))
+        funcs = core.panel_functions() + '\n'.join(function(PANEL, n) for n in (
+            'ams667uu01_bridge_detach', 'ams667uu01_bridge_hpd_enable', 'ams667uu01_bridge_destroy'))
         main = r'''
 static void *recover(void *p) {
-    struct ams667uu01 *c = p;
-    ams667uu01_esd_recover(&c->esd_recover_work.work); return NULL;
+    struct ams667uu01 *c = p; ams667uu01_esd_recover(&c->esd_recover_work.work); return NULL;
 }
-static void *detach(void *p) {
-    ams667uu01_bridge_detach(p); detached = true; return NULL;
-}
+static void *detach(void *p) { ams667uu01_bridge_detach(p); detached = true; return NULL; }
 int main(void) {
-    struct drm_device dev = {0}; struct drm_crtc_state cs = {.active = true};
-    struct drm_crtc crtc = {&cs}; struct drm_connector_state ns = {&crtc, 0};
-    struct drm_connector conn = {&ns, &dev, 0}; struct mipi_dsi_device dsi = {0};
-    struct ams667uu01 c = {.connector = &conn, .monitoring = true, .display_requested = true, .dsi = &dsi,
-        .powered = true, .enabled = true, .esd_gpio = &c, .esd_armed = true,
-        .lock = {.native = PTHREAD_MUTEX_INITIALIZER}};
-    struct drm_bridge bridge = {&c}; pthread_t teardown;
-    current = &c; sem_init(&acquiring, 0, 0); sem_init(&resume, 0, 0); sem_init(&draining, 0, 0);
-    assert(!pthread_create(&worker, NULL, recover, &c)); sem_wait(&acquiring);
-    assert(!pthread_create(&teardown, NULL, detach, &bridge)); sem_wait(&draining);
-    assert(!atomic_load(&detached)); assert(!c.monitoring && !c.esd_armed);
-    sem_post(&resume); assert(!pthread_join(teardown, NULL));
-    assert(atomic_load(&detached) && !c.connector && !commits);
-    assert(!dev.refs && !conn.refs && !c.recovery_requested);
-    // Rebind to a new DRM instance, then suspend/resume its monitor.
-    struct drm_connector next = {&ns, &dev, 0}; c.connector = &next;
-    ams667uu01_bridge_hpd_enable(&bridge); assert(c.monitoring && arm_queued == 1);
-    c.monitoring = false; assert(!ams667uu01_esd_active(&c));
-    ams667uu01_bridge_destroy(&bridge); assert(panel_puts == 1);
-    bridge.ctx = NULL; ams667uu01_bridge_destroy(&bridge); assert(panel_puts == 1);
-    puts("P2-1: master detach waits for recovery, excludes new work, borrows no DRM refs; rebind/resume PASS");
+    struct drm_device dev = {0}; struct drm_connector_state state = {0};
+    struct drm_connector connector = {&state, &dev}; struct mipi_dsi_device dsi = {0};
+    struct ams667uu01 c = {.connector=&connector, .dsi=&dsi, .esd_gpio=&c,
+        .monitoring=true, .display_requested=true, .powered=true, .enabled=true, .esd_armed=true};
+    struct drm_bridge bridge = {&c}; pthread_t teardown; current=&c;
+    sem_init(&acquiring,0,0); sem_init(&resume,0,0); sem_init(&draining,0,0);
+    assert(!pthread_create(&worker,NULL,recover,&c)); sem_wait(&acquiring);
+    assert(!pthread_create(&teardown,NULL,detach,&bridge)); sem_wait(&draining);
+    assert(!atomic_load(&detached) && c.connector == &connector && !c.monitoring && !c.esd_armed);
+    sem_post(&resume); assert(!pthread_join(teardown,NULL));
+    assert(atomic_load(&detached) && !c.connector && !notifications && !c.recovery_requested);
+    assert(!dev.mode_config.connection_mutex.mutex.held);
+    c.connector=&connector; c.last_error=0;
+    ams667uu01_bridge_hpd_enable(&bridge); assert(c.monitoring && arm_queued==1);
+    ams667uu01_bridge_destroy(&bridge); assert(panel_puts==1);
+    bridge.ctx=NULL; ams667uu01_bridge_destroy(&bridge); assert(panel_puts==1);
+    puts("detach drains real work before connector revocation; no stale uevent; rebind PASS");
 }
 '''
-        run_c(shim + panel + functions + main)
-
+        run_c(common + panel + shim + funcs + main)
+        mutant = funcs.replace('ctx->monitoring = false;', 'ctx->monitoring = true;')
+        self.assertNotEqual(mutant, funcs)
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_c(common + panel + shim + mutant + main)
+        print('detach missing monitor exclusion: negative control rejected')
 
     def test_fence_deadline_and_rollback(self):
-        path = "drivers/gpu/drm/drm_atomic_helper.c"
-        source = (ROOT / path).read_text()
-        start = source.index('struct drm_atomic_helper_fence_wait {')
-        wait_struct = source[start:source.index('};', start) + 2]
+        # The obsolete bounded-commit API is gone. A busy KMS lock (including
+        # an ioctl waiting for old hw_done/fences) must not hold up this work.
+        funcs = core.panel_functions()
+        main = r'''
+int main(void) {
+    struct drm_device dev = {0}; struct drm_connector_state state={0};
+    struct drm_connector connector={&state,&dev}; struct mipi_dsi_device dsi={0};
+    struct ams667uu01 c={.connector=&connector,.dsi=&dsi,.esd_gpio=&c,
+        .monitoring=true,.display_requested=true,.powered=true,.enabled=true};
+    current=&c; struct mutex *busy=&dev.mode_config.connection_mutex.mutex;
+    mutex_lock(busy);
+    for (unsigned i=1;i<=3;i++) {
+        c.esd_recover_work.queued=false;
+        ams667uu01_esd_recover(&c.esd_recover_work.work);
+        assert(trylocks==(int)i && c.esd_recoveries==i && busy->held);
+        assert(!c.lock.held && !notifications && c.powered && c.enabled);
+        assert(c.esd_recover_work.queued==(i<3) && c.recovery_requested==(i<3));
+    }
+    assert(recover_queued==2 && c.last_error==-EIO);
+    mutex_unlock(busy);
+    // A new explicit modeset/request may publish once the lock is available.
+    c.recovery_requested=true; ams667uu01_esd_recover(&c.esd_recover_work.work);
+    assert(notifications==1 && state.link_status==DRM_MODE_LINK_STATUS_BAD);
+    assert(!busy->held && !c.lock.held && !c.recovery_requested);
+    c.recovery_requested=true; c.stopping=true; int before=trylocks;
+    ams667uu01_esd_recover(&c.esd_recover_work.work);
+    assert(trylocks==before && notifications==1);
+    puts("busy old-commit lock: three nonwaiting attempts, two retries, unlocked exit, cancellation PASS");
+}
+'''
+        source = core.COMMON + core.PANEL + funcs + main
+        run_c(source)
+        mutant = funcs.replace('++ctx->esd_recoveries < AMS667UU01_ESD_MAX_RECOVERIES',
+                               '++ctx->esd_recoveries <= AMS667UU01_ESD_MAX_RECOVERIES')
+        self.assertNotEqual(mutant, funcs)
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_c(core.COMMON + core.PANEL + mutant + main)
+        # Simulate the old blocking acquire contract while KMS is already held.
+        mutant = core.PANEL.replace('if (m->held) return false;',
+                                    'assert(!m->held && "blocking KMS acquire behind old commit");')
+        self.assertNotEqual(mutant, core.PANEL)
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_c(core.COMMON + mutant + funcs + main)
+        print('recovery unbounded retry/blocking KMS acquire: negative controls rejected')
+        # Preserve the ordinary upstream commit and error-unwind vectors from
+        # the former combined fixture; only the removed timeout API is obsolete.
         shim = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -229,7 +249,7 @@ struct drm_atomic_commit {
 #define for_each_new_plane_in_state(s,p,ps,i) \
     for (i=0; i<2 && (p=&(s)->planes[i], ps=&(s)->states[i], (void)p, true); i++)
 static unsigned long jiffies, cancel_at;
-static int swaps, tails, unpins, ended, swap_error, normal_waits;
+static int swaps, tails, unpins, ended, swap_error, normal_waits, wait_error;
 static void *system_dfl_wq;
 static void cleanup(struct drm_plane *p, struct drm_plane_state *s) { assert(s->pins == 1); s->pins--; unpins++; }
 static void end_access(struct drm_plane *p, struct drm_plane_state *s) { ended++; }
@@ -251,7 +271,7 @@ static void drm_atomic_helper_unprepare_planes(struct drm_device *, struct drm_a
 static int drm_atomic_helper_setup_commit(struct drm_atomic_commit *s, bool nonblock) { return 0; }
 static int drm_atomic_check_only(struct drm_atomic_commit *s) { return 0; }
 static int drm_atomic_helper_wait_for_fences(struct drm_device *d, struct drm_atomic_commit *s, bool pre) {
-    normal_waits++;
+    normal_waits++; if (wait_error) return wait_error;
     for (int i=0;i<2;i++) { dma_fence_put(s->states[i].fence); s->states[i].fence = NULL; } return 0;
 }
 static int drm_atomic_helper_swap_state(struct drm_atomic_commit *s, bool stall) { if (swap_error) return swap_error; swaps++; return 0; }
@@ -261,16 +281,16 @@ static void commit_work(void) { }
 static void queue_work(void *q, int *w) { assert(0); }
 static void drm_atomic_helper_async_commit(struct drm_device *d, struct drm_atomic_commit *s) { assert(0); }
 """
-        names = ['drm_atomic_helper_wait_for_fences_timeout', 'drm_atomic_helper_commit_internal']
-        funcs = '\n'.join(function(path, n) for n in names)
-        funcs += function(path, 'drm_atomic_helper_unprepare_planes', linkage='void ').replace('void drm_atomic_helper_unprepare_planes', 'static void drm_atomic_helper_unprepare_planes')
-        funcs += function(path, 'drm_atomic_helper_commit', linkage='int ').replace('int drm_atomic_helper_commit(', 'static int drm_atomic_helper_commit(')
-        funcs += function(path, 'drm_atomic_helper_commit_with_fence_timeout', linkage='int ')
+        path = "drivers/gpu/drm/drm_atomic_helper.c"
+        commit = function(path, "drm_atomic_helper_commit", linkage="int ").replace(
+            "int drm_atomic_helper_commit(", "static int drm_atomic_helper_commit(")
+        unprepare = function(path, "drm_atomic_helper_unprepare_planes", linkage="void ").replace(
+            "void drm_atomic_helper_unprepare_planes(", "static void drm_atomic_helper_unprepare_planes(")
         main = r"""
 static void init(struct drm_atomic_commit *s, struct drm_device *d, struct fence f[2]) {
     memset(s,0,sizeof(*s)); s->dev=d; s->refs=1;
     for(int i=0;i<2;i++) { f[i]=(struct fence){.signal_at=10000,.refs=1}; s->states[i].fence=&f[i]; s->planes[i].helper_private=&plane_funcs; }
-    jiffies=0; cancel_at=0; swaps=tails=unpins=ended=swap_error=normal_waits=0;
+    swaps=tails=unpins=ended=swap_error=normal_waits=wait_error=0;
 }
 static void release(struct drm_atomic_commit *s, struct fence f[2]) {
     for(int i=0;i<2;i++) { if(s->states[i].fence) { dma_fence_put(s->states[i].fence); s->states[i].fence=NULL; } assert(f[i].refs==1 && s->states[i].pins==0); }
@@ -279,28 +299,23 @@ static void release(struct drm_atomic_commit *s, struct fence f[2]) {
 int main(void) {
     const struct drm_mode_config_funcs funcs={drm_atomic_helper_commit};
     struct drm_device d={.mode_config={&funcs}}; struct drm_atomic_commit s; struct fence f[2];
-    init(&s,&d,f); f[0].signal_at=60;
-    assert(drm_atomic_helper_commit_with_fence_timeout(&s,100,cancelled,NULL)==-ETIMEDOUT);
-    assert(jiffies==100 && !swaps && !tails); release(&s,f);
-    init(&s,&d,f); cancel_at=25;
-    assert(drm_atomic_helper_commit_with_fence_timeout(&s,100,cancelled,NULL)==-ECANCELED);
-    assert(jiffies==40 && !swaps); release(&s,f);
-    init(&s,&d,f); f[0].error=-EINTR;
-    assert(drm_atomic_helper_commit_with_fence_timeout(&s,100,cancelled,NULL)==-EINTR);
-    assert(!swaps); release(&s,f);
-    init(&s,&d,f); f[0].signal_at=f[1].signal_at=0; swap_error=-EDEADLK;
-    assert(drm_atomic_helper_commit_with_fence_timeout(&s,100,cancelled,NULL)==-EDEADLK);
-    assert(!swaps); release(&s,f);
-    init(&s,&d,f); f[0].signal_at=f[1].signal_at=0;
-    assert(!drm_atomic_helper_commit_with_fence_timeout(&s,100,cancelled,NULL));
-    assert(swaps==1 && tails==1 && !normal_waits); release(&s,f);
     init(&s,&d,f); assert(!drm_atomic_helper_commit(&d,&s,false));
     assert(normal_waits==1 && swaps==1 && tails==1); release(&s,f);
-    puts("P2-2: aggregate fence deadline, 20ms cancellation, signal/deadlock rollback, pins/fence refs and normal commit PASS");
+    init(&s,&d,f); wait_error=-EINTR;
+    assert(drm_atomic_helper_commit(&d,&s,false)==-EINTR);
+    assert(normal_waits==1 && !swaps && !tails); release(&s,f);
+    init(&s,&d,f); swap_error=-EDEADLK;
+    assert(drm_atomic_helper_commit(&d,&s,false)==-EDEADLK);
+    assert(normal_waits==1 && !swaps && !tails); release(&s,f);
+    puts("normal commit and EINTR/EDEADLK unwind: pins/fence/state references balanced PASS");
 }
 """
-        run_c(shim + wait_struct + funcs + main)
-
+        run_c(shim + unprepare + commit + main)
+        mutant = commit.replace("drm_atomic_helper_unprepare_planes(dev, state);", "")
+        self.assertNotEqual(mutant, commit)
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_c(shim + unprepare + mutant + main)
+        print("normal commit missing production unwind: original ownership oracle rejected")
 
     def test_regulator_warn_oracle(self):
         shim, functions = regulator_fixture()
@@ -415,124 +430,110 @@ int main(void) {
 
 
     def test_ordinary_prepare_failure(self):
-        names = ['ams667uu01_assert_reset', 'ams667uu01_hw_reset',
-                 'ams667uu01_disable_supplies', 'ams667uu01_power_on',
-                 'ams667uu01_power_off', 'ams667uu01_esd_disarm',
-                 'ams667uu01_esd_active', 'ams667uu01_prepare',
-                 'ams667uu01_enable', 'ams667uu01_disable', 'ams667uu01_unprepare',
-                 'ams667uu01_bl_update']
-        funcs = '\n'.join(function(PANEL,n) for n in names)
-        funcs += core.PANEL_COMMIT[:core.PANEL_COMMIT.index('static int drm_atomic_commit(')]
-        funcs += core.PANEL_CORE
-        funcs += '\n'.join(function('drivers/gpu/drm/drm_panel.c', 'drm_panel_'+n, linkage='void ')
-                           for n in ('prepare','enable','disable','unprepare'))
-        funcs += r"""
+        funcs = core.panel_functions() + core.panel_core() + r'''
 struct drm_bridge { struct ams667uu01 *ctx; int encoder; };
 static struct drm_connector *new_connector;
 static struct drm_connector *drm_atomic_get_new_connector_for_encoder(struct drm_atomic_commit *s, int e) { return new_connector; }
 static struct ams667uu01 *bridge_to_ams667uu01(struct drm_bridge *b) { return b->ctx; }
 static bool ams667uu01_bridge_self_refresh(struct drm_bridge *b, struct drm_atomic_commit *s, bool e) { return false; }
-static int drm_atomic_commit(struct drm_atomic_commit *s) {
-    assert(kms_locked && current->recovering && !current->lock.held); commits++;
-    if (modeset_error) return modeset_error;
-    drm_panel_disable(&current->panel); drm_panel_unprepare(&current->panel);
-    drm_panel_prepare(&current->panel); drm_panel_enable(&current->panel);
-    return 0;
-}
-"""
+'''
         funcs += '\n'.join(function(PANEL,n) for n in (
-            'ams667uu01_recovery_cancelled','ams667uu01_esd_commit','ams667uu01_esd_recover',
             'ams667uu01_bridge_disable','ams667uu01_bridge_hpd_enable','ams667uu01_bridge_pre_enable'))
-        main = r"""
+        main = r'''
 int main(void) {
     struct regulator rails[2]={0}; struct gpio_desc reset={1};
     struct regulator_bulk_data supplies[2]={{&rails[0],"io"},{&rails[1],"ci"}};
-    struct drm_device d={0}; struct drm_crtc_state cs={.active=true}; struct drm_crtc crtc={&cs};
-    struct drm_connector_state ns={&crtc,0}; struct drm_connector conn={&ns,&d,0};
-    struct mipi_dsi_device dsi={0};
+    struct drm_device dev={0}; struct drm_connector_state state={0};
+    struct drm_connector conn={&state,&dev}; struct mipi_dsi_device dsi={0};
     struct ams667uu01 c={.panel={.funcs=&panel_funcs}, .supplies=supplies,
         .reset_gpio=&reset,.dsi=&dsi,.monitoring=true};
     struct drm_bridge bridge={.ctx=&c}; current=&c; dsi.ctx=&c; new_connector=&conn;
-    // No ESD GPIO: ordinary DSI prepare failure still has a recovery path.
     init_error=-EIO; ams667uu01_bridge_pre_enable(&bridge,NULL); drm_panel_enable(&c.panel);
-    assert(c.connector==&conn);
-    assert(prepare_result==-EIO && !c.panel.prepared && !c.powered && !c.enabled);
-    assert(c.display_requested && c.recovery_requested && recover_queued==1 && !c.esd_recoveries);
-    init_error=0; ams667uu01_esd_recover(&c.esd_recover_work.work);
+    assert(c.connector==&conn && prepare_result==-EIO && !c.panel.prepared && !c.powered && !c.enabled);
+    assert(c.display_requested && c.recovery_requested && recover_queued==1);
+    ams667uu01_esd_recover(&c.esd_recover_work.work);
+    assert(notifications==1 && state.link_status==DRM_MODE_LINK_STATUS_BAD);
+    assert(!c.powered && !c.enabled && !c.recovery_requested && c.last_error==-EIO);
+    // The real normal modeset owner must invoke prepare; work never fakes it.
+    init_error=0; ams667uu01_bridge_pre_enable(&bridge,NULL); drm_panel_enable(&c.panel);
     assert(c.panel.prepared && c.panel.enabled && c.powered && c.enabled && !c.last_error);
-    assert(!c.recovery_requested && on_calls==2 && commits==1);
-    drm_panel_disable(&c.panel); drm_panel_unprepare(&c.panel);
-    // Persistent errors stop after three attempts without successful prepare.
-    init_error=-EIO; drm_panel_prepare(&c.panel); drm_panel_enable(&c.panel);
-    commits=recover_queued=0;
-    for(unsigned i=1;i<=3;i++) {
-        ams667uu01_esd_recover(&c.esd_recover_work.work);
-        assert(c.esd_recoveries==i && commits==i && !c.powered && !c.enabled);
-        assert(c.recovery_requested==(i<3));
-    }
-    int before=on_calls; ams667uu01_esd_recover(&c.esd_recover_work.work);
-    assert(on_calls==before && c.last_error==-EIO && ns.link_status==DRM_MODE_LINK_STATUS_BAD);
-    // Panel core skips callbacks after prepare failed; bridge disable must cancel.
-    drm_panel_prepare(&c.panel); assert(c.recovery_requested && !c.panel.enabled);
+    assert(on_calls==2 && rails[0].refs==1 && rails[1].refs==1);
+    ams667uu01_bridge_disable(&bridge,NULL); drm_panel_unprepare(&c.panel);
+    init_error=-EIO; ams667uu01_bridge_pre_enable(&bridge,NULL);
+    assert(c.recovery_requested && !c.panel.enabled);
     ams667uu01_bridge_disable(&bridge,NULL);
     assert(!c.recovery_requested && !c.display_requested);
-    init_error=0; before=on_calls; ams667uu01_esd_recover(&c.esd_recover_work.work);
-    assert(on_calls==before && !c.powered);
-    // A queued request also obeys the actual CRTC DPMS state.
-    init_error=-EIO; drm_panel_prepare(&c.panel); cs.active=false; before=on_calls;
-    init_error=0; ams667uu01_esd_recover(&c.esd_recover_work.work); assert(on_calls==before);
-    cs.active=true; ams667uu01_bridge_disable(&bridge,NULL);
-    // Prepare can fail while monitoring is suspended; enable picks it up once.
-    c.monitoring=false; init_error=-EIO; recover_queued=0; drm_panel_prepare(&c.panel);
+    unsigned before=notifications; ams667uu01_esd_recover(&c.esd_recover_work.work);
+    assert(notifications==before && !c.powered);
+    // A request made with the monitor off is delivered once after HPD enable.
+    c.monitoring=false; recover_queued=0; drm_panel_prepare(&c.panel);
     assert(c.recovery_requested && !recover_queued);
     ams667uu01_bridge_hpd_enable(&bridge); assert(recover_queued==1);
-    init_error=0; ams667uu01_esd_recover(&c.esd_recover_work.work);
-    assert(c.powered && c.enabled && !c.last_error);
-    puts("P2-4: real panel-core failed prepare, transient recovery, 3-attempt stop, blank/DPMS cancellation and monitor resume PASS");
+    ams667uu01_esd_recover(&c.esd_recover_work.work); assert(notifications==before+1);
+    puts("normal prepare error -> BAD uevent -> explicit next modeset; blank cancellation and HPD resume PASS");
 }
-"""
+'''
         run_c(core.COMMON + core.PANEL + funcs + main)
-
+        for old,new in (('ctx->connector = drm_atomic_get_new_connector_for_encoder(state, bridge->encoder);', ''),
+                        ('ctx->display_requested = false;', '')):
+            mutant=funcs.replace(old,new)
+            self.assertNotEqual(mutant,funcs)
+            with self.assertRaises(subprocess.CalledProcessError):
+                run_c(core.COMMON + core.PANEL + mutant + main)
+        print('normal prepare missing connector/blank cancellation: negative controls rejected')
 
     def test_damage_duplicate(self):
+        # Execute the DPU caller and generic duplicate, rather than asserting
+        # the deleted panel recovery entry contains a helper's name.
         dpu = function('drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c', 'dpu_plane_duplicate_state')
-        self.assertIn('__drm_atomic_helper_plane_duplicate_state', dpu)
-        recovery = function(PANEL, 'ams667uu01_esd_commit')
-        run_c(core.COMMON + core.recovery_transaction(recovery))
-        call = 'ret = drm_atomic_add_affected_planes(state, crtc);'
-        self.assertEqual(recovery.count(call), 1)
-        mutant = recovery.replace(call, 'ret = 0; /* drm_atomic_add_affected_planes omitted */')
-        with self.assertRaises(subprocess.CalledProcessError):
-            run_c(core.COMMON + core.recovery_transaction(mutant))
-        with self.assertRaises(subprocess.CalledProcessError):
-            run_c((core.COMMON + core.recovery_transaction(recovery)).replace(
-                'static int plane_error, commits, omit_plane;',
-                'static int plane_error, commits, omit_plane = 1;'))
-        self.assertNotIn('fb_damage_clips', recovery)
-        shim = r"""
-#include <assert.h>
-#include <stdbool.h>
-#include <string.h>
-#include <stdio.h>
+        duplicate = function('drivers/gpu/drm/drm_atomic_state_helper.c',
+                             '__drm_atomic_helper_plane_duplicate_state', linkage='void ')
+        shim = core.COMMON + r'''
+#include <stdlib.h>
+#define GFP_KERNEL 0
+#define DPU_ERROR(...) ((void)0)
+#define DPU_ERROR_PLANE(p,...) ((void)(p))
+#define DPU_DEBUG_PLANE(p,...) ((void)(p))
 struct drm_framebuffer { int refs; };
 struct drm_plane_state {
     struct drm_framebuffer *fb; void *fence, *commit, *fb_damage_clips; bool color_mgmt_changed;
 };
 struct drm_plane { struct drm_plane_state *state; };
-static void drm_framebuffer_get(struct drm_framebuffer *f) { f->refs++; }
-"""
-        duplicate = function('drivers/gpu/drm/drm_atomic_state_helper.c',
-                             '__drm_atomic_helper_plane_duplicate_state', linkage='void ')
-        main = r"""
-int main(void) {
-    struct drm_framebuffer fb={1}; struct drm_plane_state old={&fb,&old,&old,&old,true}, next;
-    struct drm_plane p={&old}; __drm_atomic_helper_plane_duplicate_state(&p,&next);
-    assert(next.fb==&fb && fb.refs==2 && !next.fb_damage_clips && !next.fence && !next.commit);
-    assert(old.fb_damage_clips==&old && !next.color_mgmt_changed);
-    puts("P3-1: DPU uses generic duplicate; real duplicate clears damage, recovery retains affected planes and full modeset PASS");
+struct dpu_plane { struct drm_plane base; };
+struct dpu_plane_state { struct drm_plane_state base; bool pending; };
+#define to_dpu_plane_state(p) container_of(p,struct dpu_plane_state,base)
+#define to_dpu_plane(p) container_of(p,struct dpu_plane,base)
+static int alloc_error;
+static void *kmemdup(void *p,size_t size,int flags) {
+    if (alloc_error) return NULL;
+    void *v=malloc(size); assert(v); return memcpy(v,p,size);
 }
-"""
-        run_c(shim + duplicate + main)
+static void drm_framebuffer_get(struct drm_framebuffer *f) { f->refs++; }
+'''
+        main = r'''
+int main(void) {
+    struct drm_framebuffer fb={1};
+    struct dpu_plane_state old={.base={&fb,&old,&old,&old,true},.pending=true};
+    struct dpu_plane p={.base={&old.base}};
+    struct drm_plane_state *next=dpu_plane_duplicate_state(&p.base);
+    assert(next && next->fb==&fb && fb.refs==2 && !next->fb_damage_clips && !next->fence && !next->commit);
+    assert(old.base.fb_damage_clips==&old && !next->color_mgmt_changed);
+    assert(!to_dpu_plane_state(next)->pending && old.pending);
+    free(next); alloc_error=1;
+    assert(!dpu_plane_duplicate_state(&p.base) && fb.refs==2);
+    assert(!dpu_plane_duplicate_state(NULL)); p.base.state=NULL;
+    assert(!dpu_plane_duplicate_state(&p.base));
+    puts("real DPU duplicate -> generic state copy: damage/fence/commit cleared, refs/allocation errors PASS");
+}
+'''
+        run_c(shim + duplicate + dpu + main)
+        for mutant in (dpu.replace('__drm_atomic_helper_plane_duplicate_state(plane, &pstate->base);', ''),
+                       dpu.replace('pstate->pending = false;', '')):
+            self.assertNotEqual(mutant,dpu)
+            with self.assertRaises(subprocess.CalledProcessError):
+                run_c(shim + duplicate + mutant + main)
+        print('DPU missing real duplicate call/pending reset: same behavioral oracle rejected both')
+
 
 
 if __name__ == "__main__":
