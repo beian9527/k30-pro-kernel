@@ -33,77 +33,19 @@ def function(path, name, linkage="static "):
 
 
 
-def recovery_transaction(recovery=None):
-    """Observe the real recovery transaction, not identifiers in its text.
+def recovery_transaction(check=None, affected=None):
+    """Run the upstream userspace modeset check and real affected-plane walk.
 
-    A removed production entry is a failure; an archived source may be passed
-    explicitly by an audit reproducer, never as a fallback for the live gate.
+    The panel now only emits a uevent. This verifies the normal KMS owner's
+    transaction, not automatic recovery in a server without a modeset client.
     """
-    if recovery is None:
-        recovery = function("drivers/gpu/drm/panel/panel-samsung-ams667uu01.c",
-                            "ams667uu01_esd_commit")
-    shim = r'''
-#define AMS667UU01_ESD_FENCE_TIMEOUT 1000
-#define DRM_MODE_LINK_STATUS_GOOD 0
-#define IS_ERR(p) false
-#define PTR_ERR(p) (-EIO)
-struct drm_device { int unused; };
-struct drm_modeset_acquire_ctx { int unused; };
-struct drm_crtc { int id; };
-struct drm_crtc_state { bool mode_changed; };
-struct drm_connector_state { struct drm_crtc *crtc; int link_status; };
-struct drm_connector { struct drm_device *dev; struct drm_connector_state *state; };
-struct drm_atomic_commit { struct drm_modeset_acquire_ctx *acquire_ctx;
-    struct drm_crtc_state crtc; struct drm_connector_state connector;
-    unsigned plane_mask; int refs; };
-struct ams667uu01 { bool stopping; };
-static struct drm_atomic_commit transaction;
-static int plane_error, commits, omit_plane;
-static struct drm_atomic_commit *drm_atomic_commit_alloc(struct drm_device *dev)
-{ memset(&transaction, 0, sizeof(transaction)); transaction.refs = 1; return &transaction; }
-static void drm_atomic_commit_put(struct drm_atomic_commit *s) { assert(s->refs == 1); s->refs--; }
-static struct drm_crtc_state *drm_atomic_get_crtc_state(struct drm_atomic_commit *s, struct drm_crtc *c) { return &s->crtc; }
-static int drm_atomic_add_affected_connectors(struct drm_atomic_commit *s, struct drm_crtc *c)
-{ s->connector = (struct drm_connector_state){c, 1}; return 0; }
-static int drm_atomic_add_affected_planes(struct drm_atomic_commit *s, struct drm_crtc *c)
-{
-    /* Plane 0/1 scan out on this CRTC, plane 2 belongs to another CRTC. */
-    if (plane_error) return plane_error;
-    s->plane_mask = omit_plane ? 1 : 3; return 0;
-}
-#define for_each_new_connector_in_state(s,c,cs,i) \
-    for(i=0,c=NULL,cs=&(s)->connector; (void)c,i<1; i++)
-static bool ams667uu01_recovery_cancelled(void *data) { return ((struct ams667uu01 *)data)->stopping; }
-static int drm_atomic_helper_commit_with_fence_timeout(struct drm_atomic_commit *s,
-        unsigned long timeout, bool (*cancel)(void *), void *data)
-{
-    assert(timeout == 1000 && s->refs == 1 && s->acquire_ctx);
-    assert(s->plane_mask == 3 && s->crtc.mode_changed);
-    assert(s->connector.link_status == DRM_MODE_LINK_STATUS_GOOD);
-    commits++; return cancel(data) ? -ECANCELED : 0;
-}
-'''
-    main = r'''
-int main(void) {
-    struct drm_device dev = {0}; struct drm_crtc crtc = {0};
-    struct drm_connector_state cs = {&crtc, 1};
-    struct drm_connector connector = {&dev, &cs};
-    struct drm_modeset_acquire_ctx acquire = {0}; struct ams667uu01 panel = {0};
-    assert(!ams667uu01_esd_commit(&panel, &connector, &acquire));
-    assert(commits == 1 && transaction.plane_mask == 3 && !transaction.refs);
-    plane_error = -ENOMEM;
-    assert(ams667uu01_esd_commit(&panel, &connector, &acquire) == -ENOMEM);
-    assert(commits == 1 && !transaction.refs);
-    plane_error = -EDEADLK;
-    assert(ams667uu01_esd_commit(&panel, &connector, &acquire) == -EDEADLK);
-    assert(commits == 1 && !transaction.refs);
-    plane_error = 0; panel.stopping = true;
-    assert(ams667uu01_esd_commit(&panel, &connector, &acquire) == -ECANCELED);
-    assert(commits == 2 && !transaction.refs);
-    puts("recovery planes: exact affected set, full modeset, helper errors and release PASS");
-}
-'''
-    return shim + recovery + main
+    if check is None:
+        check = function("drivers/gpu/drm/drm_atomic_helper.c",
+                         "drm_atomic_helper_check_modeset", linkage="int\n")
+    if affected is None:
+        affected = function("drivers/gpu/drm/drm_atomic.c",
+                            "drm_atomic_add_affected_planes", linkage="int\n")
+    return MODESET + affected + check + MODESET_TEST
 
 
 COMMON = r'''
@@ -134,34 +76,31 @@ static int panel_errors;
 #define dev_err(...) ((void)panel_errors++)
 #define AMS667UU01_NUM_SUPPLIES 2
 #define AMS667UU01_ESD_MAX_RECOVERIES 3
+#define AMS667UU01_ESD_ARM_DELAY 1000
 #define AMS667UU01_ESD_ARM_RETRY_DELAY 1000
-#define AMS667UU01_ESD_FENCE_TIMEOUT 1000
-#define READ_ONCE(x) (x)
 #define DRM_MODE_LINK_STATUS_BAD 1
 #define DRM_MODE_LINK_STATUS_GOOD 0
-struct regulator { int refs, fail_enable, fail_disable, enables, fail_disable_once; };
+struct regulator { int refs, fail_enable, fail_disable, enables, disables, fail_disable_once; };
 struct regulator_bulk_data { struct regulator *consumer; const char *supply; };
 static int regulator_enable(struct regulator *r) {
-    if (r->fail_enable) return -EIO;
-    r->refs++; r->enables++; return 0;
+    r->enables++; if (r->fail_enable) return -EIO; r->refs++; return 0;
 }
 static int regulator_disable(struct regulator *r) {
-    if (r->fail_disable) return -EIO;
+    r->disables++; if (r->fail_disable) return -EIO;
     if (r->fail_disable_once) { r->fail_disable_once--; return -EIO; }
     assert(r->refs > 0); r->refs--; return 0;
 }
 struct gpio_desc { int value; };
 struct work_struct { int unused; };
-struct delayed_work { struct work_struct work; };
+struct delayed_work { struct work_struct work; bool queued; };
 #define to_delayed_work(p) container_of(p, struct delayed_work, work)
-struct drm_crtc_state { bool active, mode_changed; };
+struct drm_crtc_state { bool active; };
 struct drm_crtc { struct drm_crtc_state *state; };
 struct drm_connector_state { struct drm_crtc *crtc; int link_status; };
-struct drm_device { int refs; };
-struct drm_connector {
-    struct drm_connector_state *state; struct drm_device *dev; int refs;
-};
-struct drm_modeset_acquire_ctx { int unused; };
+struct drm_modeset_lock { struct mutex mutex; };
+struct drm_device { struct { struct drm_modeset_lock connection_mutex; } mode_config; };
+struct drm_connector { struct drm_connector_state *state; struct drm_device *dev; };
+struct drm_atomic_commit { int unused; };
 struct drm_panel;
 struct drm_panel_funcs {
     int (*prepare)(struct drm_panel *), (*unprepare)(struct drm_panel *);
@@ -175,14 +114,12 @@ struct drm_panel {
 };
 struct mipi_dsi_device { int dev; void *ctx; };
 struct ams667uu01 {
-    struct drm_panel panel;
-    struct mipi_dsi_device *dsi;
-    struct regulator_bulk_data *supplies;
-    struct gpio_desc *reset_gpio;
+    struct drm_panel panel; struct mipi_dsi_device *dsi;
+    struct regulator_bulk_data *supplies; struct gpio_desc *reset_gpio;
     struct mutex lock;
-    bool powered, enabled, stopping, recovering, recovery_requested, esd_armed, monitoring, display_requested;
-    unsigned long supplies_enabled;
-    int last_error, esd_irq;
+    bool powered, enabled, stopping, recovery_requested, esd_armed, monitoring, display_requested;
+    unsigned long supplies_enabled, supplies_unknown;
+    int supplies_error, last_error, esd_irq;
     void *esd_gpio;
     unsigned int esd_recoveries, esd_arm_retries;
     u16 brightness;
@@ -190,43 +127,9 @@ struct ams667uu01 {
     struct drm_connector *connector;
 };
 static struct ams667uu01 *current;
-struct drm_plane { int unused; };
-struct drm_property_blob { int unused; };
-struct drm_plane_state { struct drm_property_blob *fb_damage_clips; };
-struct drm_atomic_commit {
-    struct drm_modeset_acquire_ctx *acquire_ctx;
-    struct drm_crtc_state crtc;
-    struct drm_connector_state connector;
-    struct drm_plane_state plane;
-    unsigned plane_mask;
-};
-static struct drm_atomic_commit atomic_state;
-#define for_each_new_plane_in_state(s,p,ps,i) \
-    for (i = 0, p = NULL, ps = &(s)->plane; (void)p, i < 1; i++)
-#define for_each_new_connector_in_state(s,c,cs,i) \
-    for (i = 0, c = NULL, cs = &(s)->connector; (void)c, i < 1; i++)
 static int init_error, off_error, reset_count, brightness_error, on_calls;
-static unsigned int recover_queued, arm_queued, last_delay, notifications, commits;
-static int gpio_value = 1, modeset_error, deadlocks;
-static bool kms_locked;
-static struct drm_atomic_commit *drm_atomic_commit_alloc(struct drm_device *d) {
-    assert(kms_locked);
-    memset(&atomic_state, 0, sizeof(atomic_state));
-    return &atomic_state;
-}
-#define IS_ERR(p) false
-#define PTR_ERR(p) (-EIO)
-static void drm_atomic_commit_put(struct drm_atomic_commit *s) { }
-static struct drm_crtc_state *drm_atomic_get_crtc_state(struct drm_atomic_commit *s,
-                                                       struct drm_crtc *c) { return &s->crtc; }
-static int drm_atomic_add_affected_connectors(struct drm_atomic_commit *s,
-                                              struct drm_crtc *c) { return 0; }
-static int drm_atomic_add_affected_planes(struct drm_atomic_commit *s,
-                                          struct drm_crtc *c) { s->plane_mask = 3; return 0; }
-static void drm_property_replace_blob(struct drm_property_blob **p, void *v) { *p = v; }
-static int drm_atomic_commit(struct drm_atomic_commit *s);
-static int drm_atomic_helper_commit_with_fence_timeout(struct drm_atomic_commit *s, unsigned long t, bool (*cancel)(void *), void *data) { return cancel(data) ? -ECANCELED : drm_atomic_commit(s); }
-
+static unsigned int recover_queued, arm_queued, last_delay, notifications;
+static int gpio_value = 1, trylocks;
 static void *system_dfl_wq;
 static struct ams667uu01 *to_ams667uu01(struct drm_panel *p) {
     return container_of(p, struct ams667uu01, panel);
@@ -243,32 +146,23 @@ static int ams667uu01_write_brightness(struct ams667uu01 *c, u16 b) {
     return brightness_error;
 }
 static void disable_irq_nosync(int irq) { }
+static void synchronize_irq(int irq) { }
 static int gpiod_get_value_cansleep(void *g) { return gpio_value; }
 static void mod_delayed_work(void *q, struct delayed_work *w, unsigned int d) {
+    w->queued = true;
     if (w == &current->esd_recover_work) { recover_queued++; last_delay = d; }
     else { assert(w == &current->esd_arm_work); arm_queued++; }
 }
-static void ams667uu01_esd_schedule_arm(struct ams667uu01 *c);
-static void drm_connector_get(struct drm_connector *c) { c->refs++; }
-static void drm_connector_put(struct drm_connector *c) { assert(c->refs > 0); c->refs--; }
-static void drm_dev_get(struct drm_device *d) { d->refs++; }
-static void drm_dev_put(struct drm_device *d) { assert(d->refs > 0); d->refs--; }
-static bool drm_dev_enter(struct drm_device *d, int *idx) { *idx = 0; return true; }
-static void drm_dev_exit(int idx) { }
-static void drm_modeset_acquire_init(struct drm_modeset_acquire_ctx *c, int flags) { }
-static int drm_modeset_lock_all_ctx(struct drm_device *d,
-                                    struct drm_modeset_acquire_ctx *a) {
-    assert(!current->lock.held && !current->recovering && !kms_locked);
-    if (deadlocks) { deadlocks--; return -EDEADLK; }
-    kms_locked = true; return 0;
+static void cancel_delayed_work_sync(struct delayed_work *w) { w->queued = false; }
+static bool ww_mutex_trylock(struct mutex *m, void *a) {
+    assert(!current->lock.held); trylocks++;
+    if (m->held) return false;
+    mutex_lock(m); return true;
 }
-static int drm_modeset_backoff(struct drm_modeset_acquire_ctx *a) {
-    kms_locked = false; return 0;
-}
-static void drm_modeset_drop_locks(struct drm_modeset_acquire_ctx *a) { kms_locked = false; }
-static void drm_modeset_acquire_fini(struct drm_modeset_acquire_ctx *a) { }
-static void drm_kms_helper_connector_hotplug_event(struct drm_connector *c) {
-    assert(!kms_locked && !current->lock.held); notifications++;
+static void drm_modeset_unlock(struct drm_modeset_lock *m) { mutex_unlock(&m->mutex); }
+static void drm_sysfs_connector_hotplug_event(struct drm_connector *c) {
+    assert(!current->lock.held && !c->dev->mode_config.connection_mutex.mutex.held);
+    assert(c->state->link_status == DRM_MODE_LINK_STATUS_BAD); notifications++;
 }
 struct backlight_device { struct mipi_dsi_device *dsi; u16 brightness; };
 static void *bl_get_data(struct backlight_device *b) { return b->dsi; }
@@ -276,31 +170,7 @@ static void *mipi_dsi_get_drvdata(struct mipi_dsi_device *d) { return d->ctx; }
 static u16 backlight_get_brightness(struct backlight_device *b) { return b->brightness; }
 '''
 
-PANEL_COMMIT = r'''
-static void ams667uu01_esd_schedule_arm(struct ams667uu01 *c) {
-    if (ams667uu01_esd_active(c))
-        mod_delayed_work(system_dfl_wq, &c->esd_arm_work, 1000);
-}
-static int drm_atomic_commit(struct drm_atomic_commit *s) {
-    assert(kms_locked && current->recovering && !current->lock.held);
-    assert(s->plane_mask == 3 && s->crtc.mode_changed && !s->plane.fb_damage_clips);
-    assert(s->connector.link_status == DRM_MODE_LINK_STATUS_GOOD);
-    commits++;
-    if (modeset_error) return modeset_error;
-    ams667uu01_disable(&current->panel);
-    if (!ams667uu01_unprepare(&current->panel)) {
-        if (!ams667uu01_prepare(&current->panel)) {
-            ams667uu01_enable(&current->panel);
-            struct backlight_device bl = {current->dsi, current->brightness};
-            ams667uu01_bl_update(&bl);
-        }
-    }
-    return 0; /* DRM does not propagate panel callback errors. */
-}
-'''
-
 PANEL_CORE = r'''
-/* No followers or backlight: execute the real DRM lifecycle wrappers. */
 #define dev_info(...) ((void)0)
 #define DRM_DEV_INFO(...) ((void)0)
 #define list_for_each_entry(pos, head, member) for (pos = NULL; pos; pos = NULL)
@@ -314,16 +184,13 @@ struct drm_panel_follower_funcs {
 struct drm_panel_follower { const struct drm_panel_follower_funcs *funcs; };
 static int backlight_enable(void *bl) { assert(!bl); return 0; }
 static int backlight_disable(void *bl) { assert(!bl); return 0; }
-static int prepare_result, enable_result;
-static int observe_prepare(struct drm_panel *p) {
-    return prepare_result = ams667uu01_prepare(p);
-}
-static int observe_enable(struct drm_panel *p) {
-    return enable_result = ams667uu01_enable(p);
-}
+static int prepare_result, enable_result, unprepare_result;
+static int observe_prepare(struct drm_panel *p) { return prepare_result = ams667uu01_prepare(p); }
+static int observe_enable(struct drm_panel *p) { return enable_result = ams667uu01_enable(p); }
+static int observe_unprepare(struct drm_panel *p) { return unprepare_result = ams667uu01_unprepare(p); }
 static const struct drm_panel_funcs panel_funcs = {
     .prepare = observe_prepare, .enable = observe_enable,
-    .disable = ams667uu01_disable, .unprepare = ams667uu01_unprepare,
+    .disable = ams667uu01_disable, .unprepare = observe_unprepare,
 };
 '''
 
@@ -331,179 +198,182 @@ PANEL_LIFECYCLE_TEST = r'''
 int main(void) {
     struct regulator rails[2] = {0};
     struct regulator_bulk_data supplies[2] = {{&rails[0], "vddio"}, {&rails[1], "vci"}};
-    struct gpio_desc reset = {1};
-    struct mipi_dsi_device dsi = {0};
+    struct gpio_desc reset = {1}; struct mipi_dsi_device dsi = {0};
     struct ams667uu01 ctx = {.panel = {.funcs = &panel_funcs}, .dsi = &dsi,
                             .supplies = supplies, .reset_gpio = &reset};
-    struct backlight_device bl = {&dsi, 1200};
-    int rail = FAULT_RAIL;
+    struct backlight_device bl = {&dsi, 1200}; int rail = FAULT_RAIL;
     current = &ctx; dsi.ctx = &ctx;
-
     drm_panel_prepare(&ctx.panel); drm_panel_enable(&ctx.panel);
     assert(ctx.panel.prepared && ctx.panel.enabled && ctx.powered && ctx.enabled);
     assert(!reset.value && !ctx.last_error && on_calls == 1);
-    /* Repeated prepare/enable must keep the normal path at one init/reference. */
     drm_panel_prepare(&ctx.panel); drm_panel_enable(&ctx.panel);
     assert(on_calls == 1 && rails[0].enables == 1 && rails[1].enables == 1);
-
     if (rail >= 0) {
         if (PERSISTENT) rails[rail].fail_disable = 1;
         else rails[rail].fail_disable_once = 1;
     }
     drm_panel_disable(&ctx.panel); drm_panel_unprepare(&ctx.panel);
-    assert(!ctx.panel.prepared && !ctx.panel.enabled);
-    assert(!ctx.powered && !ctx.enabled && reset.value);
+    assert(!ctx.panel.enabled && !ctx.powered && !ctx.enabled && reset.value);
     if (rail >= 0) {
-        unsigned long held = rail == 0 ? BIT(0) : BIT(0) | BIT(1);
-        assert(panel_errors == 1 && ctx.last_error == -EIO);
-        assert(ams667uu01_bl_update(&bl) == -EIO);
-        assert(ctx.supplies_enabled == held);
+        /* Real DRM retains prepared on unprepare failure. No automatic retry
+         * is safe: even a one-shot error may have consumed the reference. */
+        unsigned long held = rail == 0 ? 0 : BIT(0);
+        assert(ctx.panel.prepared && unprepare_result == -EIO);
+        assert(ctx.supplies_enabled == held && ctx.supplies_unknown == BIT(rail));
+        assert(ctx.supplies_error == -EIO && ctx.last_error == -EIO);
         assert(rails[0].refs == 1 && rails[1].refs == (rail == 1));
-        for (int attempt = 0; PERSISTENT && attempt < 3; attempt++) {
-            int errors = panel_errors;
+        int d0 = rails[0].disables, d1 = rails[1].disables;
+        if (!PERSISTENT) rails[rail].fail_disable = 0;
+        for (int i = 0; i < 3; i++) {
             drm_panel_prepare(&ctx.panel); drm_panel_enable(&ctx.panel);
-            assert(prepare_result == -EIO && enable_result == -ENODEV);
-            assert(!ctx.panel.prepared && !ctx.panel.enabled);
-            assert(!ctx.powered && !ctx.enabled && reset.value);
-            assert(ctx.last_error == -EIO && panel_errors == errors + 2);
+            assert(enable_result == -ENODEV && !ctx.panel.enabled);
+            assert(ams667uu01_prepare(&ctx.panel) == -EIO);
+            assert(ams667uu01_unprepare(&ctx.panel) == -EIO);
             assert(ams667uu01_bl_update(&bl) == -EIO);
-            assert(ctx.supplies_enabled == held && on_calls == 1);
-            assert(rails[0].enables == 1 && rails[1].enables == 1);
+            assert(rails[0].disables == d0 && rails[1].disables == d1);
+            assert(rails[0].enables == 1 && rails[1].enables == 1 && on_calls == 1);
+            assert(ctx.supplies_enabled == held && ctx.supplies_unknown == BIT(rail));
             assert(rails[0].refs == 1 && rails[1].refs == (rail == 1));
+            assert(ctx.panel.prepared && !ctx.powered && !ctx.enabled && reset.value);
+            assert(ctx.supplies_error == -EIO && ctx.last_error == -EIO);
         }
-        rails[rail].fail_disable = 0;
-        /* Exactly the next prepare/enable retries release before reinitializing. */
-        drm_panel_prepare(&ctx.panel); drm_panel_enable(&ctx.panel);
-        assert(!prepare_result && !enable_result && on_calls == 2);
-        assert(ctx.panel.prepared && ctx.panel.enabled && ctx.powered && ctx.enabled);
-        assert(!ctx.last_error && !reset.value);
-        assert(ctx.supplies_enabled == (BIT(0) | BIT(1)));
-        assert(rails[0].refs == 1 && rails[1].refs == 1);
-        assert(rails[0].enables == 2 && rails[1].enables == 2);
-        drm_panel_disable(&ctx.panel); drm_panel_unprepare(&ctx.panel);
     } else {
-        assert(!panel_errors && !ctx.last_error && on_calls == 1);
+        assert(!ctx.panel.prepared && !unprepare_result);
+        assert(!ctx.supplies_enabled && !ctx.supplies_unknown && !ctx.supplies_error);
+        assert(!rails[0].refs && !rails[1].refs && !panel_errors);
+        drm_panel_prepare(&ctx.panel); drm_panel_enable(&ctx.panel);
+        drm_panel_disable(&ctx.panel); drm_panel_unprepare(&ctx.panel);
+        assert(on_calls == 2 && !rails[0].refs && !rails[1].refs);
     }
-    assert(!ctx.supplies_enabled && !rails[0].refs && !rails[1].refs);
-    assert(!ctx.panel.prepared && !ctx.panel.enabled && reset.value);
-    if (rail < 0) puts("panel lifecycle: normal on_calls=1, balanced references");
-    else printf("panel lifecycle: %s %s failure, next-cycle init restored, no reference leak\n",
-                supplies[rail].supply, PERSISTENT ? "persistent" : "one-shot");
-    return 0;
+    printf("panel lifecycle rail=%d persistent=%d: real DRM error state and no repeated unknown release PASS\n", rail, PERSISTENT);
 }
 '''
 
 PANEL_TEST = r'''
 int main(void) {
-    struct regulator rails[2] = {0};
-    struct gpio_desc reset = {1};
-    struct regulator_bulk_data supplies[2] = {{&rails[0], "vddio"}, {&rails[1], "vci"}};
-    struct drm_crtc_state crtc_state = {.active = true};
-    struct drm_crtc crtc = {&crtc_state};
-    struct drm_connector_state conn_state = {&crtc, 0};
-    struct drm_device dev = {0};
-    struct drm_connector conn = {&conn_state, &dev, 0};
-    struct mipi_dsi_device dsi = {0};
-    struct ams667uu01 ctx = {.dsi = &dsi, .supplies = supplies,
-                            .connector = &conn, .esd_gpio = &ctx, .reset_gpio = &reset, .monitoring = true};
-    struct backlight_device bl = {&dsi, 1200};
-    current = &ctx; dsi.ctx = &ctx;
-
-    /* Second-rail enable failure must unwind the first rail. */
-    rails[1].fail_enable = 1;
-    assert(ams667uu01_prepare(&ctx.panel) == -EIO);
-    assert(!ctx.powered && !ctx.supplies_enabled && rails[0].refs == 0);
-    assert(ams667uu01_bl_update(&bl) == -EIO);
-
-    /* A failed rollback retains its exact reference, without re-enabling. */
-    rails[0].fail_disable = 1;
-    assert(ams667uu01_prepare(&ctx.panel) == -EIO);
-    assert(ctx.supplies_enabled == BIT(0) && rails[0].refs == 1);
-    int enables = rails[0].enables;
-    assert(ams667uu01_prepare(&ctx.panel) == -EIO);
-    assert(rails[0].enables == enables && rails[0].refs == 1);
-    rails[0].fail_disable = rails[1].fail_enable = 0;
-    assert(!ams667uu01_prepare(&ctx.panel));
-    assert(!ams667uu01_enable(&ctx.panel));
-    assert(rails[0].refs == 1 && rails[1].refs == 1);
-
-    /* A failed upper rail must leave the remaining shutdown order intact. */
-    rails[1].fail_disable = 1;
-    assert(!ams667uu01_unprepare(&ctx.panel));
-    assert(ctx.last_error == -EIO && reset.value && !ctx.powered);
-    assert(ctx.supplies_enabled == (BIT(0) | BIT(1)));
-    assert(rails[0].refs == 1 && rails[1].refs == 1);
-    rails[1].fail_disable = 0;
-
-    /* Per-rail shutdown survives partial failure and retries the held rail. */
-    rails[0].fail_disable = 1;
-    assert(!ams667uu01_unprepare(&ctx.panel));
-    assert(ctx.last_error == -EIO && reset.value && !ctx.powered);
-    assert(ctx.supplies_enabled == BIT(0));
-    assert(rails[0].refs == 1 && rails[1].refs == 0 && !ctx.powered);
-    rails[0].fail_disable = 0;
-    assert(!ams667uu01_prepare(&ctx.panel));
-    assert(rails[0].refs == 1 && rails[1].refs == 1);
-    assert(!ams667uu01_enable(&ctx.panel));
-
-    /* Failure after one recovery keeps retrying with no powered/enabled panel. */
-    init_error = -EIO; recover_queued = notifications = commits = 0;
-    for (unsigned int attempt = 1; attempt <= 3; attempt++) {
-        ams667uu01_esd_recover(&ctx.esd_recover_work.work);
-        assert(ctx.esd_recoveries == attempt && commits == attempt);
-        assert(!ctx.powered && !ctx.enabled && !ctx.recovering);
-        assert(ctx.last_error == -EIO && conn_state.link_status == DRM_MODE_LINK_STATUS_BAD);
+    for (int fail = 0; fail < 3; fail++) {
+        struct regulator rails[2] = {0}; struct gpio_desc reset = {1};
+        struct regulator_bulk_data supplies[2] = {{&rails[0], "io"}, {&rails[1], "ci"}};
+        struct mipi_dsi_device dsi = {0}; struct ams667uu01 ctx = {
+            .dsi = &dsi, .supplies = supplies, .reset_gpio = &reset};
+        struct backlight_device bl = {&dsi, 1200}; current = &ctx; dsi.ctx = &ctx;
+        if (fail < 2) rails[fail].fail_enable = 1; else init_error = -EIO;
+        assert(ams667uu01_prepare(&ctx.panel) == -EIO);
+        assert(!ctx.powered && !ctx.supplies_enabled && !ctx.supplies_unknown);
+        assert(!rails[0].refs && !rails[1].refs && reset.value && ctx.recovery_requested);
         assert(ams667uu01_bl_update(&bl) == -EIO);
-        assert(ctx.recovery_requested == (attempt < 3));
-        assert(recover_queued == (attempt < 3 ? attempt : 2));
-        if (attempt < 3) assert(last_delay == (1000U << (attempt - 1)));
+        rails[0].fail_enable = rails[1].fail_enable = init_error = 0;
+        assert(!ams667uu01_prepare(&ctx.panel) && !ams667uu01_enable(&ctx.panel));
+        assert(rails[0].refs == 1 && rails[1].refs == 1 && !ctx.last_error);
+        assert(!ams667uu01_disable(&ctx.panel) && !ams667uu01_unprepare(&ctx.panel));
+        assert(!rails[0].refs && !rails[1].refs && !ctx.display_requested);
     }
-    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
-    assert(commits == 3 && notifications == 3 && !dev.refs && !conn.refs);
-
-    /* An external full modeset resets the fault and permits another incident. */
-    init_error = 0;
-    assert(!ams667uu01_prepare(&ctx.panel));
-    assert(!ams667uu01_enable(&ctx.panel));
-    assert(!ctx.last_error && !ctx.esd_recoveries);
-    deadlocks = 1;
-    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
-    assert(ctx.powered && ctx.enabled && !ctx.last_error && !ctx.recovery_requested);
-    assert(!ctx.recovering && !kms_locked && !dev.refs && !conn.refs);
-
-    /* Failed brightness restoration is a failed recovery, with a retry. */
-    ctx.esd_recoveries = 0; brightness_error = -EIO;
-    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
-    assert(ctx.last_error == -EIO && ctx.recovery_requested);
-    assert(ams667uu01_bl_update(&bl) == -EIO);
-    brightness_error = 0;
-    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
-    assert(!ctx.last_error && !ctx.recovery_requested);
-
-    /* A continuously asserted line cannot cause unlimited successful resets. */
-    ctx.esd_recoveries = 3;
-    unsigned int before = commits;
-    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
-    assert(commits == before && ctx.last_error == -EIO);
-
-    /* An external blank cancels a pending retry even if it was already queued. */
-    ctx.last_error = 0; ctx.esd_recoveries = 0;
-    ctx.recovery_requested = true;
-    ams667uu01_disable(&ctx.panel);
-    assert(!ctx.recovery_requested);
-    ams667uu01_unprepare(&ctx.panel);
-    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
-    assert(commits == before && !ctx.supplies_enabled);
-
-    /* A stale event after blanking, or shutdown, cannot power the panel up. */
-    crtc_state.active = false;
-    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
-    ctx.stopping = true;
-    ams667uu01_esd_recover(&ctx.esd_recover_work.work);
-    assert(commits == before && !ctx.lock.held);
-    puts("panel: regulator rollback, partial disable, fault reporting, 3 retries, lock backoff and cancellation passed");
+    /* A failed enable unwind must latch the uncertain release, including
+     * when the provider fails before consuming its reference. */
+    {
+        struct regulator rails[2] = {{0}}; struct gpio_desc reset = {1};
+        struct regulator_bulk_data supplies[2] = {{&rails[0], "io"}, {&rails[1], "ci"}};
+        struct mipi_dsi_device dsi = {0}; struct ams667uu01 ctx = {
+            .dsi=&dsi, .supplies=supplies, .reset_gpio=&reset};
+        current=&ctx; dsi.ctx=&ctx;
+        rails[1].fail_enable=1; rails[0].fail_disable_once=1;
+        assert(ams667uu01_prepare(&ctx.panel)==-EIO);
+        assert(!ctx.powered && reset.value && rails[0].refs==1 && !rails[1].refs);
+        assert(!ctx.supplies_enabled && ctx.supplies_unknown==BIT(0) && ctx.supplies_error==-EIO);
+        int enables=rails[0].enables, disables=rails[0].disables;
+        rails[1].fail_enable=0;
+        for (int i=0; i<3; i++) {
+            assert(ams667uu01_prepare(&ctx.panel)==-EIO);
+            assert(rails[0].enables==enables && rails[0].disables==disables && rails[0].refs==1);
+            assert(!ctx.powered && reset.value && ctx.last_error==-EIO);
+        }
+    }
+    puts("panel enable/init failures: unwind/reset/cache and explicit next modeset PASS");
 }
 '''
+
+
+def panel_functions():
+    path = "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c"
+    names = ("ams667uu01_assert_reset", "ams667uu01_hw_reset",
+             "ams667uu01_disable_supplies", "ams667uu01_power_on",
+             "ams667uu01_power_off", "ams667uu01_esd_disarm", "ams667uu01_esd_active",
+             "ams667uu01_esd_schedule_arm", "ams667uu01_prepare", "ams667uu01_enable",
+             "ams667uu01_disable", "ams667uu01_unprepare", "ams667uu01_bl_update",
+             "ams667uu01_esd_recover", "ams667uu01_monitor_stop", "ams667uu01_stop")
+    return "\n".join(function(path, n) for n in names)
+
+
+def panel_core():
+    return PANEL_CORE + "\n".join(
+        function("drivers/gpu/drm/drm_panel.c", "drm_panel_" + n, linkage="void ")
+        for n in ("prepare", "enable", "disable", "unprepare"))
+
+
+MODESET = r'''
+#define WARN_ON(c) assert(!(c))
+#define drm_dbg_atomic(...) ((void)0)
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR(p) ((intptr_t)(p))
+struct drm_connector;
+struct drm_atomic_commit;
+struct drm_plane { int id; };
+struct drm_plane_state { void *color_pipeline; };
+struct drm_crtc_state { bool mode_changed, connectors_changed, active_changed, active, enable, no_vblank;
+    unsigned connector_mask, plane_mask; int mode; };
+struct drm_crtc { struct drm_device *dev; int mutex; };
+struct drm_connector_state { struct drm_crtc *crtc; int link_status, max_requested_bpc, color_format; void *best_encoder; };
+struct drm_connector_helper_funcs { int (*atomic_check)(struct drm_connector *, struct drm_atomic_commit *); };
+struct drm_connector { const struct drm_connector_helper_funcs *helper_private; };
+struct drm_encoder;
+struct drm_device { struct { int connection_mutex; } mode_config; struct drm_plane planes[3]; };
+struct drm_atomic_commit { struct drm_device *dev; struct drm_crtc crtc;
+    struct drm_crtc_state old, next; struct drm_plane_state planes[3]; unsigned plane_mask; };
+#define for_each_oldnew_crtc_in_state(s,c,o,n,i) \
+    for (i=0,c=&(s)->crtc,o=&(s)->old,n=&(s)->next; i<1; i++)
+#define for_each_oldnew_connector_in_state(s,c,o,n,i) \
+    for (i=0,c=NULL,o=NULL,n=NULL; i<0; i++)
+#define drm_for_each_plane_mask(p,d,m) \
+    for (int j=0; j<3; j++) if (((p)=&(d)->planes[j]), (m)&BIT(j))
+static int plane_error, omit_plane, checks;
+static bool drm_modeset_is_locked(int *m) { return true; }
+static bool drm_mode_equal(int *a, int *b) { return *a == *b; }
+static bool drm_dev_has_vblank(struct drm_device *d) { return true; }
+static int handle_conflicting_encoders(struct drm_atomic_commit *s, bool f) { return 0; }
+static int update_connector_routing(struct drm_atomic_commit *s, struct drm_connector *c,
+    struct drm_connector_state *o, struct drm_connector_state *n, unsigned u) { return 0; }
+static bool drm_atomic_crtc_needs_modeset(struct drm_crtc_state *s) { return s->mode_changed; }
+static struct drm_crtc_state *drm_atomic_get_old_crtc_state(struct drm_atomic_commit *s, struct drm_crtc *c) { return &s->old; }
+static struct drm_crtc_state *drm_atomic_get_new_crtc_state(struct drm_atomic_commit *s, struct drm_crtc *c) { return &s->next; }
+static struct drm_plane_state *drm_atomic_get_plane_state(struct drm_atomic_commit *s, struct drm_plane *p) {
+    if (plane_error) return (void *)(intptr_t)plane_error;
+    if (!omit_plane || p->id != 1) s->plane_mask |= BIT(p->id);
+    return &s->planes[p->id];
+}
+static int drm_atomic_add_affected_colorops(struct drm_atomic_commit *s, struct drm_plane *p) { return 0; }
+static int drm_atomic_add_affected_connectors(struct drm_atomic_commit *s, struct drm_crtc *c) { return 0; }
+static int drm_atomic_check_valid_clones(struct drm_atomic_commit *s, struct drm_crtc *c) { checks++; return 0; }
+static int drm_atomic_add_encoder_bridges(struct drm_atomic_commit *s, struct drm_encoder *e) { return 0; }
+static int mode_valid(struct drm_atomic_commit *s) { return 0; }
+static int mode_fixup(struct drm_atomic_commit *s) { return 0; }
+'''
+
+MODESET_TEST = r'''
+int main(void) {
+    struct drm_device dev = {.planes={{0},{1},{2}}};
+    struct drm_atomic_commit s = {.dev=&dev, .crtc={.dev=&dev}, .old={.plane_mask=3}, .next={.mode=1}};
+    assert(!drm_atomic_helper_check_modeset(&dev, &s));
+    assert(s.plane_mask == 3 && s.next.mode_changed && checks == 1);
+    int errors[] = {-ENOMEM, -EDEADLK};
+    for (unsigned i=0; i<2; i++) {
+        s.plane_mask=0; plane_error=errors[i];
+        assert(drm_atomic_helper_check_modeset(&dev, &s) == errors[i]);
+        assert(!s.plane_mask && checks == 1);
+    }
+    puts("normal KMS modeset: exact affected plane set, errors propagate before clone validation PASS");
+}
+'''
+
 
 QCA = r'''
 #define HCI_EV_CMD_COMPLETE 14
@@ -667,7 +537,16 @@ class CoreFixes(unittest.TestCase):
             run_command([str(path.with_suffix(""))], check=True, timeout=10)
 
     def test_recovery_transaction_planes(self):
-        self.compile_run(recovery_transaction())
+        source = recovery_transaction()
+        self.compile_run(source)
+        call = "ret = drm_atomic_add_affected_planes(state, crtc);"
+        self.assertEqual(source.count(call), 1)
+        mutant = source.replace(call, "ret = 0; /* drm_atomic_add_affected_planes omitted */")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.compile_run(mutant)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.compile_run(source.replace("plane_error, omit_plane, checks", "plane_error, omit_plane = 1, checks"))
+        print("normal KMS modeset missing call/plane: same affected-plane oracle rejected both")
 
     def test_panel_real_irq_to_hotplug(self):
         path = "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c"
@@ -758,34 +637,61 @@ int main(void)
         print("panel deleting real hotplug delivery: negative control rejected")
 
     def test_panel_faults(self):
-        path = "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c"
-        names = ["ams667uu01_assert_reset", "ams667uu01_hw_reset",
-                 "ams667uu01_disable_supplies", "ams667uu01_power_on",
-                 "ams667uu01_power_off", "ams667uu01_esd_disarm",
-                 "ams667uu01_esd_active", "ams667uu01_prepare",
-                 "ams667uu01_enable", "ams667uu01_disable", "ams667uu01_unprepare",
-                 "ams667uu01_bl_update"]
-        self.compile_run(PANEL + "\n".join(function(path, n) for n in names)
-                         + PANEL_COMMIT + function(path, "ams667uu01_recovery_cancelled") + function(path, "ams667uu01_esd_commit")
-                         + function(path, "ams667uu01_esd_recover")
-                         + PANEL_TEST)
+        funcs = panel_functions()
+        self.compile_run(PANEL + funcs + PANEL_TEST)
+        mutant = funcs.replace("ctx->supplies_enabled |= BIT(i);", "")
+        self.assertNotEqual(mutant, funcs)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.compile_run(PANEL + mutant + PANEL_TEST)
+        print("panel failure unwind missing acquired-rail tracking: negative control rejected")
+        # Retain the brightness-restore failure vector with the actual on()
+        # callback, rather than treating failed brightness as successful init.
+        on = function("drivers/gpu/drm/panel/panel-samsung-ams667uu01.c", "ams667uu01_on")
+        shim = re.sub(r"static int ams667uu01_on\([^}]+\}", r'''
+static int ams667uu01_send_init_seq(struct ams667uu01 *c) {
+    assert(!c->reset_gpio->value); on_calls++; return init_error;
+}''', PANEL)
+        self.assertNotEqual(shim, PANEL)
+        main = r'''
+int main(void) {
+    struct regulator rails[2]={0}; struct gpio_desc reset={1};
+    struct regulator_bulk_data supplies[2]={{&rails[0],"io"},{&rails[1],"ci"}};
+    struct mipi_dsi_device dsi={0}; struct ams667uu01 c={
+        .dsi=&dsi,.supplies=supplies,.reset_gpio=&reset,.brightness=300};
+    current=&c; dsi.ctx=&c; brightness_error=-EIO;
+    assert(ams667uu01_prepare(&c.panel)==-EIO);
+    assert(c.last_error==-EIO && c.recovery_requested && !c.powered && reset.value);
+    assert(!c.supplies_enabled && !rails[0].refs && !rails[1].refs && on_calls==1);
+    brightness_error=0;
+    assert(!ams667uu01_prepare(&c.panel) && !ams667uu01_enable(&c.panel));
+    assert(c.powered && c.enabled && !c.last_error && on_calls==2 && c.brightness==300);
+    assert(!ams667uu01_disable(&c.panel) && !ams667uu01_unprepare(&c.panel));
+    assert(!rails[0].refs && !rails[1].refs);
+    puts("real on() brightness failure unwinds rails; explicit modeset restores cache PASS");
+}
+'''
+        self.compile_run(shim + on + funcs + main)
+        mutant = on.replace("return ams667uu01_write_brightness(ctx, brightness);", "return 0;")
+        self.assertNotEqual(mutant, on)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.compile_run(shim + mutant + funcs + main)
+        print("swallowed real on() brightness error: same failure oracle rejected")
 
     def test_panel_lifecycle(self):
-        path = "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c"
-        names = ["ams667uu01_assert_reset", "ams667uu01_hw_reset",
-                 "ams667uu01_disable_supplies", "ams667uu01_power_on",
-                 "ams667uu01_power_off", "ams667uu01_esd_disarm",
-                 "ams667uu01_esd_active", "ams667uu01_prepare",
-                 "ams667uu01_enable", "ams667uu01_disable", "ams667uu01_unprepare",
-                 "ams667uu01_bl_update"]
-        source = PANEL + "\n".join(function(path, n) for n in names) + PANEL_COMMIT
-        source += PANEL_CORE + "\n".join(
-            function("drivers/gpu/drm/drm_panel.c", "drm_panel_" + n, linkage="void ")
-            for n in ("prepare", "enable", "disable", "unprepare"))
+        funcs = panel_functions()
         for rail, persistent in ((-1, 0), (0, 0), (1, 0), (0, 1), (1, 1)):
             with self.subTest(rail=rail, persistent=persistent):
                 defines = f"\n#define FAULT_RAIL {rail}\n#define PERSISTENT {persistent}\n"
-                self.compile_run(source + defines + PANEL_LIFECYCLE_TEST)
+                tail = panel_core() + defines + PANEL_LIFECYCLE_TEST
+                self.compile_run(PANEL + funcs + tail)
+                if rail < 0:
+                    mutant = funcs.replace("ctx->powered = true;", "ctx->powered = false;")
+                else:
+                    mutant = funcs.replace("ctx->supplies_unknown |= BIT(i);", "")
+                self.assertNotEqual(mutant, funcs)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.compile_run(PANEL + mutant + tail)
+                print(f"panel lifecycle rail={rail} persistent={persistent}: negative control rejected")
 
     def test_raw_baudrate_status_and_speed(self):
         path = "drivers/bluetooth/hci_qca.c"
