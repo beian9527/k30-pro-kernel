@@ -171,71 +171,6 @@ static void tcpm_pd_receive(void *port, struct pd_message *msg, int type) { deli
 '''
 
 
-APR = r'''
-#include <pthread.h>
-#include <semaphore.h>
-#include <stdatomic.h>
-#include <stddef.h>
-#include <stdlib.h>
-typedef uint16_t __unused_u16;
-#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
-struct srcu_struct { pthread_rwlock_t rw; };
-static int srcu_read_lock(struct srcu_struct *s) { pthread_rwlock_rdlock(&s->rw); return 0; }
-static void srcu_read_unlock(struct srcu_struct *s, int idx) { pthread_rwlock_unlock(&s->rw); }
-static sem_t looked_up, resume_rx, removed_from_idr, synchronizing;
-static _Thread_local bool pause_rx;
-static atomic_bool removed;
-static void synchronize_srcu(struct srcu_struct *s) {
-    sem_post(&synchronizing);
-    pthread_rwlock_wrlock(&s->rw); pthread_rwlock_unlock(&s->rw);
-}
-static void unlock(pthread_mutex_t *m) {
-    pthread_mutex_unlock(m);
-    if (pause_rx) { pause_rx = false; sem_post(&looked_up); sem_wait(&resume_rx); }
-}
-#define spin_lock_irqsave(m, flags) pthread_mutex_lock(m)
-#define spin_unlock_irqrestore(m, flags) unlock(m)
-#define spin_lock(m) pthread_mutex_lock(m)
-#define spin_unlock(m) pthread_mutex_unlock(m)
-struct apr_device;
-struct apr_resp_pkt;
-struct apr_driver { int (*callback)(struct apr_device *, const struct apr_resp_pkt *); void (*remove)(struct apr_device *); };
-struct device { struct apr_driver *driver; struct device *parent; void *data; };
-struct pkt_router_svc { struct device *dev; int id; struct packet_router *pr; };
-struct apr_device { struct device dev; struct pkt_router_svc svc; const char *service_path; };
-struct packet_router { struct device *dev; struct srcu_struct svcs_srcu;
-    pthread_mutex_t svcs_lock; struct pkt_router_svc *svcs_idr; };
-#define to_apr_device(p) container_of(p, struct apr_device, dev)
-#define svc_to_apr_device(p) container_of(p, struct apr_device, svc)
-#define to_apr_driver(p) (p)
-#define dev_get_drvdata(p) ((p)->data)
-static struct pkt_router_svc *idr_find(struct pkt_router_svc **idr, int id) { return *idr; }
-static void idr_remove(struct pkt_router_svc **idr, int id) {
-    *idr = NULL; sem_post(&removed_from_idr);
-}
-struct apr_hdr { uint16_t hdr_field, pkt_size; uint8_t src_svc, src_domain;
-    uint16_t src_port; uint8_t dest_svc, dest_domain; uint16_t dest_port;
-    uint32_t token, opcode; } __attribute__((packed));
-struct apr_resp_pkt { struct apr_hdr hdr; void *payload; int payload_size; };
-struct apr_rx_buf { int len; unsigned char buf[20]; };
-#define APR_HDR_SIZE sizeof(struct apr_hdr)
-#define APR_HDR_FIELD_VER(h) ((h) & 15)
-#define APR_HDR_FIELD_SIZE_BYTES(h) (((h) & 0xf0) >> 2)
-#define APR_HDR_FIELD_MT(h) (((h) >> 8) & 3)
-#define APR_PKT_VER 0
-#define APR_MSG_TYPE_MAX 4
-#define APR_DOMAIN_MAX 8
-#define APR_SVC_MAX 32
-static int callbacks;
-static int callback(struct apr_device *adev, const struct apr_resp_pkt *resp) {
-    assert(!atomic_load(&removed)); callbacks++; return 0;
-}
-static void remove_consumer(struct apr_device *adev) { atomic_store(&removed, true); }
-static struct packet_router apr;
-static struct apr_device adev;
-static struct apr_rx_buf packet = { .len = 20 };
-'''
-
 
 GPI = r'''
 #include <stdlib.h>
@@ -433,48 +368,124 @@ while True: signal.pause()
         self.assertLess(time.monotonic() - start, 5)
 
     def test_apr_callback_remove_barrier(self):
-        path = "drivers/soc/qcom/apr.c"
-        run_c(COMMON + APR + function(path, "apr_do_rx_callback") +
-              function(path, "pkt_router_remove_svc") + function(path, "apr_device_remove") + r'''
+        # APR was restored upstream, so no generic SRCU barrier remains.
+        # Exercise the actual AFE-side callback/remove lock and drvdata revoke.
+        import importlib
+        media = importlib.import_module("test-media-fixes")
+        shim, remove, callback, table = media.afe_remove_fixture()
+        shim = shim.replace('int response_lock,port_list_lock,wait;',
+                            'pthread_mutex_t response_lock,port_list_lock; int wait;')
+        shim = shim.replace('static int q6afe_callback_lock, cancellations,children_removed,frees,completions;', r'''
+static pthread_mutex_t q6afe_callback_lock = PTHREAD_MUTEX_INITIALIZER;
+static int cancellations, children_removed, frees, completions;
+static sem_t callback_entered, resume_callback, removal_waiting;
+static _Thread_local bool removing_thread, callback_lock_held;
+static atomic_bool removed;
+static bool pause_callback = true;
+static void lock_spin(pthread_mutex_t *lock) {
+    if (lock == &q6afe_callback_lock && removing_thread) sem_post(&removal_waiting);
+    assert(!pthread_mutex_lock(lock));
+    if (lock == &q6afe_callback_lock) callback_lock_held = true;
+}
+static void unlock_spin(pthread_mutex_t *lock) {
+    if (lock == &q6afe_callback_lock) callback_lock_held = false;
+    assert(!pthread_mutex_unlock(lock));
+}
+''')
+        start = shim.index('#define spin_lock_irqsave(')
+        end = shim.index('static void mutex_lock(', start)
+        shim = shim[:start] + r'''
+#define spin_lock_irqsave(l,f) do { (f)=0; lock_spin(l); } while(0)
+#define spin_unlock_irqrestore(l,f) do { (void)(f); unlock_spin(l); } while(0)
+#define spin_lock(l) lock_spin(l)
+#define spin_unlock(l) unlock_spin(l)
+''' + shim[end:]
+        shim = shim.replace('assert(q6afe_callback_lock);', 'assert(callback_lock_held);')
+        shim = shim.replace('{ completions++; }', r'''{
+    assert(callback_lock_held && !atomic_load(&removed)); completions++;
+    if (pause_callback) {
+        pause_callback=false; sem_post(&callback_entered); sem_wait(&resume_callback);
+    }
+}''')
+        prefix = '#include <stdatomic.h>\n' + shim
+        main = r'''
+static struct apr_device adev;
+static void *receive(void *arg) {
+    struct aprv2_ibasic_rsp_result_t result={0};
+    struct apr_resp_pkt packet={.hdr={.opcode=APR_BASIC_RSP_RESULT},
+        .payload=&result,.payload_size=sizeof(result)};
+    assert(!qcom_q6afe_driver.callback(&adev,&packet)); return NULL;
+}
+static void *remove_service(void *arg) {
+    removing_thread=true; qcom_q6afe_driver.remove(&adev); removed=true; return NULL;
+}
+int main(void) {
+    struct q6afe afe={0}; adev.dev.data=&afe; active_afe=&afe; active_dev=&adev.dev;
+    INIT_LIST_HEAD(&afe.port_list); INIT_LIST_HEAD(&afe.late_votes);
+    sem_init(&callback_entered,0,0); sem_init(&resume_callback,0,0); sem_init(&removal_waiting,0,0);
+    pthread_t rx, rm; assert(!pthread_create(&rx,NULL,receive,NULL)); sem_wait(&callback_entered);
+    assert(!pthread_create(&rm,NULL,remove_service,NULL)); sem_wait(&removal_waiting);
+    assert(!atomic_load(&removed) && !cancellations && completions==1);
+    sem_post(&resume_callback);
+    assert(!pthread_join(rx,NULL)); assert(!pthread_join(rm,NULL));
+    assert(atomic_load(&removed) && !adev.dev.data && cancellations==2 && children_removed==1);
+    assert(afe.stopping && completions==1);
+    receive(NULL); assert(completions==1);
+    puts("real AFE callback blocks remove, revoke excludes late delivery; no APR-wide SRCU claim PASS");
+}
+'''
+        run_c(prefix + remove + callback + table + main, pthread=True)
+        mutant = remove.replace('dev_set_drvdata(dev, NULL);', '')
+        self.assertNotEqual(mutant, remove)
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_c(prefix + mutant + callback + table + main, pthread=True)
+        print('AFE remove without drvdata revocation: same lifecycle oracle rejected')
+        mutant = callback.replace('spin_lock_irqsave(&q6afe_callback_lock, flags);', '(void)flags;')
+        self.assertNotEqual(mutant, callback)
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_c(prefix + remove + mutant + table + main, pthread=True)
+        print('AFE callback without lifetime lock: same barrier oracle rejected')
+        # Keep the original unbound-service route-withdrawal oracle. AFE's
+        # callback lock cannot substitute for APR's service-registry lifetime.
+        # apr_add_device() publishes its IDR entry before device_register(),
+        # so a registered service with no bound driver is a reachable state.
+        route = COMMON + r'''
+#include <stddef.h>
+#include <string.h>
+#define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
+struct apr_device;
+struct apr_driver { void (*remove)(struct apr_device *); };
+struct device { struct apr_driver *driver; struct device *parent; void *data; };
+struct pkt_router_svc { int id; };
+struct apr_device { struct device dev; struct pkt_router_svc svc; const char *service_path; };
+struct packet_router { int svcs_lock; struct pkt_router_svc *svcs_idr; };
+#define to_apr_device(p) container_of(p,struct apr_device,dev)
+#define to_apr_driver(p) (p)
+#define dev_get_drvdata(p) ((p)->data)
+#define spin_lock(l) ((void)(l))
+#define spin_unlock(l) ((void)(l))
 static unsigned unregistered;
+static void idr_remove(struct pkt_router_svc **idr,int id) { *idr=NULL; }
+static void device_unregister(struct device *dev);
+'''
+        route += function("drivers/soc/qcom/apr.c", "apr_device_remove") + r'''
 static void device_unregister(struct device *dev) {
-    assert(!apr.svcs_idr);
     if (dev->driver) apr_device_remove(dev);
     unregistered++;
 }
-''' + function(path, "apr_remove_device") + r'''
-static void *receive(void *arg) {
-    pause_rx = true;
-    assert(!apr_do_rx_callback(&apr, &packet)); return NULL;
-}
-static void *remove_service(void *arg) { apr_device_remove(&adev.dev); return NULL; }
+'''
+        route += function("drivers/soc/qcom/apr.c", "apr_remove_device") + r'''
 int main(void) {
-    struct apr_driver drv = { callback, remove_consumer };
-    struct device parent = { .data = &apr };
-    adev.dev.driver = &drv; adev.dev.parent = &parent; adev.svc.dev = &parent; adev.svc.pr = &apr;
-    apr.dev = &parent; apr.svcs_idr = &adev.svc;
-    pthread_mutex_init(&apr.svcs_lock, NULL);
-    pthread_rwlock_init(&apr.svcs_srcu.rw, NULL);
-    sem_init(&looked_up, 0, 0); sem_init(&resume_rx, 0, 0);
-    sem_init(&removed_from_idr, 0, 0); sem_init(&synchronizing, 0, 0);
-    struct apr_hdr *hdr = (void *)packet.buf;
-    hdr->hdr_field = 0x50; hdr->pkt_size = 20;
-    pthread_t rx, rm;
-    pthread_create(&rx, NULL, receive, NULL); sem_wait(&looked_up);
-    pthread_create(&rm, NULL, remove_service, NULL);
-    sem_wait(&removed_from_idr); sem_wait(&synchronizing);
-    assert(!atomic_load(&removed));
-    assert(apr_do_rx_callback(&apr, &packet) == -EINVAL);
-    sem_post(&resume_rx);
-    pthread_join(rx, NULL); pthread_join(rm, NULL);
-    assert(atomic_load(&removed) && callbacks == 1);
-    assert(apr_do_rx_callback(&apr, &packet) == -EINVAL);
-    adev.dev.driver = NULL; apr.svcs_idr = &adev.svc;
-    assert(!apr_remove_device(&adev.dev, NULL) && !apr.svcs_idr && unregistered == 1);
-    puts("APR: remove blocks behind in-flight callback; new callbacks excluded; unbound service withdrawn PASS");
+    struct packet_router apr={0}; struct device parent={.data=&apr};
+    struct apr_device adev={.dev={.parent=&parent},.svc={.id=1}};
+    apr.svcs_idr=&adev.svc;
+    int ret=apr_remove_device(&adev.dev,NULL);
+    fprintf(stderr,"unbound unregister: ret=%d unregistered=%u route_present=%d\n",
+            ret,unregistered,apr.svcs_idr!=NULL);
+    assert(!ret && !apr.svcs_idr && unregistered==1);
 }
-''', pthread=True)
-
+'''
+        run_c(route)
 
     def test_gpi_init_rollback(self):
         path = "drivers/dma/qcom/gpi.c"
