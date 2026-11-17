@@ -47,6 +47,10 @@ def run_c(name, source, negative=False, cflags=()):
         if (result.returncode == 0) == negative:
             raise AssertionError(f"{name}: unexpected result {result.returncode}\n"
                                  f"{result.stdout}{result.stderr}")
+        if negative:
+            print(f"negative returncode={result.returncode}\n{result.stdout}{result.stderr}", end="")
+        elif result.stdout:
+            print(result.stdout, end="")
         print(f"PASS {name}" + (" (negative control detected)" if negative else ""))
 
 
@@ -171,200 +175,76 @@ int main(void)
 
 
 def panel_recovery():
-    source = (ROOT / "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c").read_text()
-    names = ["ams667uu01_disable_supplies", "ams667uu01_power_on",
-             "ams667uu01_power_off", "ams667uu01_esd_active",
-             "ams667uu01_esd_recover", "ams667uu01_prepare",
-             "ams667uu01_enable", "ams667uu01_disable", "ams667uu01_unprepare",
-             "ams667uu01_monitor_stop", "ams667uu01_stop", "ams667uu01_bl_update"]
-    funcs = "\n".join(function(source, n) for n in names)
-    shim = COMMON + r'''
-#include <pthread.h>
-#include <stddef.h>
-typedef uint16_t u16;
-#define BIT(n) (1UL << (n))
-#define container_of(p, type, member) ((type *)((char *)(p) - offsetof(type, member)))
-#define AMS667UU01_ESD_MAX_RECOVERIES 3
-#define AMS667UU01_ESD_ARM_RETRY_DELAY 10
-#define AMS667UU01_NUM_SUPPLIES 2
-#define DRM_MODE_LINK_STATUS_BAD 1
-#define usleep_range(...) ((void)0)
-#define dev_err(...) ((void)0)
-#define dev_warn(...) ((void)0)
-struct work_struct { int dummy; };
-struct delayed_work { struct work_struct work; bool queued; };
-#define to_delayed_work(p) container_of(p, struct delayed_work, work)
-struct mutex { pthread_mutex_t mutex; };
-struct mipi_dsi_device { int dev; void *data; };
-struct drm_panel { void *ctx; };
-struct backlight_device { void *data; u16 brightness; };
-struct regulator_bulk_data { int *consumer; const char *supply; };
-struct drm_crtc_state { bool active; };
-struct drm_crtc { struct drm_crtc_state *state; };
-struct drm_connector_state { struct drm_crtc *crtc; int link_status; };
-struct drm_device { int unused; };
-struct drm_connector { struct drm_device *dev; struct drm_connector_state *state; };
-struct drm_modeset_acquire_ctx { int unused; };
-struct ams667uu01 {
-    struct drm_panel panel; struct mipi_dsi_device *dsi;
-    struct regulator_bulk_data *supplies; struct mutex lock;
-    bool powered, enabled, stopping, recovering, recovery_requested, monitoring, display_requested;
-    unsigned long supplies_enabled; int last_error; u16 brightness;
-    struct drm_connector *connector; void *esd_gpio; int esd_irq;
-    bool esd_armed; unsigned int esd_recoveries, esd_arm_retries;
-    struct delayed_work esd_recover_work, esd_arm_work;
-};
-static pthread_mutex_t event_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t event_cond = PTHREAD_COND_INITIALIZER;
-static pthread_mutex_t kms_lock = PTHREAD_MUTEX_INITIALIZER;
-static _Thread_local bool kms_held;
-static bool threaded, acquiring, allow_acquire, commit_paused, allow_commit;
-static bool commit_error, fail_latest;
-static int hardware_brightness, notifications, enable_error, disable_error;
-static int rail_refs[2], enable_calls, disable_calls;
-static void *system_dfl_wq;
-static void mutex_lock(struct mutex *m) { assert(!pthread_mutex_lock(&m->mutex)); }
-static void mutex_unlock(struct mutex *m) { assert(!pthread_mutex_unlock(&m->mutex)); }
-static int regulator_enable(int *ref)
-{ enable_calls++; if (enable_error >= 0 && ref == &rail_refs[enable_error]) return -EIO; (*ref)++; return 0; }
-static int regulator_disable(int *ref)
-{ disable_calls++; if (disable_error >= 0 && ref == &rail_refs[disable_error]) return -EIO; assert(*ref > 0); (*ref)--; return 0; }
-static void ams667uu01_hw_reset(struct ams667uu01 *ctx) { }
-static void ams667uu01_assert_reset(struct ams667uu01 *ctx) { }
-static int ams667uu01_write_brightness(struct ams667uu01 *ctx, u16 level)
-{ if (fail_latest) return -EIO; hardware_brightness = level; return 0; }
-static int ams667uu01_on(struct ams667uu01 *ctx, u16 level)
-{ return ams667uu01_write_brightness(ctx, level); }
-static int ams667uu01_off(struct ams667uu01 *ctx) { return 0; }
-static int gpiod_get_value_cansleep(void *gpio) { return 1; }
-static void ams667uu01_esd_disarm(struct ams667uu01 *ctx) { ctx->esd_armed = false; }
-static void ams667uu01_esd_schedule_arm(struct ams667uu01 *ctx)
-{ ctx->esd_arm_work.queued = true; }
-static void synchronize_irq(int irq) { }
-static void cancel_delayed_work_sync(struct delayed_work *w) { w->queued = false; }
-static bool mod_delayed_work(void *q, struct delayed_work *w, unsigned long delay)
-{ w->queued = true; return true; }
-static struct ams667uu01 *to_ams667uu01(struct drm_panel *p) { return p->ctx; }
-static void *bl_get_data(struct backlight_device *bl) { return bl->data; }
-static void *mipi_dsi_get_drvdata(struct mipi_dsi_device *dsi) { return dsi->data; }
-static u16 backlight_get_brightness(struct backlight_device *bl) { return bl->brightness; }
-static void drm_connector_get(struct drm_connector *c) { }
-static void drm_connector_put(struct drm_connector *c) { }
-static void drm_dev_get(struct drm_device *d) { }
-static void drm_dev_put(struct drm_device *d) { }
-static bool drm_dev_enter(struct drm_device *d, int *idx) { *idx = 1; return true; }
-static void drm_dev_exit(int idx) { }
-static void drm_modeset_acquire_init(struct drm_modeset_acquire_ctx *a, int flags) { }
-static int drm_modeset_lock_all_ctx(struct drm_device *d, struct drm_modeset_acquire_ctx *a)
-{
-    if (threaded) {
-        pthread_mutex_lock(&event_lock); acquiring = true;
-        pthread_cond_broadcast(&event_cond);
-        while (!allow_acquire) pthread_cond_wait(&event_cond, &event_lock);
-        pthread_mutex_unlock(&event_lock);
-    }
-    assert(!pthread_mutex_lock(&kms_lock)); kms_held = true; return 0;
-}
-static int drm_modeset_backoff(struct drm_modeset_acquire_ctx *a) { return -EIO; }
-static void drm_modeset_drop_locks(struct drm_modeset_acquire_ctx *a)
-{ if (kms_held) { kms_held = false; assert(!pthread_mutex_unlock(&kms_lock)); } }
-static void drm_modeset_acquire_fini(struct drm_modeset_acquire_ctx *a) { }
-static void drm_kms_helper_connector_hotplug_event(struct drm_connector *c) { notifications++; }
-static struct ams667uu01 *commit_ctx;
-static int ams667uu01_esd_commit(struct ams667uu01 *ctx, struct drm_connector *c, struct drm_modeset_acquire_ctx *a);
-'''
+    core = importlib.import_module("test-core-fixes")
+    common = core.COMMON.replace('struct mutex { bool held; };',
+                                'struct mutex { bool held; pthread_mutex_t native; };')
+    common = common.replace('assert(!m->held); m->held = true;',
+                            'assert(!pthread_mutex_lock(&m->native)); m->held = true;')
+    common = common.replace('assert(m->held); m->held = false;',
+                            'assert(m->held); m->held = false; assert(!pthread_mutex_unlock(&m->native));')
+    panel = core.PANEL.replace('static int init_error,',
+        'static int hardware_brightness; static bool pause_recovery = true;\n'
+        'static sem_t acquiring, resume;\nstatic int init_error,')
+    panel = panel.replace('on_calls++; return init_error;',
+                          'on_calls++; if (!init_error) hardware_brightness = b; return init_error;')
+    panel = panel.replace('return brightness_error;',
+                          'if (!brightness_error) { hardware_brightness = b; } return brightness_error;')
+    panel = panel.replace('assert(!current->lock.held); trylocks++;',
+        'if (pause_recovery) { pause_recovery=false; sem_post(&acquiring); sem_wait(&resume); } trylocks++;')
+    funcs = core.panel_functions() + core.panel_core()
     main = r'''
-/* Replace the DRM transaction boundary, retaining every real lifecycle callback. */
-static int ams667uu01_esd_commit(struct ams667uu01 *ctx, struct drm_connector *c, struct drm_modeset_acquire_ctx *a)
-{
-    assert(ctx == commit_ctx);
-    assert(kms_held && ctx->recovering);
-    ams667uu01_disable(&ctx->panel); ams667uu01_unprepare(&ctx->panel);
-    if (threaded) {
-        pthread_mutex_lock(&event_lock); commit_paused = true;
-        pthread_cond_broadcast(&event_cond);
-        while (!allow_commit) pthread_cond_wait(&event_cond, &event_lock);
-        pthread_mutex_unlock(&event_lock);
-    }
-    if (commit_error) return -EIO;
-    ams667uu01_prepare(&ctx->panel); ams667uu01_enable(&ctx->panel);
-    return 0; /* DRM panel callbacks communicate failure through last_error. */
+static void *recover(void *p) {
+    struct ams667uu01 *c=p; ams667uu01_esd_recover(&c->esd_recover_work.work); return NULL;
 }
-static void *recover_thread(void *data)
-{ struct ams667uu01 *ctx = data; ams667uu01_esd_recover(&ctx->esd_recover_work.work); return NULL; }
-int main(void)
-{
-    struct drm_device drm = {0}; struct drm_crtc_state crtc_state = { true };
-    struct drm_crtc crtc = { &crtc_state };
-    struct drm_connector_state conn_state = { &crtc, 0 };
-    struct drm_connector connector = { &drm, &conn_state };
-    struct mipi_dsi_device dsi = {0};
-    struct regulator_bulk_data supplies[] = { { &rail_refs[0], "io" }, { &rail_refs[1], "ci" } };
-    struct ams667uu01 ctx = {
-        .dsi = &dsi, .supplies = supplies, .powered = true, .enabled = true,
-        .brightness = 100, .supplies_enabled = 3, .connector = &connector,
-        .esd_gpio = (void *)1, .esd_armed = true, .monitoring = true, .display_requested = true,
-        .lock = { PTHREAD_MUTEX_INITIALIZER },
-    };
-    struct backlight_device bl = { &dsi, 200 }; pthread_t recover;
-    ctx.panel.ctx = &ctx; dsi.data = &ctx; commit_ctx = &ctx;
-    rail_refs[0] = rail_refs[1] = 1; enable_error = disable_error = -1;
-    hardware_brightness = 100; threaded = true;
-    assert(!pthread_create(&recover, NULL, recover_thread, &ctx));
-    pthread_mutex_lock(&event_lock);
-    while (!acquiring) pthread_cond_wait(&event_cond, &event_lock);
-    pthread_mutex_unlock(&event_lock);
-    /* An update while recovery awaits KMS locks must not wait on recovery. */
-    assert(!ams667uu01_bl_update(&bl) && hardware_brightness == 200);
-    pthread_mutex_lock(&event_lock); allow_acquire = true;
-    pthread_cond_broadcast(&event_cond);
-    while (!commit_paused) pthread_cond_wait(&event_cond, &event_lock);
-    pthread_mutex_unlock(&event_lock);
-    /* A request between power-off and prepare must be cached for the modeset. */
-    bl.brightness = 300; assert(ams667uu01_bl_update(&bl) == -EIO);
-    pthread_mutex_lock(&event_lock); allow_commit = true;
-    pthread_cond_broadcast(&event_cond); pthread_mutex_unlock(&event_lock);
-    assert(!pthread_join(recover, NULL)); threaded = false;
-    assert(hardware_brightness == 300 && ctx.powered && ctx.enabled);
-    assert(!ctx.recovering && !ctx.recovery_requested && !ctx.last_error);
-    assert(rail_refs[0] == 1 && rail_refs[1] == 1);
-    assert(ctx.esd_arm_work.queued);
-    /* A failed modeset has a finite budget and exposes link failure. */
-    commit_error = true; ctx.esd_recoveries = 0;
-    for (int i = 1; i <= 3; i++) {
-        ctx.esd_recover_work.queued = false;
-        ams667uu01_esd_recover(&ctx.esd_recover_work.work);
-        assert(ctx.esd_recoveries == (unsigned)i && ctx.last_error == -EIO);
-        assert(ctx.esd_recover_work.queued == (i < 3));
-    }
-    assert(!ctx.recovery_requested && conn_state.link_status == DRM_MODE_LINK_STATUS_BAD);
-    assert(notifications == 3 && !ctx.powered);
-    /* An outstanding regulator release is retried before acquiring any rail. */
-    rail_refs[0] = rail_refs[1] = 1; ctx.supplies_enabled = 3;
-    disable_error = 1; enable_calls = 0;
-    assert(ams667uu01_power_on(&ctx, 100) == -EIO && !enable_calls);
-    assert(ctx.supplies_enabled == 3 && rail_refs[0] == 1 && rail_refs[1] == 1);
-    disable_error = -1; enable_error = 1;
-    assert(ams667uu01_power_on(&ctx, 100) == -EIO);
-    assert(!ctx.supplies_enabled && !rail_refs[0] && !rail_refs[1]);
-    enable_error = -1; commit_error = false;
-    assert(!ams667uu01_prepare(&ctx.panel)); assert(!ams667uu01_enable(&ctx.panel));
-    ctx.esd_recover_work.queued = ctx.esd_arm_work.queued = true;
-    ams667uu01_stop(&ctx);
-    assert(ctx.stopping && !ctx.powered && !ctx.enabled && !ctx.connector);
-    assert(!ctx.esd_recover_work.queued && !ctx.esd_arm_work.queued);
-    assert(!ctx.supplies_enabled && !rail_refs[0] && !rail_refs[1]);
-    assert(ams667uu01_bl_update(&bl) == -ENODEV);
-    return 0;
+int main(void) {
+    struct regulator rails[2]={0}; struct gpio_desc reset={1};
+    struct regulator_bulk_data supplies[2]={{&rails[0],"io"},{&rails[1],"ci"}};
+    struct drm_device dev={0}; struct drm_connector_state state={0};
+    struct drm_connector connector={&state,&dev}; struct mipi_dsi_device dsi={0};
+    struct ams667uu01 c={.panel={.funcs=&panel_funcs},.dsi=&dsi,.supplies=supplies,
+        .reset_gpio=&reset,.connector=&connector,.esd_gpio=&c,.monitoring=true,.brightness=100};
+    struct backlight_device bl={&dsi,200}; current=&c; dsi.ctx=&c;
+    drm_panel_prepare(&c.panel); drm_panel_enable(&c.panel);
+    assert(hardware_brightness==100 && rails[0].refs==1 && rails[1].refs==1);
+    brightness_error=-EIO;
+    assert(ams667uu01_bl_update(&bl)==-EIO && hardware_brightness==100 && c.brightness==200);
+    brightness_error=0;
+    sem_init(&acquiring,0,0); sem_init(&resume,0,0); pthread_t worker;
+    assert(!pthread_create(&worker,NULL,recover,&c)); sem_wait(&acquiring);
+    // A fault has been latched. Cache the newest request while KMS is busy,
+    // report the I/O error, and apply it only on an explicit normal modeset.
+    assert(ams667uu01_bl_update(&bl)==-EIO && c.brightness==200 && hardware_brightness==100);
+    bl.brightness=300;
+    assert(ams667uu01_bl_update(&bl)==-EIO && c.brightness==300 && hardware_brightness==100);
+    sem_post(&resume); assert(!pthread_join(worker,NULL));
+    assert(notifications==1 && state.link_status==DRM_MODE_LINK_STATUS_BAD && !c.recovery_requested);
+    assert(c.powered && c.enabled && c.last_error==-EIO && on_calls==1);
+    drm_panel_disable(&c.panel); drm_panel_unprepare(&c.panel);
+    bl.brightness=400;
+    assert(ams667uu01_bl_update(&bl)==-EIO && c.brightness==400 && hardware_brightness==100);
+    drm_panel_prepare(&c.panel); drm_panel_enable(&c.panel);
+    assert(hardware_brightness==400 && !c.last_error && c.powered && c.enabled);
+    assert(rails[0].refs==1 && rails[1].refs==1 && on_calls==2);
+    c.esd_recover_work.queued=c.esd_arm_work.queued=true;
+    ams667uu01_stop(&c);
+    assert(c.stopping && !c.powered && !c.enabled && !c.connector);
+    assert(!c.esd_recover_work.queued && !c.esd_arm_work.queued);
+    assert(!c.supplies_enabled && !rails[0].refs && !rails[1].refs);
+    assert(ams667uu01_bl_update(&bl)==-ENODEV);
+    puts("real panel concurrent brightness cache, BAD notification, normal modeset restore, stop drain PASS");
 }
 '''
-    run_c("Panel KMS recovery serializes power and caches concurrent brightness; failures bound retries", shim + funcs + main)
-    mutant = funcs.replace("\tctx->brightness = brightness;", "")
-    run_c("Panel lost concurrent brightness request", shim + mutant + main, negative=True)
-    mutant = funcs.replace("ret = drm_modeset_lock_all_ctx(drm, &acquire_ctx);", "ret = ((void)drm, 0);")
-    run_c("Panel recovery without KMS serialization", shim + mutant + main, negative=True)
-    mutant = funcs.replace("\tctx->stopping = true;", "")
-    run_c("Panel teardown without blocking new requests", shim + mutant + main, negative=True)
+    prefix = importlib.import_module("test-rest-fixes").BOUNDED_PTHREAD + common + panel
+    run_c("Panel real recovery/brightness/lifecycle", prefix + funcs + main)
+    for label, old, new in (
+        ("Panel lost concurrent brightness", "ctx->brightness = brightness;", ""),
+        ("Panel teardown allows requests", "ctx->stopping = true;", ""),
+        ("Panel missing BAD notification", "drm_sysfs_connector_hotplug_event(connector);", "")):
+        mutant = funcs.replace(old, new)
+        assert mutant != funcs
+        run_c(label, prefix + mutant + main, negative=True)
+    run_c("Panel retained supply-failure and uncertain-unwind vectors",
+          prefix + core.panel_functions() + core.PANEL_TEST)
 
 
 def apr_receive_boundaries():
@@ -452,6 +332,15 @@ int main(void)
     struct apr_rx_buf *buf = calloc(1, sizeof(*buf) + 64);
     assert(buf);
     struct apr_hdr *hdr = (void *)buf->buf;
+    /* Exercise the actual ingress -> queued frame -> parser path as well. */
+    hdr->hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_CMD_RSP, APR_HDR_LEN(APR_HDR_SIZE + 8), APR_PKT_VER);
+    buf->len = hdr->pkt_size = APR_HDR_SIZE + 4;
+    assert(!apr_callback(&rpdev, hdr, buf->len, NULL, 0));
+    int rejected = apr_do_rx_callback(&apr, received);
+    printf("wire_len=%d hdr_size=%d dispatch=%d deliveries=%u\n", buf->len,
+           (int)APR_HDR_FIELD_SIZE_BYTES(hdr->hdr_field), rejected, deliveries);
+    assert(rejected == -EINVAL && !deliveries);
+    free(received); allocations = queued = 0;
     hdr->hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_CMD_RSP, APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
     hdr->token = 0x123; hdr->opcode = 0x456;
     buf->len = hdr->pkt_size = APR_HDR_SIZE;
@@ -1543,7 +1432,7 @@ int main(void)
     return original_shim, structs, callback, helper, vote, unvote
 
 
-def afe_remove_lifecycle():
+def afe_remove_fixture():
     source = (ROOT / 'sound/soc/qcom/qdsp6/q6afe.c').read_text()
     remove = function(source, 'q6afe_remove')
     callback = function(source, 'q6afe_callback')
@@ -1601,6 +1490,11 @@ struct apr_driver { int (*probe)(struct apr_device *); void (*remove)(struct apr
  int (*callback)(struct apr_device *,const struct apr_resp_pkt *);
  struct { const char *name; const void *of_match_table; } driver; };
 '''
+    return shim, remove, callback, table
+
+
+def afe_remove_lifecycle():
+    shim, remove, callback, table = afe_remove_fixture()
     main = r'''
 int main(void) {
  struct q6afe afe={0}; struct apr_device adev={.dev.data=&afe};
