@@ -568,13 +568,21 @@ static void of_register_apr_devices(struct device *dev, const char *svc_path)
 static int apr_remove_device(struct device *dev, void *svc_path)
 {
 	struct apr_device *adev = to_apr_device(dev);
+	struct packet_router *apr = dev_get_drvdata(dev->parent);
 
-	if (svc_path && adev->service_path) {
-		if (!strcmp(adev->service_path, (char *)svc_path))
-			device_unregister(&adev->dev);
-	} else {
-		device_unregister(&adev->dev);
-	}
+	if (svc_path && adev->service_path && strcmp(adev->service_path, svc_path))
+		return 0;
+
+	device_unregister(dev);
+
+	/*
+	 * The child iterator still holds a reference. Unbound devices do not
+	 * run apr_device_remove(), so their route can remain.
+	 */
+	spin_lock(&apr->svcs_lock);
+	if (idr_find(&apr->svcs_idr, adev->svc.id) == &adev->svc)
+		idr_remove(&apr->svcs_idr, adev->svc.id);
+	spin_unlock(&apr->svcs_lock);
 
 	return 0;
 }

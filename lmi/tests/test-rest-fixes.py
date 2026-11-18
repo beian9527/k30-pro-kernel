@@ -465,6 +465,9 @@ struct packet_router { int svcs_lock; struct pkt_router_svc *svcs_idr; };
 #define spin_lock(l) ((void)(l))
 #define spin_unlock(l) ((void)(l))
 static unsigned unregistered;
+static struct pkt_router_svc *idr_find(struct pkt_router_svc **idr, int id) {
+    return *idr && (*idr)->id == id ? *idr : NULL;
+}
 static void idr_remove(struct pkt_router_svc **idr,int id) { *idr=NULL; }
 static void device_unregister(struct device *dev);
 '''
