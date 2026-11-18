@@ -868,6 +868,101 @@ printf 'pause -> %s -> shutdown requests=%s (stub)\n' "$bat_status" "$shutdown_c
 
 
 class EntryBackendTests(unittest.TestCase):
+    def test_rtc_work_releases_wakeup_source_on_read_error(self):
+        harness = importlib.import_module('test-rest-fixes')
+        source = 'drivers/rtc/interface.c'
+        functions = '\n'.join(harness.function(source, name, static=False) for name in (
+            'rtc_set_time', 'rtc_update_irq', 'rtc_timer_do_work'))
+        harness.run_c(r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#define container_of(ptr,type,member) ((type *)((char *)(ptr)-offsetof(type,member)))
+#define IS_ERR_OR_NULL(ptr) (!(ptr))
+#define trace_rtc_set_time(...) ((void)0)
+#define trace_rtc_timer_dequeue(...) ((void)0)
+#define trace_rtc_timer_enqueue(...) ((void)0)
+#define trace_rtc_timer_fired(...) ((void)0)
+#define dev_err(...) ((void)0)
+typedef long ktime_t;
+struct rtc_time { ktime_t secs; };
+struct rtc_wkalrm { struct rtc_time time; bool enabled; };
+struct timerqueue_node { ktime_t expires; };
+struct rtc_device;
+struct rtc_timer {
+ struct timerqueue_node node;
+ bool enabled;
+ void (*func)(struct rtc_device *);
+ struct rtc_device *rtc;
+ ktime_t period;
+};
+struct device { struct device *parent; bool awake; };
+struct work_struct { bool pending; };
+struct rtc_class_ops { int (*set_time)(struct device *,struct rtc_time *); };
+struct rtc_device {
+ struct device dev;
+ bool ops_lock;
+ struct work_struct irqwork;
+ struct rtc_timer uie_rtctimer;
+ const struct rtc_class_ops *ops;
+ struct timerqueue_node *timerqueue;
+};
+static bool fail_read=true;
+static int fired, relaxed;
+static void mutex_lock(bool *lock) { assert(!*lock); *lock=true; }
+static int mutex_lock_interruptible(bool *lock) { mutex_lock(lock); return 0; }
+static void mutex_unlock(bool *lock) { assert(*lock); *lock=false; }
+static void pm_stay_awake(struct device *dev) { dev->awake=true; }
+static void pm_relax(struct device *dev) { assert(dev->awake); dev->awake=false; relaxed++; }
+static void schedule_work(struct work_struct *work) { work->pending=true; }
+static int rtc_valid_tm(struct rtc_time *tm) { return 0; }
+static int rtc_valid_range(struct rtc_device *rtc,struct rtc_time *tm) { return 0; }
+static void rtc_subtract_offset(struct rtc_device *rtc,struct rtc_time *tm) { }
+static int rtc_update_irq_enable(struct rtc_device *rtc,unsigned int enabled) { assert(false); return -EINVAL; }
+static int set_time(struct device *dev,struct rtc_time *tm) { return -EIO; }
+static int __rtc_read_time(struct rtc_device *rtc,struct rtc_time *tm)
+{ assert(rtc->ops_lock); tm->secs=100; return fail_read ? -ENODATA : 0; }
+static ktime_t rtc_tm_to_ktime(struct rtc_time tm) { return tm.secs; }
+static struct rtc_time rtc_ktime_to_tm(ktime_t t) { return (struct rtc_time){t}; }
+static ktime_t ktime_to_ns(ktime_t t) { return t; }
+static ktime_t ktime_add(ktime_t a,ktime_t b) { return a+b; }
+static struct timerqueue_node *timerqueue_getnext(struct timerqueue_node **queue) { return *queue; }
+static void timerqueue_add(struct timerqueue_node **queue,struct timerqueue_node *node) { *queue=node; }
+static void timerqueue_del(struct timerqueue_node **queue,struct timerqueue_node *node)
+{ assert(*queue==node); *queue=NULL; }
+static int __rtc_set_alarm(struct rtc_device *rtc,struct rtc_wkalrm *alarm) { assert(false); return -EINVAL; }
+static void rtc_alarm_disable(struct rtc_device *rtc) { assert(rtc->ops_lock); }
+static void timer_fired(struct rtc_device *rtc) { assert(rtc->ops_lock); fired++; }
+''' + functions + r'''
+static void run_pending_work(struct rtc_device *rtc)
+{
+ assert(rtc->dev.parent->awake && rtc->irqwork.pending);
+ rtc->irqwork.pending=false;
+ rtc_timer_do_work(&rtc->irqwork);
+ assert(!rtc->dev.parent->awake && !rtc->ops_lock);
+}
+int main(void)
+{
+ const struct rtc_class_ops ops={.set_time=set_time};
+ struct device parent={0};
+ struct rtc_device rtc={.dev={.parent=&parent},.ops=&ops};
+ struct rtc_timer timer={.node={50},.enabled=true,.func=timer_fired,.rtc=&rtc};
+ struct rtc_time time={100};
+ rtc.timerqueue=&timer.node;
+ assert(rtc_set_time(&rtc,&time)==-EIO);
+ run_pending_work(&rtc);
+ assert(relaxed==1 && !fired && timer.enabled && rtc.timerqueue==&timer.node);
+ rtc_update_irq(&rtc,1,0);
+ run_pending_work(&rtc);
+ assert(relaxed==2 && !fired && timer.enabled && rtc.timerqueue==&timer.node);
+ fail_read=false;
+ rtc_update_irq(&rtc,1,0);
+ run_pending_work(&rtc);
+ assert(relaxed==3 && fired==1 && !timer.enabled && !rtc.timerqueue);
+}
+''')
+
     def test_fg_probe_samples_and_notifications(self):
         source = (ROOT / "drivers/power/supply/qcom_fg.c").read_text()
         defines = '\n'.join(line for line in source.splitlines() if line.startswith('#define ')) + '\n'
