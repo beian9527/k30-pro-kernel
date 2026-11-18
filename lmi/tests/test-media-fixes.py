@@ -2660,6 +2660,193 @@ int main(void)
     run_c("TFA9874 retries failed parameter writes through the bus", shim + regs + funcs + main)
 
 
+def asm_adm_reply_bounds():
+    qdsp = ROOT / "sound/soc/qcom/qdsp6"
+    asm = (qdsp / "q6asm.c").read_text()
+    adm = (qdsp / "q6adm.c").read_text()
+    headers = (qdsp / "q6asm.h").read_text()
+    defs = "\n".join(re.findall(r"^#define (?:ASM_\w+|ADM_\w+|INVALID_COPP_ID)\s+[^\n]+",
+                                asm + headers + adm, re.M))
+    structs = "\n".join(re.findall(
+        r"^struct (?:asm_data_cmd_\w+_done|audio_buffer|audio_port_data) \{.*?^\};",
+        asm, re.M | re.S))
+    funcs = function(asm, "q6asm_stream_callback") + function(asm, "q6asm_srvc_callback")
+    funcs += function(adm, "q6adm_callback")
+    shim = COMMON + r'''
+#define GENMASK(h, l) (((1U << ((h) + 1)) - 1) & ~((1U << (l)) - 1))
+#define APR_BASIC_RSP_RESULT 0x110e8
+#define ADSP_EBADPARAM 2
+#define SNDRV_PCM_STREAM_PLAYBACK 0
+#define SNDRV_PCM_STREAM_CAPTURE 1
+#define AFE_MAX_PORTS 128
+#define MAX_COPPS_PER_PORT 8
+#define __packed __attribute__((packed))
+#define guard(x) (void)
+#define dev_err(...) ((void)0)
+static void dev_dbg(void *dev, const char *fmt, ...) { }
+typedef uint32_t u32;
+typedef uint16_t u16;
+typedef uint64_t phys_addr_t;
+typedef int atomic_t;
+#define atomic_set(p, value) (*(p) = (value))
+#define upper_32_bits(x) ((u32)((x) >> 32))
+#define lower_32_bits(x) ((u32)(x))
+struct apr_hdr { u32 opcode, token; u16 dest_port; };
+struct apr_resp_pkt { struct apr_hdr hdr; void *payload; int payload_size; };
+struct aprv2_ibasic_rsp_result_t { u32 opcode, status; };
+struct device { struct device *parent; void *data; };
+struct apr_device { struct device dev; };
+#define dev_get_drvdata(dev) ((dev)->data)
+#define wake_up(wait) (++*(wait))
+#define kref_put(ref, release) (--*(ref))
+'''
+    state = r'''
+struct q6asm;
+struct audio_client {
+    struct audio_port_data port[2];
+    int refcount, cmd_wait, lock, io_mode;
+    struct device *dev;
+    struct aprv2_ibasic_rsp_result_t result;
+    void (*cb)(u32, u32, void *, void *);
+    void *priv;
+};
+struct q6asm { struct audio_client *client; int mem_wait; };
+static struct audio_client *q6asm_get_audio_client(struct q6asm *a, int session)
+{
+    if (session != 1) return NULL;
+    a->client->refcount++;
+    return a->client;
+}
+struct q6copp { int afe_port, copp_idx, id, wait, refcount; struct aprv2_ibasic_rsp_result_t result; };
+struct q6adm { struct q6copp *copps_list; int matrix_map_wait; struct aprv2_ibasic_rsp_result_t result; };
+#define list_for_each_entry(c, head, field) for ((c) = *(head); (c); (c) = NULL)
+static struct q6copp *q6adm_find_copp(struct q6adm *a, int port, int index)
+{
+    if (port != a->copps_list->afe_port || index != a->copps_list->copp_idx)
+        return NULL;
+    a->copps_list->refcount++;
+    return a->copps_list;
+}
+static int events;
+static u32 event;
+static void notify(u32 opcode, u32 token, void *payload, void *priv)
+{
+    events++;
+    event = opcode;
+}
+'''
+    main = r'''
+int main(void)
+{
+    struct audio_buffer ring[2] = { { .phys = 0x100000010 }, { .phys = 0x100000020 } };
+    struct audio_client client = { .io_mode = ASM_SYNC_IO_MODE, .cb = notify };
+    struct q6asm asm_driver = { .client = &client };
+    struct apr_device asm_dev = { .dev.data = &asm_driver };
+    struct device asm_child = { .parent = &asm_dev.dev };
+    struct q6copp copp = { .afe_port = 1, .copp_idx = 2 };
+    struct q6adm adm_driver = { .copps_list = &copp };
+    struct apr_device adm_dev = { .dev.data = &adm_driver };
+    u32 basic[] = { ASM_SESSION_CMD_RUN_V2, 0 };
+    u32 write[] = { 0x10, 1, 0x1234, 0 };
+    u32 read[] = { 0, 0x10, 1, 0x1234, 0, 0, 0, 0, 0, 0 };
+    u32 handle = 0x1234;
+    u32 open[] = { 0, 0x12 };
+    struct apr_resp_pkt pkt = { .hdr.dest_port = 0x101 };
+
+    client.dev = &asm_child;
+    client.port[0].buf = client.port[1].buf = ring;
+    client.port[0].num_periods = client.port[1].num_periods = 1;
+
+    pkt.hdr.opcode = ASM_DATA_EVENT_RENDERED_EOS;
+    assert(!q6asm_srvc_callback(&asm_dev, &pkt));
+    assert(events == 1 && event == ASM_CLIENT_EVENT_CMD_EOS_DONE);
+    pkt.hdr.opcode = APR_BASIC_RSP_RESULT;
+    pkt.payload = basic;
+    pkt.payload_size = sizeof(basic) - 1;
+    if (q6asm_srvc_callback(&asm_dev, &pkt) != -EPROTO || events != 1 || client.cmd_wait)
+        return 1;
+    pkt.payload = NULL;
+    pkt.payload_size = 0;
+    assert(q6asm_srvc_callback(&asm_dev, &pkt) == -EPROTO);
+    pkt.payload = basic;
+    pkt.payload_size = sizeof(basic);
+    assert(!q6asm_srvc_callback(&asm_dev, &pkt));
+    assert(events == 2 && client.cmd_wait == 1);
+
+    pkt.hdr.opcode = ASM_DATA_EVENT_WRITE_DONE_V2;
+    pkt.hdr.token = 3U << 16;
+    pkt.payload = write;
+    pkt.payload_size = 7;
+    assert(q6asm_srvc_callback(&asm_dev, &pkt) == -EPROTO);
+    pkt.payload_size = sizeof(write);
+    pkt.hdr.token++;
+    assert(q6asm_srvc_callback(&asm_dev, &pkt) == -EINVAL);
+    assert(events == 2 && client.port[0].hw_ptr == 0);
+    pkt.hdr.token--;
+    assert(!q6asm_srvc_callback(&asm_dev, &pkt));
+    assert(events == 3 && client.port[0].hw_ptr == 1);
+
+    pkt.hdr.opcode = ASM_DATA_EVENT_READ_DONE_V2;
+    pkt.hdr.token = 0;
+    pkt.payload = read;
+    pkt.payload_size = 11;
+    assert(q6asm_srvc_callback(&asm_dev, &pkt) == -EPROTO);
+    pkt.payload_size = sizeof(read);
+    pkt.hdr.token = 1;
+    assert(q6asm_srvc_callback(&asm_dev, &pkt) == -EINVAL);
+    pkt.hdr.token = 0;
+    read[1] = 0x20;
+    assert(q6asm_srvc_callback(&asm_dev, &pkt) == -EINVAL);
+    assert(events == 3 && client.port[1].hw_ptr == 0);
+    read[1] = 0x10;
+    assert(!q6asm_srvc_callback(&asm_dev, &pkt));
+    assert(events == 4 && client.port[1].hw_ptr == 1);
+
+    pkt.hdr.opcode = ASM_CMDRSP_SHARED_MEM_MAP_REGIONS;
+    pkt.hdr.dest_port = 0;
+    pkt.hdr.token = 0x102;
+    pkt.payload = &handle;
+    pkt.payload_size = sizeof(handle);
+    assert(q6asm_srvc_callback(&asm_dev, &pkt) == -EINVAL);
+    pkt.hdr.token = 0x101;
+    pkt.payload_size--;
+    assert(q6asm_srvc_callback(&asm_dev, &pkt) == -EPROTO);
+    assert(asm_driver.mem_wait == 0 && client.port[1].mem_map_handle == 0);
+    pkt.payload_size++;
+    assert(!q6asm_srvc_callback(&asm_dev, &pkt));
+    assert(asm_driver.mem_wait == 1 && client.port[1].mem_map_handle == handle);
+    pkt.hdr.opcode = ASM_CMD_SHARED_MEM_UNMAP_REGIONS;
+    pkt.payload = NULL;
+    pkt.payload_size = 0;
+    assert(!q6asm_srvc_callback(&asm_dev, &pkt));
+    assert(asm_driver.mem_wait == 2 && !client.port[1].mem_map_handle && !client.refcount);
+
+    pkt.hdr.opcode = ADM_CMDRSP_DEVICE_OPEN_V5;
+    pkt.hdr.token = (1U << 16) | 2;
+    pkt.payload = open;
+    pkt.payload_size = sizeof(open) - 1;
+    assert(q6adm_callback(&adm_dev, &pkt) == -EPROTO);
+    pkt.payload_size++;
+    pkt.hdr.token |= 1U << 8;
+    assert(!q6adm_callback(&adm_dev, &pkt) && !copp.wait);
+    pkt.hdr.token ^= 1U << 8;
+    assert(!q6adm_callback(&adm_dev, &pkt) && copp.wait == 1 && copp.id == 0x12);
+    pkt.hdr.opcode = APR_BASIC_RSP_RESULT;
+    pkt.hdr.token = 0;
+    basic[0] = ADM_CMD_MATRIX_MAP_ROUTINGS_V5;
+    pkt.payload = basic;
+    pkt.payload_size = sizeof(basic) - 1;
+    assert(q6adm_callback(&adm_dev, &pkt) == -EPROTO && !adm_driver.matrix_map_wait);
+    pkt.payload_size++;
+    assert(!q6adm_callback(&adm_dev, &pkt) && adm_driver.matrix_map_wait == 1);
+    return 0;
+}
+'''
+    run_c("ASM and ADM validate replies before state updates and preserve EOS",
+          shim + defs + "\n" + structs + state + funcs + main,
+          cflags=("-fsanitize=address,undefined", "-fno-pie", "-no-pie"))
+
+
 def core_service_checks():
     core_version_diagnostics(afe_service_readiness())
 
@@ -2674,7 +2861,7 @@ if __name__ == "__main__":
               afe_mi2s_startup_errors, apr_receive_boundaries, core_service_checks,
               afe_protocol_checks, afe_port_lifetime, afe_remove_lifecycle,
               va_clock_lifecycle, va_teardown_order, tfa_cache_contract,
-              tfa_teardown_order, tfa_params_retry)
+              tfa_teardown_order, tfa_params_retry, asm_adm_reply_bounds)
     suite = unittest.TestSuite(unittest.FunctionTestCase(check, description=check.__name__)
                                for check in checks)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
