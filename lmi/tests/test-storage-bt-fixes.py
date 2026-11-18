@@ -60,6 +60,12 @@ class DriverFaults(unittest.TestCase):
             function(core, "ufshcd_get_vreg"),
         ], UFS_SUPPLY_TEST)
 
+    def test_d10_ice_resume(self):
+        ice = read_source("drivers/soc/qcom/ice.c")
+        self.run_fixture(ICE_RESUME_STUBS, [
+            function(ice, "qcom_ice_suspend"), function(ice, "qcom_ice_resume"),
+        ], ICE_RESUME_TEST)
+
 
 UFS_SUPPLY_STUBS = r'''
 #include <assert.h>
@@ -171,6 +177,92 @@ int main(void)
     dev.provider = &provider;
     assert(ufshcd_get_vreg(&dev, vreg) == 0);
     assert(vreg->reg == &provider && gets == 2);
+    return 0;
+}
+'''
+
+
+ICE_RESUME_STUBS = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <string.h>
+
+struct clk { int count, error; char id; };
+struct qcom_ice {
+    void *dev;
+    struct clk *core_clk, *iface_clk;
+    bool hwkm_init_complete;
+};
+static int bist_error, bist_checks, hwkm_inits, disabled_count;
+static char disabled[8];
+
+static int clk_prepare_enable(struct clk *clk)
+{
+    if (clk->error)
+        return clk->error;
+    clk->count++;
+    return 0;
+}
+
+static void clk_disable_unprepare(struct clk *clk)
+{
+    assert(clk->count > 0);
+    clk->count--;
+    disabled[disabled_count++] = clk->id;
+}
+
+static void qcom_ice_hwkm_init(struct qcom_ice *ice)
+{
+    assert(ice->core_clk->count == 1 && ice->iface_clk->count == 1);
+    assert(!ice->hwkm_init_complete);
+    ice->hwkm_init_complete = true;
+    hwkm_inits++;
+}
+
+static int qcom_ice_wait_bist_status(struct qcom_ice *ice)
+{
+    assert(ice->hwkm_init_complete);
+    assert(ice->core_clk->count == 1 && ice->iface_clk->count == 1);
+    bist_checks++;
+    return bist_error;
+}
+
+static void dev_err(void *dev, const char *fmt, ...)
+{
+}
+'''
+
+ICE_RESUME_TEST = r'''
+int main(void)
+{
+    struct clk core = { .id = 'c', .error = -EIO };
+    struct clk iface = { .id = 'i' };
+    struct qcom_ice ice = { .core_clk = &core, .iface_clk = &iface };
+
+    assert(qcom_ice_resume(&ice) == -EIO);
+    assert(!core.count && !iface.count && !hwkm_inits && !disabled_count);
+
+    core.error = 0;
+    iface.error = -EIO;
+    assert(qcom_ice_resume(&ice) == -EIO);
+    assert(!core.count && !iface.count && !hwkm_inits);
+    assert(disabled_count == 1 && disabled[0] == 'c');
+
+    iface.error = 0;
+    bist_error = -ETIMEDOUT;
+    for (int i = 0; i < 2; i++) {
+        assert(qcom_ice_resume(&ice) == -ETIMEDOUT);
+        assert(!core.count && !iface.count && !ice.hwkm_init_complete);
+    }
+    assert(disabled_count == 5 && !memcmp(disabled, "cicic", 5));
+    assert(bist_checks == 2 && hwkm_inits == 2);
+
+    bist_error = 0;
+    assert(qcom_ice_resume(&ice) == 0);
+    assert(core.count == 1 && iface.count == 1 && ice.hwkm_init_complete);
+    assert(qcom_ice_suspend(&ice) == 0);
+    assert(!core.count && !iface.count && !ice.hwkm_init_complete);
     return 0;
 }
 '''
