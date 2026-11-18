@@ -78,6 +78,12 @@ class DriverFaults(unittest.TestCase):
             function(core, "ufshcd_hba_enable"),
         ], UFS_HCE_TEST)
 
+    def test_d11_qca_power_off(self):
+        qca = read_source("drivers/bluetooth/hci_qca.c")
+        self.run_fixture(QCA_POWER_STUBS, [
+            function(qca, "qca_power_off"), function(qca, "qca_hci_shutdown"),
+        ], QCA_POWER_TEST)
+
 
 UFS_SUPPLY_STUBS = r'''
 #include <assert.h>
@@ -395,6 +401,109 @@ int main(void)
     bist_error = 0;
     assert(ufshcd_hba_enable(&h) == 0);
     assert(resets == 3 && h.irq && bist_calls == 5 && stops == 3);
+    return 0;
+}
+'''
+
+
+QCA_POWER_STUBS = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <stddef.h>
+#include <stdio.h>
+
+enum { QCA_IBS_DISABLED, QCA_BT_OFF, QCA_POWER_OFF_FAILED };
+enum { HCI_UART_PROTO_READY };
+enum { QCA_MEMDUMP_IDLE };
+enum qca_btsoc_type {
+    QCA_ROME, QCA_QCA6390, QCA_WCN3988, QCA_WCN3990, QCA_WCN3991,
+    QCA_WCN3998, QCA_WCN6750, QCA_WCN6855,
+};
+struct hci_uart;
+struct hci_dev {
+    struct hci_uart *hu;
+    void *hw_error, *reset;
+};
+struct qca_data {
+    unsigned long flags;
+    int hci_ibs_lock, wake_retrans_timer, tx_idle_timer, memdump_state;
+    bool rx_enabled;
+};
+struct pwrseq_desc { bool powered_on, bt_enable, wlan_vote, rails; int error; };
+struct qca_power { struct pwrseq_desc *pwrseq; };
+struct qca_serdev { struct qca_power *bt_power; void *bt_en, *sw_ctrl; };
+struct hci_uart {
+    struct qca_data *priv;
+    struct hci_dev *hdev;
+    struct qca_serdev *serdev;
+    unsigned long flags;
+};
+static int disable_calls, flushes, shutdowns, diagnostics;
+
+static int pwrseq_disable(struct pwrseq_desc *desc)
+{
+    if (!desc->powered_on)
+        return 0;
+    disable_calls++;
+    if (desc->error && !desc->wlan_vote)
+        return desc->error;
+    desc->powered_on = false;
+    desc->bt_enable = false;
+    desc->rails = desc->wlan_vote;
+    return 0;
+}
+
+#define bt_dev_err(...) (diagnostics++)
+#define BT_DBG(...) do { if (0) printf(__VA_ARGS__); } while (0)
+#define spin_lock_irqsave(lock, flags) ((flags) = 0)
+#define spin_unlock_irqrestore(lock, flags) ((void)(flags))
+#define timer_delete_sync(timer) ((void)(timer))
+#define msleep(ms) ((void)(ms))
+#define usleep_range(min, max) do {} while (0)
+
+static void set_bit(int n, unsigned long *v) { *v |= 1UL << n; }
+static void clear_bit(int n, unsigned long *v) { *v &= ~(1UL << n); }
+static bool test_bit(int n, unsigned long *v) { return *v & (1UL << n); }
+static struct hci_uart *hci_get_drvdata(struct hci_dev *hdev) { return hdev->hu; }
+static struct qca_serdev *serdev_device_get_drvdata(struct qca_serdev *s) { return s; }
+static enum qca_btsoc_type qca_soc_type(struct hci_uart *hu) { return QCA_QCA6390; }
+static void qca_set_rx(struct hci_uart *hu, bool enable) { hu->priv->rx_enabled = enable; }
+static void qca_flush(struct hci_uart *hu) { flushes++; }
+static void host_set_baudrate(struct hci_uart *hu, unsigned int speed) {}
+static void qca_send_power_pulse(struct hci_uart *hu, bool on) {}
+static void qca_regulator_disable(struct qca_serdev *qcadev) {}
+static void gpiod_set_value_cansleep(void *gpio, int value) {}
+static bool gpiod_get_value_cansleep(void *gpio) { return false; }
+static void qca_send_pre_shutdown_cmd(struct hci_dev *hdev) { shutdowns++; }
+'''
+
+QCA_POWER_TEST = r'''
+int main(void)
+{
+    struct pwrseq_desc desc = {
+        .powered_on = true, .bt_enable = true, .rails = true, .error = -EIO,
+    };
+    struct qca_power power = { .pwrseq = &desc };
+    struct qca_serdev serdev = { .bt_power = &power };
+    struct qca_data qca = { .rx_enabled = true };
+    struct hci_dev hdev;
+    struct hci_uart hu = { .priv = &qca, .hdev = &hdev, .serdev = &serdev };
+    hdev.hu = &hu;
+
+    assert(qca_hci_shutdown(&hdev) == -EIO);
+    assert(desc.powered_on && desc.bt_enable && desc.rails);
+    assert(!test_bit(QCA_BT_OFF, &qca.flags));
+    assert(test_bit(QCA_POWER_OFF_FAILED, &qca.flags));
+    assert(!qca.rx_enabled && test_bit(QCA_IBS_DISABLED, &qca.flags));
+    assert(disable_calls == 1 && diagnostics == 1 && flushes == 1 && shutdowns == 1);
+
+    desc.wlan_vote = true;
+    assert(qca_hci_shutdown(&hdev) == 0);
+    assert(test_bit(QCA_BT_OFF, &qca.flags));
+    assert(!test_bit(QCA_POWER_OFF_FAILED, &qca.flags));
+    assert(!desc.powered_on && !desc.bt_enable && desc.rails);
+    assert(disable_calls == 2 && diagnostics == 1 && shutdowns == 1);
     return 0;
 }
 '''

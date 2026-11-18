@@ -80,6 +80,7 @@ enum qca_flags {
 	QCA_HW_ERROR_EVENT,
 	QCA_SSR_TRIGGERED,
 	QCA_BT_OFF,
+	QCA_POWER_OFF_FAILED,
 	QCA_ROM_FW,
 	QCA_DEBUGFS_CREATED,
 };
@@ -240,7 +241,7 @@ struct qca_serdev {
 
 static int qca_regulator_enable(struct qca_serdev *qcadev);
 static void qca_regulator_disable(struct qca_serdev *qcadev);
-static void qca_power_off(struct hci_uart *hu);
+static int qca_power_off(struct hci_uart *hu);
 static void qca_controller_memdump(struct work_struct *work);
 static void qca_dmp_hdr(struct hci_dev *hdev, struct sk_buff *skb);
 
@@ -2018,6 +2019,7 @@ static int qca_setup(struct hci_uart *hu)
 	const char *firmware_name = qca_get_firmware_name(hu);
 	const char *rampatch_name = qca_get_rampatch_name(hu);
 	int ret;
+	int power_err;
 	struct qca_btsoc_version ver;
 	struct qca_serdev *qcadev = NULL;
 	const char *soc_name;
@@ -2028,6 +2030,12 @@ static int qca_setup(struct hci_uart *hu)
 	ret = qca_check_speeds(hu);
 	if (ret)
 		return ret;
+
+	if (test_bit(QCA_POWER_OFF_FAILED, &qca->flags)) {
+		ret = qca_power_off(hu);
+		if (ret)
+			return ret;
+	}
 
 	clear_bit(QCA_ROM_FW, &qca->flags);
 	/* Patch downloading has to be done without IBS mode */
@@ -2166,7 +2174,9 @@ retry:
 
 out:
 	if (ret) {
-		qca_power_off(hu);
+		power_err = qca_power_off(hu);
+		if (power_err)
+			return power_err;
 
 		if (retries < MAX_INIT_RETRIES) {
 			bt_dev_warn(hdev, "Retry BT power ON:%d", retries);
@@ -2330,7 +2340,7 @@ static const struct qca_device_data qca_soc_data_wcn7850 __maybe_unused = {
 			QCA_CAP_HFP_HW_OFFLOAD,
 };
 
-static void qca_power_off(struct hci_uart *hu)
+static int qca_power_off(struct hci_uart *hu)
 {
 	struct qca_serdev *qcadev;
 	struct qca_data *qca = hu->priv;
@@ -2338,12 +2348,13 @@ static void qca_power_off(struct hci_uart *hu)
 	enum qca_btsoc_type soc_type = qca_soc_type(hu);
 	bool sw_ctrl_state;
 	struct qca_power *power;
+	int ret;
 
 	qca_set_rx(hu, false);
 
-	/* From this point we go into power off state. But serial port may
-	 * still be open, stop queueing the IBS data and flush all the buffered
-	 * data in skb's.
+	/*
+	 * Stop queueing IBS data and flush protocol queues while the serial
+	 * port may still be open.
 	 */
 	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
 	set_bit(QCA_IBS_DISABLED, &qca->flags);
@@ -2354,7 +2365,7 @@ static void qca_power_off(struct hci_uart *hu)
 	 * and don't need additional action in driver for power down
 	 */
 	if (!hu->serdev)
-		return;
+		return 0;
 
 	qcadev = serdev_device_get_drvdata(hu->serdev);
 	power = qcadev->bt_power;
@@ -2378,10 +2389,15 @@ static void qca_power_off(struct hci_uart *hu)
 	}
 
 	if (power && power->pwrseq) {
-		pwrseq_disable(power->pwrseq);
-		set_bit(QCA_BT_OFF, &qca->flags);
-		return;
-        }
+		ret = pwrseq_disable(power->pwrseq);
+		if (ret) {
+			set_bit(QCA_POWER_OFF_FAILED, &qca->flags);
+			bt_dev_err(hu->hdev, "Failed to disable Bluetooth power target: %d",
+				   ret);
+			return ret;
+		}
+		goto powered_off;
+	}
 
 	switch (soc_type) {
 	case QCA_WCN3988:
@@ -2406,7 +2422,10 @@ static void qca_power_off(struct hci_uart *hu)
 		gpiod_set_value_cansleep(qcadev->bt_en, 0);
 	}
 
+powered_off:
+	clear_bit(QCA_POWER_OFF_FAILED, &qca->flags);
 	set_bit(QCA_BT_OFF, &qca->flags);
+	return 0;
 }
 
 static int qca_hci_shutdown(struct hci_dev *hdev)
@@ -2422,14 +2441,13 @@ static int qca_hci_shutdown(struct hci_dev *hdev)
 	timer_delete_sync(&qca->tx_idle_timer);
 
 	/* Stop sending shutdown command if soc crashes. */
-	if (soc_type != QCA_ROME
-		&& qca->memdump_state == QCA_MEMDUMP_IDLE) {
+	if (soc_type != QCA_ROME && qca->memdump_state == QCA_MEMDUMP_IDLE &&
+	    !test_bit(QCA_POWER_OFF_FAILED, &qca->flags)) {
 		qca_send_pre_shutdown_cmd(hdev);
 		usleep_range(8000, 10000);
 	}
 
-	qca_power_off(hu);
-	return 0;
+	return qca_power_off(hu);
 }
 
 static int qca_regulator_enable(struct qca_serdev *qcadev)
