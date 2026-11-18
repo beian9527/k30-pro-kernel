@@ -89,6 +89,9 @@ static void dev_info(void *dev, const char *fmt, ...)
 }
 static int dev_err_probe(void *dev, int rc, const char *fmt, ...) { return rc; }
 #define dev_err_ratelimited dev_err
+static void (*usb_input_release)(void *);
+static int __attribute__((unused)) devm_add_action_or_reset(void *dev, void (*action)(void *), void *data)
+{ assert(!usb_input_release); usb_input_release=action; return 0; }
 struct device { bool board, supplier; u32 board_ua; int property_error; };
 struct mutex { bool held; };
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
@@ -442,6 +445,36 @@ static void recovery_cases(void)
     source_error = -EIO; work(); smb_external_power_changed(&psy);
     assert(queued == 0 && chip.status_change_work.disabled);
 }
+static void usb_input_lifetime_cases(void)
+{
+    const int fail_at[] = { USBIN_CMD_IL, SMB5_TYPE_C_EXIT_STATE_CFG, -1 };
+
+    for (size_t i = 0; i < ARRAY_SIZE(fail_at); i++) {
+        reset(&pm8150b_variant);
+        usb_input_release = NULL;
+        map.write_fault = fail_at[i];
+        map.write_fault_nth = 1;
+        int rc = probe_init_usb_input(&chip, chip.variant);
+        if (fail_at[i] < 0) {
+            assert(rc == 0 && (map.regs[USBIN_CMD_IL] & USBIN_SUSPEND_BIT));
+            work();
+            assert(limit() == 1500000 && map.regs[CMD_ICL_OVERRIDE] & ICL_OVERRIDE_BIT);
+            map.regs[CHARGING_ENABLE_CMD] = CHARGING_ENABLE_CMD_BIT;
+            smb_disable_status_change_work(&chip);
+        } else {
+            assert(rc == -EIO);
+        }
+        assert(usb_input_release);
+        usb_input_release(&chip);
+        smb_disable_charging(&chip);
+        assert(map.regs[USBIN_CMD_IL] & USBIN_SUSPEND_BIT);
+        assert(!(map.regs[CMD_ICL_OVERRIDE] & ICL_OVERRIDE_BIT));
+        assert(!(map.regs[USBIN_LOAD_CFG] & ICL_OVERRIDE_AFTER_APSD_BIT));
+        assert(!(map.regs[CHARGING_ENABLE_CMD] & CHARGING_ENABLE_CMD_BIT));
+    }
+    reset(&pmi8998_variant); usb_input_release = NULL;
+    assert(probe_init_usb_input(&chip, chip.variant) == 0 && !usb_input_release);
+}
 static void apsd_cases(void)
 {
     reset(&pm8150b_variant); map.regs[APSD_STATUS] = 0;
@@ -699,6 +732,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "budget")) budget_cases();
     else if (!strcmp(argv[1], "apsd")) apsd_cases();
     else if (!strcmp(argv[1], "recovery")) recovery_cases();
+    else if (!strcmp(argv[1], "usb-input-lifetime")) usb_input_lifetime_cases();
     else if (!strcmp(argv[1], "health")) health_cases();
     else if (!strcmp(argv[1], "ov")) ov_cases();
     else if (!strcmp(argv[1], "recharge")) recharge_cases();
@@ -755,6 +789,13 @@ class PowerFixes(unittest.TestCase):
         for name in ("smb_init_hw", "smb_set_float_voltage", "smb_set_fast_charge_current", "smb_check_charge_config",
                      "smb_disable_charging"):
             pieces.append(function(source, name))
+        init_start = probe.index('\n\n', probe.index('Couldn\'t get usbin_i IIO channel'))
+        init_end = probe.index('\n\tsupply_config.drv_data', init_start)
+        if 'static void smb5_release_usb_input(' in source:
+            pieces.append(function(source, 'smb5_release_usb_input'))
+        pieces.append('static int probe_init_usb_input(struct smb_chip *chip,\n'
+                      'const struct smb_variant *variant)\n{\nint rc;\n' +
+                      probe[init_start:init_end] + '\nreturn 0;\n}')
         pieces.append(function((ROOT / "drivers/power/supply/qcom_fg.c").read_text(),
                                "qcom_fg_get_property"))
         for name in ("pm8xxx_rtc_write_offset", "pm8xxx_rtc_update_offset"):
@@ -790,6 +831,9 @@ class PowerFixes(unittest.TestCase):
 
     def test_transient_input_faults_recover_without_external_events(self):
         self.run_case("recovery")
+
+    def test_smb5_usb_input_is_quiesced_during_probe_and_teardown(self):
+        self.run_case("usb-input-lifetime")
 
     def test_health_snapshot_and_disable_error(self):
         self.run_case("health")

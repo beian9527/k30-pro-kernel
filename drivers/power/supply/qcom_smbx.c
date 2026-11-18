@@ -1373,8 +1373,8 @@ static const struct smb_init_register smb2_init_seq[] = {
  * for the lmi charger bring-up.
  */
 static const struct smb_init_register smb5_init_seq[] = {
-	/* Make sure USBIN is not suspended */
-	{ .addr = USBIN_CMD_IL, .mask = USBIN_SUSPEND_BIT, .val = 0 },
+	/* Keep input suspended until a source limit has been programmed. */
+	{ .addr = USBIN_CMD_IL, .mask = USBIN_SUSPEND_BIT, .val = USBIN_SUSPEND_BIT },
 	{ .addr = SMB5_TYPE_C_EXIT_STATE_CFG,
 	  .mask = SMB5_SEL_SRC_UPPER_REF_BIT,
 	  .val = SMB5_SEL_SRC_UPPER_REF_BIT },
@@ -1614,6 +1614,28 @@ static void smb_disable_charging(void *data)
 		dev_err(chip->dev, "Failed to disable charging: %d\n", rc);
 }
 
+static void smb5_release_usb_input(void *data)
+{
+	struct smb_chip *chip = data;
+	int rc;
+
+	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
+				USBIN_SUSPEND_BIT, USBIN_SUSPEND_BIT);
+	if (rc) {
+		dev_err(chip->dev, "Failed to suspend USB input: %d\n", rc);
+		return;
+	}
+
+	rc = regmap_update_bits(chip->regmap, chip->base + CMD_ICL_OVERRIDE,
+				ICL_OVERRIDE_BIT, 0);
+	if (rc)
+		dev_err(chip->dev, "Failed to clear ICL override: %d\n", rc);
+	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_LOAD_CFG,
+				ICL_OVERRIDE_AFTER_APSD_BIT, 0);
+	if (rc)
+		dev_err(chip->dev, "Failed to clear post-APSD ICL override: %d\n", rc);
+}
+
 static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
 			irqreturn_t (*handler)(int irq, void *data))
 {
@@ -1703,6 +1725,12 @@ static int smb_probe(struct platform_device *pdev)
 	if (IS_ERR(chip->usb_in_i_chan)) {
 		return dev_err_probe(chip->dev, PTR_ERR(chip->usb_in_i_chan),
 				     "Couldn't get usbin_i IIO channel\n");
+	}
+
+	if (chip->gen == SMB5) {
+		rc = devm_add_action_or_reset(chip->dev, smb5_release_usb_input, chip);
+		if (rc)
+			return rc;
 	}
 
 	rc = smb_init_hw(chip, variant->init_seq, variant->init_seq_len);
