@@ -245,6 +245,52 @@ int main(void)
         fini = function(msm, "msm_gpu_irq_fini", "void ")
         self.assertLess(fini.index("devm_free_irq"), fini.index("kthread_flush_worker"))
 
+    def test_gpu_irq_retirement_drains_before_destroy(self):
+        fini = function("drivers/gpu/drm/msm/msm_gpu.c", "msm_gpu_irq_fini", "void ")
+        run_c(r'''
+#include <assert.h>
+#include <stdbool.h>
+#define scoped_guard(type, lock) for (bool held=true; held; held=false)
+struct platform_device { int dev; };
+struct msm_gpu {
+    struct platform_device *pdev;
+    bool irq_enabled;
+    int irq, lock, hangcheck_timer, recover_work, worker;
+};
+static bool timer_pending=true, irq_in_flight=true, recover_pending, retire_pending;
+static void timer_shutdown_sync(int *timer) { timer_pending=false; }
+static void devm_free_irq(int *dev, int irq, struct msm_gpu *gpu)
+{
+    assert(!timer_pending && irq_in_flight);
+    recover_pending=true;
+    irq_in_flight=false;
+}
+static void kthread_flush_work(int *work)
+{
+    assert(!irq_in_flight && !timer_pending);
+    if (recover_pending) {
+        recover_pending=false;
+        retire_pending=true;
+    }
+}
+static void kthread_flush_worker(int worker)
+{
+    /* A recovery before the worker barrier queues retire after the barrier. */
+    retire_pending=false;
+    if (recover_pending)
+        kthread_flush_work(NULL);
+}
+''' + fini + r'''
+int main(void)
+{
+    struct platform_device pdev={0};
+    struct msm_gpu gpu={.pdev=&pdev,.irq_enabled=true,.irq=1};
+    msm_gpu_irq_fini(&gpu);
+    assert(!irq_in_flight && !recover_pending && !retire_pending);
+    assert(!gpu.irq && !gpu.irq_enabled);
+}
+''')
+
     def test_master_teardown(self):
         # Pause the real recovery at its trylock; real detach must drain it
         # before revoking the borrowed connector. No in-worker commit exists.

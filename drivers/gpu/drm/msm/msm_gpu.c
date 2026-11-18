@@ -874,6 +874,8 @@ void msm_gpu_irq_fini(struct msm_gpu *gpu)
 		gpu->irq_enabled = false;
 		gpu->irq = 0;
 	}
+	/* Recovery can queue retirement behind a worker flush. */
+	kthread_flush_work(&gpu->recover_work);
 	kthread_flush_worker(gpu->worker);
 }
 
