@@ -84,8 +84,8 @@ static int tfa9874_find_sample_rate(unsigned int rate)
 	return rate == 48000 ? 8 : -EINVAL;
 }
 
-static int tfa9874_set_tdm_bitwidth(struct snd_soc_component *component,
-					    unsigned int width, unsigned int channels)
+static int tfa9874_set_tdm_bitwidth(struct regmap *regmap,
+				   unsigned int width, unsigned int channels)
 {
 	unsigned int nbck, slot_len, sample_size, bits_remaining;
 	int ret;
@@ -99,26 +99,25 @@ static int tfa9874_set_tdm_bitwidth(struct snd_soc_component *component,
 	sample_size = 15;
 	bits_remaining = 0;
 
-	ret = snd_soc_component_update_bits(component, TFA9874_TDM_CONFIG0,
-					     TFA9874_TDM_CONFIG0_TDMNBCK_MSK,
-					     FIELD_PREP(TFA9874_TDM_CONFIG0_TDMNBCK_MSK, nbck));
+	ret = regmap_write_bits(regmap, TFA9874_TDM_CONFIG0,
+				TFA9874_TDM_CONFIG0_TDMNBCK_MSK,
+				FIELD_PREP(TFA9874_TDM_CONFIG0_TDMNBCK_MSK, nbck));
 	if (ret < 0)
 		return ret;
 
-	ret = snd_soc_component_update_bits(component, TFA9874_TDM_CONFIG1,
-					     TFA9874_TDM_CONFIG1_TDMSLOTS_MSK |
-					     TFA9874_TDM_CONFIG1_TDMSLLN_MSK |
-					     TFA9874_TDM_CONFIG1_TDMBRMG_MSK,
-					     FIELD_PREP(TFA9874_TDM_CONFIG1_TDMSLOTS_MSK, channels - 1) |
-					     FIELD_PREP(TFA9874_TDM_CONFIG1_TDMSLLN_MSK, slot_len) |
-					     FIELD_PREP(TFA9874_TDM_CONFIG1_TDMBRMG_MSK, bits_remaining));
+	ret = regmap_write_bits(regmap, TFA9874_TDM_CONFIG1,
+				TFA9874_TDM_CONFIG1_TDMSLOTS_MSK |
+				TFA9874_TDM_CONFIG1_TDMSLLN_MSK |
+				TFA9874_TDM_CONFIG1_TDMBRMG_MSK,
+				FIELD_PREP(TFA9874_TDM_CONFIG1_TDMSLOTS_MSK, channels - 1) |
+				FIELD_PREP(TFA9874_TDM_CONFIG1_TDMSLLN_MSK, slot_len) |
+				FIELD_PREP(TFA9874_TDM_CONFIG1_TDMBRMG_MSK, bits_remaining));
 	if (ret < 0)
 		return ret;
 
-	ret = snd_soc_component_update_bits(component, TFA9874_TDM_CONFIG2,
-					     TFA9874_TDM_CONFIG2_TDMSSIZE_MSK,
-					     FIELD_PREP(TFA9874_TDM_CONFIG2_TDMSSIZE_MSK, sample_size));
-	return ret < 0 ? ret : 0;
+	return regmap_write_bits(regmap, TFA9874_TDM_CONFIG2,
+				 TFA9874_TDM_CONFIG2_TDMSSIZE_MSK,
+				 FIELD_PREP(TFA9874_TDM_CONFIG2_TDMSSIZE_MSK, sample_size));
 }
 
 static int tfa9874_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
@@ -157,27 +156,14 @@ static int tfa9874_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 		return -EINVAL;
 	}
 
-	/* Retry any cached write which previously failed on the I2C bus. */
-	ret = regcache_sync(tfa9874->regmap);
+	/* The cache may already contain the value from a failed I2C write. */
+	ret = regmap_write_bits(tfa9874->regmap, TFA9874_TDM_CONFIG0,
+				TFA9874_TDM_CONFIG0_TDMCLINV, clkinv);
 	if (ret)
 		return ret;
 
-	ret = snd_soc_component_update_bits(component, TFA9874_TDM_CONFIG0,
-					     TFA9874_TDM_CONFIG0_TDMCLINV, clkinv);
-	if (ret < 0)
-		goto err_dirty;
-
-	ret = snd_soc_component_update_bits(component, TFA9874_TDM_CONFIG1,
-					     TFA9874_TDM_CONFIG1_TDMDEL, delay);
-	if (ret < 0)
-		goto err_dirty;
-
-	return 0;
-
-err_dirty:
-	/* regmap updates its cache before attempting the hardware write. */
-	regcache_mark_dirty(tfa9874->regmap);
-	return ret;
+	return regmap_write_bits(tfa9874->regmap, TFA9874_TDM_CONFIG1,
+				 TFA9874_TDM_CONFIG1_TDMDEL, delay);
 }
 
 static int tfa9874_hw_params(struct snd_pcm_substream *substream,
@@ -198,14 +184,14 @@ static int tfa9874_hw_params(struct snd_pcm_substream *substream,
 	if (sr < 0)
 		return sr;
 
-	ret = snd_soc_component_update_bits(component, TFA9874_AUDIO_CTR,
-					     TFA9874_AUDIO_CTR_AUDFS_MSK,
-					     FIELD_PREP(TFA9874_AUDIO_CTR_AUDFS_MSK, sr));
-	if (ret < 0)
+	ret = regmap_write_bits(tfa9874->regmap, TFA9874_AUDIO_CTR,
+				TFA9874_AUDIO_CTR_AUDFS_MSK,
+				FIELD_PREP(TFA9874_AUDIO_CTR_AUDFS_MSK, sr));
+	if (ret)
 		return ret;
 
-	return tfa9874_set_tdm_bitwidth(component, params_width(params),
-					     params_channels(params));
+	return tfa9874_set_tdm_bitwidth(tfa9874->regmap, params_width(params),
+				       params_channels(params));
 }
 
 static const struct snd_soc_dai_ops tfa9874_dai_ops = {

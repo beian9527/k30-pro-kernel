@@ -2519,6 +2519,118 @@ int main(void)
     run_c("AFE concurrent opens publish duplicate ports", shim + defines + maps + refs + funcs + mutant + main, negative=True)
 
 
+def tfa_params_retry():
+    source = (ROOT / "sound/soc/codecs/tfa9874.c").read_text()
+    regs = "\n".join(re.findall(r"^#define TFA9874_(?:AUDIO_CTR|TDM_CONFIG)[^\n]*",
+                                source, re.M))
+    funcs = "".join(function(source, name) for name in (
+        "tfa9874_find_sample_rate", "tfa9874_set_tdm_bitwidth",
+        "tfa9874_set_fmt", "tfa9874_hw_params"))
+    shim = COMMON + r'''
+#define BIT(n) (1U << (n))
+#define GENMASK(h, l) ((BIT((h) + 1) - 1) & ~(BIT(l) - 1))
+#define FIELD_PREP(mask, val) ((val) << __builtin_ctz(mask))
+#define READ_ONCE(x) (x)
+#define SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK 0xf00
+#define SND_SOC_DAIFMT_CBC_CFC 0x100
+#define SND_SOC_DAIFMT_INV_MASK 0xf0
+#define SND_SOC_DAIFMT_NB_NF 0
+#define SND_SOC_DAIFMT_IB_NF 0x10
+#define SND_SOC_DAIFMT_FORMAT_MASK 0xf
+#define SND_SOC_DAIFMT_I2S 1
+#define SND_SOC_DAIFMT_LEFT_J 2
+struct regmap {
+    unsigned int cache[64], hw[64], writes[64];
+    int fail_reg;
+};
+struct tfa9874 { struct regmap *regmap; bool ready; };
+struct snd_soc_component { struct tfa9874 *data; };
+struct snd_soc_dai { struct snd_soc_component *component; };
+struct snd_pcm_substream;
+struct snd_pcm_hw_params { unsigned int width, channels, rate; };
+#define params_width(p) ((p)->width)
+#define params_channels(p) ((p)->channels)
+#define params_rate(p) ((p)->rate)
+#define snd_soc_component_get_drvdata(c) ((c)->data)
+
+static int update(struct regmap *map, unsigned int reg, unsigned int mask,
+                  unsigned int val, bool force)
+{
+    unsigned int next = (map->cache[reg] & ~mask) | (val & mask);
+
+    if (!force && next == map->cache[reg])
+        return 0;
+    map->cache[reg] = next;
+    map->writes[reg]++;
+    if (map->fail_reg == reg) {
+        map->fail_reg = -1;
+        return -EIO;
+    }
+    map->hw[reg] = next;
+    return 0;
+}
+
+static int snd_soc_component_update_bits(struct snd_soc_component *component,
+                                         unsigned int reg, unsigned int mask,
+                                         unsigned int val)
+{
+    return update(component->data->regmap, reg, mask, val, false);
+}
+
+static int regmap_write_bits(struct regmap *map, unsigned int reg,
+                             unsigned int mask, unsigned int val)
+{
+    return update(map, reg, mask, val, true);
+}
+
+/* A dirty sync can skip registers whose cached value is the reset default. */
+static int regcache_sync(struct regmap *map) { return 0; }
+static void regcache_mark_dirty(struct regmap *map) { }
+'''
+    main = r'''
+int main(void)
+{
+    const unsigned int regs[] = {
+        TFA9874_AUDIO_CTR, TFA9874_TDM_CONFIG0,
+        TFA9874_TDM_CONFIG1, TFA9874_TDM_CONFIG2,
+    };
+    const unsigned int expected[] = { 0x8008, 0x10, 0x80f1, 0x803c };
+    const unsigned int initial[] = { 0x8001, 0x1010, 0x8000, 0x8000 };
+    struct snd_pcm_hw_params params = { .width = 16, .channels = 2, .rate = 48000 };
+    struct regmap map;
+    struct tfa9874 amp = { .regmap = &map, .ready = true };
+    struct snd_soc_component component = { .data = &amp };
+    struct snd_soc_dai dai = { .component = &component };
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(regs); i++) {
+        memset(&map, 0, sizeof(map));
+        for (unsigned int j = 0; j < ARRAY_SIZE(regs); j++)
+            map.hw[regs[j]] = map.cache[regs[j]] = initial[j];
+        map.fail_reg = regs[i];
+        assert(tfa9874_hw_params(NULL, &params, &dai) == -EIO);
+        assert(map.cache[regs[i]] == expected[i]);
+        assert(map.hw[regs[i]] == initial[i]);
+        assert(!tfa9874_hw_params(NULL, &params, &dai));
+        if (map.writes[regs[i]] != 2 || map.hw[regs[i]] != expected[i])
+            return 1;
+        for (unsigned int j = 0; j < ARRAY_SIZE(regs); j++)
+            assert(map.hw[regs[j]] == expected[j]);
+    }
+
+    memset(&map, 0, sizeof(map));
+    map.hw[TFA9874_TDM_CONFIG0] = map.cache[TFA9874_TDM_CONFIG0] =
+        TFA9874_TDM_CONFIG0_TDMCLINV;
+    map.fail_reg = TFA9874_TDM_CONFIG0;
+    assert(tfa9874_set_fmt(&dai, SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_LEFT_J) == -EIO);
+    assert(!map.cache[TFA9874_TDM_CONFIG0]);
+    assert(!tfa9874_set_fmt(&dai, SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_LEFT_J));
+    assert(map.writes[TFA9874_TDM_CONFIG0] == 2 && !map.hw[TFA9874_TDM_CONFIG0]);
+    return 0;
+}
+'''
+    run_c("TFA9874 retries failed parameter writes through the bus", shim + regs + funcs + main)
+
+
 def core_service_checks():
     core_version_diagnostics(afe_service_readiness())
 
@@ -2533,7 +2645,7 @@ if __name__ == "__main__":
               afe_mi2s_startup_errors, apr_receive_boundaries, core_service_checks,
               afe_protocol_checks, afe_port_lifetime, afe_remove_lifecycle,
               va_clock_lifecycle, va_teardown_order, tfa_cache_contract,
-              tfa_teardown_order)
+              tfa_teardown_order, tfa_params_retry)
     suite = unittest.TestSuite(unittest.FunctionTestCase(check, description=check.__name__)
                                for check in checks)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
