@@ -241,15 +241,8 @@ static int of_dma_match_channel(struct device_node *np, const char *name,
 	return 0;
 }
 
-/**
- * of_dma_request_slave_channel - Get the DMA slave channel
- * @np:		device node to get DMA request from
- * @name:	name of desired channel
- *
- * Returns pointer to appropriate DMA channel on success or an error pointer.
- */
-struct dma_chan *of_dma_request_slave_channel(struct device_node *np,
-					      const char *name)
+struct dma_chan *of_dma_request_chan(struct device_node *np, const char *name,
+				    struct device *consumer)
 {
 	struct of_phandle_args	dma_spec;
 	struct of_dma		*ofdma;
@@ -299,11 +292,31 @@ struct dma_chan *of_dma_request_slave_channel(struct device_node *np,
 
 		of_node_put(dma_spec.np);
 
+		if (!IS_ERR_OR_NULL(chan) && !consumer &&
+		    chan->device->requires_managed_consumer) {
+			dma_release_channel(chan);
+			ret_no_channel = -EINVAL;
+			continue;
+		}
+
 		if (chan)
 			return chan;
 	}
 
 	return ERR_PTR(ret_no_channel);
+}
+
+/**
+ * of_dma_request_slave_channel - Get the DMA slave channel
+ * @np: device node to get DMA request from
+ * @name: name of desired channel
+ *
+ * Returns pointer to appropriate DMA channel on success or an error pointer.
+ */
+struct dma_chan *of_dma_request_slave_channel(struct device_node *np,
+					     const char *name)
+{
+	return of_dma_request_chan(np, name, NULL);
 }
 EXPORT_SYMBOL_GPL(of_dma_request_slave_channel);
 

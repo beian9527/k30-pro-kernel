@@ -869,6 +869,124 @@ int main(void) {
 }
 ''')
 
+    def test_dma_managed_consumer(self):
+        path = "drivers/dma/dmaengine.c"
+        run_c(COMMON + r'''
+#include <stdlib.h>
+struct fwnode_handle { int type; };
+enum dl_dev_state { DL_DEV_NO_DRIVER, DL_DEV_PROBING, DL_DEV_DRIVER_BOUND, DL_DEV_UNBINDING };
+struct device {
+    struct fwnode_handle fwnode;
+    struct { int status; } links;
+    int kobj;
+};
+struct dma_device {
+    struct device *dev;
+    bool requires_managed_consumer;
+    int privatecnt, cap_mask;
+    struct { int fn; } filter;
+};
+struct dma_chan_dev { struct device device; };
+struct dma_chan {
+    struct dma_device *device;
+    struct dma_chan_dev *dev;
+    struct device *slave;
+    char *name;
+    int client_count;
+};
+struct dma_slave_map { int param; };
+typedef int dma_cap_mask_t;
+#define EPROBE_DEFER 517
+#define DMA_SLAVE 0
+#define DMA_PRIVATE 1
+#define DMA_SLAVE_NAME "slave"
+#define GFP_KERNEL 0
+#define WARN_ON(x) (x)
+#define WARN_ONCE(x, ...) assert(!(x))
+#define READ_ONCE(x) (x)
+#define mutex_lock(lock) ((void)(lock))
+#define mutex_unlock(lock) ((void)(lock))
+#define dev_warn(...) ((void)0)
+#define PTR_ERR(p) ((long)(p))
+#define ERR_PTR(e) ((void *)(long)(e))
+#define IS_ERR(p) ((unsigned long)(p) >= (unsigned long)-4095)
+#define IS_ERR_OR_NULL(p) (!(p) || IS_ERR(p))
+#define dev_fwnode(dev) (&(dev)->fwnode)
+#define is_of_node(fw) ((fw)->type == 1)
+#define is_acpi_device_node(fw) false
+#define to_of_node(fw) (fw)
+#define dma_cap_zero(mask) ((mask) = 0)
+#define dma_cap_set(i, mask) ((mask) |= 1 << (i))
+#define dma_cap_clear(i, mask) ((mask) &= ~(1 << (i)))
+#define list_for_each_entry_safe(d, n, head, field) for ((d) = NULL; (d); )
+#define kasprintf(...) strdup("dma:tx")
+#define kfree free
+#define DL_FLAG_AUTOREMOVE_CONSUMER 1
+static struct device supplier = { .links.status = DL_DEV_DRIVER_BOUND };
+static struct device consumer = { .fwnode.type = 1, .links.status = DL_DEV_PROBING };
+static struct dma_device provider = { .dev = &supplier, .requires_managed_consumer = true };
+static struct dma_chan_dev classdev;
+static struct dma_chan chan = { .device = &provider, .dev = &classdev };
+static int dma_list_mutex, link_count, sysfs_links;
+static bool fail_link, unbind_during_link;
+static void *device_link_add(struct device *c, struct device *s, unsigned int flags) {
+    assert(c == &consumer && s == &supplier && flags == DL_FLAG_AUTOREMOVE_CONSUMER);
+    assert(chan.client_count == 1 && !sysfs_links);
+    if (unbind_during_link)
+        s->links.status = DL_DEV_UNBINDING;
+    if (fail_link)
+        return NULL;
+    link_count++;
+    return s;
+}
+static struct dma_chan *of_dma_request_slave_channel(struct fwnode_handle *np, const char *name) {
+    assert(np == &consumer.fwnode && !chan.client_count);
+    provider.privatecnt++;
+    chan.client_count++;
+    return &chan;
+}
+static struct dma_chan *of_dma_request_chan(struct fwnode_handle *np, const char *name,
+                                           struct device *dev) {
+    assert(dev == &consumer);
+    return of_dma_request_slave_channel(np, name);
+}
+static struct dma_chan *acpi_dma_request_slave_chan_by_name(struct device *dev, const char *name) {
+    return ERR_PTR(-ENODEV);
+}
+static struct dma_slave_map *dma_filter_match(struct dma_device *d, const char *name,
+                                             struct device *dev) { return NULL; }
+static struct dma_chan *find_candidate(struct dma_device *dev, dma_cap_mask_t *mask,
+                                      int fn, int param) { return NULL; }
+static int sysfs_create_link(int *from, int *to, const char *name) { sysfs_links++; return 0; }
+static void sysfs_remove_link(int *from, const char *name) { assert(sysfs_links > 0); sysfs_links--; }
+static void dma_chan_put(struct dma_chan *c) {
+    assert(c->client_count == 1 && !sysfs_links && !c->slave && !c->name);
+    c->client_count--;
+}
+void dma_release_channel(struct dma_chan *chan);
+''' + function(path, "dma_request_chan", static=False) +
+              function(path, "dma_release_channel", static=False) + r'''
+int main(void) {
+    assert(dma_request_chan(&consumer, "tx") == &chan);
+    assert(link_count == 1 && sysfs_links == 2);
+    dma_release_channel(&chan);
+    assert(!chan.client_count && !sysfs_links);
+    fail_link = true;
+    assert(IS_ERR(dma_request_chan(&consumer, "tx")) && !chan.client_count && !sysfs_links);
+    fail_link = false;
+    unbind_during_link = true;
+    assert(PTR_ERR(dma_request_chan(&consumer, "tx")) == -EPROBE_DEFER);
+    assert(!chan.client_count && !sysfs_links);
+    unbind_during_link = false;
+    supplier.links.status = DL_DEV_DRIVER_BOUND;
+    consumer.links.status = DL_DEV_NO_DRIVER;
+    assert(IS_ERR(dma_request_chan(&consumer, "tx")) && !chan.client_count && !sysfs_links);
+    provider.requires_managed_consumer = false;
+    assert(dma_request_chan(&consumer, "tx") == &chan);
+    dma_release_channel(&chan);
+}
+''')
+
     def test_gpi_init_rollback(self):
         path = "drivers/dma/qcom/gpi.c"
         run_c(COMMON + GPI + function(path, "gpi_send_cmd") + r'''

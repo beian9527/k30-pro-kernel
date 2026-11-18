@@ -9,6 +9,18 @@
 #include <linux/bug.h>
 #include <linux/dmaengine.h>
 
+#ifdef CONFIG_DMA_OF
+struct dma_chan *of_dma_request_chan(struct device_node *np, const char *name,
+				    struct device *consumer);
+#else
+static inline struct dma_chan *of_dma_request_chan(struct device_node *np,
+						  const char *name,
+						  struct device *consumer)
+{
+	return ERR_PTR(-ENODEV);
+}
+#endif
+
 /**
  * dma_cookie_init - initialize the cookies for a DMA channel
  * @chan: dma channel to initialize

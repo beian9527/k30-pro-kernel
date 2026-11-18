@@ -670,9 +670,13 @@ static struct dma_chan *find_candidate(struct dma_device *device,
 				       const dma_cap_mask_t *mask,
 				       dma_filter_fn fn, void *fn_param)
 {
-	struct dma_chan *chan = private_candidate(mask, device, fn, fn_param);
+	struct dma_chan *chan;
 	int err;
 
+	if (device->requires_managed_consumer)
+		return ERR_PTR(-ENODEV);
+
+	chan = private_candidate(mask, device, fn, fn_param);
 	if (chan) {
 		/* Found a suitable channel, try to grab, prep, and return it.
 		 * We first set DMA_PRIVATE to disable balance_ref_count as this
@@ -828,6 +832,7 @@ struct dma_chan *dma_request_chan(struct device *dev, const char *name)
 	struct fwnode_handle *fwnode;
 	struct dma_device *d, *_d;
 	struct dma_chan *chan = NULL;
+	int ret;
 
 	if (WARN_ON(!dev || !name))
 		return ERR_PTR(-EINVAL);
@@ -835,7 +840,7 @@ struct dma_chan *dma_request_chan(struct device *dev, const char *name)
 	fwnode = dev_fwnode(dev);
 
 	if (is_of_node(fwnode))
-		chan = of_dma_request_slave_channel(to_of_node(fwnode), name);
+		chan = of_dma_request_chan(to_of_node(fwnode), name, dev);
 	else if (is_acpi_device_node(fwnode))
 		chan = acpi_dma_request_slave_chan_by_name(dev, name);
 
@@ -869,6 +874,28 @@ struct dma_chan *dma_request_chan(struct device *dev, const char *name)
 		return ERR_PTR(-EPROBE_DEFER);
 
 found:
+	if (chan->device->requires_managed_consumer) {
+		struct device *supplier = chan->device->dev;
+		enum dl_dev_state status = READ_ONCE(dev->links.status);
+
+		ret = -EINVAL;
+		if (status != DL_DEV_PROBING && status != DL_DEV_DRIVER_BOUND)
+			goto release_chan;
+
+		ret = -EPROBE_DEFER;
+		if (READ_ONCE(supplier->links.status) != DL_DEV_DRIVER_BOUND)
+			goto release_chan;
+
+		ret = -EINVAL;
+		if (!device_link_add(dev, supplier, DL_FLAG_AUTOREMOVE_CONSUMER))
+			goto release_chan;
+
+		/* The supplier may have started unbinding before link creation. */
+		ret = -EPROBE_DEFER;
+		if (READ_ONCE(supplier->links.status) != DL_DEV_DRIVER_BOUND)
+			goto release_chan;
+	}
+
 #ifdef CONFIG_DEBUG_FS
 	chan->dbg_client_name = kasprintf(GFP_KERNEL, "%s:%s", dev_name(dev), name);
 	/* No functional issue if it fails, users are supposed to test before use */
@@ -886,6 +913,10 @@ found:
 		dev_warn(dev, "Cannot create DMA %s symlink\n", chan->name);
 
 	return chan;
+
+release_chan:
+	dma_release_channel(chan);
+	return ERR_PTR(ret);
 }
 EXPORT_SYMBOL_GPL(dma_request_chan);
 
@@ -925,8 +956,6 @@ void dma_release_channel(struct dma_chan *chan)
 	if (--chan->device->privatecnt == 0)
 		dma_cap_clear(DMA_PRIVATE, chan->device->cap_mask);
 
-	dma_chan_put(chan);
-
 	if (chan->slave) {
 		sysfs_remove_link(&chan->dev->device.kobj, DMA_SLAVE_NAME);
 		sysfs_remove_link(&chan->slave->kobj, chan->name);
@@ -939,6 +968,7 @@ void dma_release_channel(struct dma_chan *chan)
 	kfree(chan->dbg_client_name);
 	chan->dbg_client_name = NULL;
 #endif
+	dma_chan_put(chan);
 	mutex_unlock(&dma_list_mutex);
 }
 EXPORT_SYMBOL_GPL(dma_release_channel);
