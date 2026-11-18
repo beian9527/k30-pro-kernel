@@ -158,6 +158,7 @@ struct qca_data {
 	u32 tx_idle_delay;
 	struct timer_list wake_retrans_timer;
 	u32 wake_retrans;
+	u64 wake_ack_pending;
 	struct workqueue_struct *workqueue;
 	struct work_struct ws_awake_rx;
 	struct work_struct ws_awake_device;
@@ -388,6 +389,8 @@ static int send_hci_ibs_cmd(u8 cmd, struct hci_uart *hu)
 	skb_put_u8(skb, cmd);
 
 	skb_queue_tail(&qca->txq, skb);
+	if (cmd == HCI_IBS_WAKE_IND)
+		qca->wake_ack_pending++;
 
 	return err;
 }
@@ -855,12 +858,16 @@ static void device_woke_up(struct hci_uart *hu)
 	unsigned long flags, idle_delay;
 	struct qca_data *qca = hu->priv;
 	struct sk_buff *skb = NULL;
+	bool pending;
 
 	BT_DBG("hu %p woke up", hu);
 
 	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
 
 	qca->ibs_recv_wacks++;
+	pending = qca->wake_ack_pending != 0;
+	if (pending)
+		qca->wake_ack_pending--;
 
 	/* Don't react to the wake-up-acknowledgment when suspending. */
 	if (test_bit(QCA_SUSPENDING, &qca->flags)) {
@@ -870,9 +877,14 @@ static void device_woke_up(struct hci_uart *hu)
 
 	switch (qca->tx_ibs_state) {
 	case HCI_IBS_TX_AWAKE:
-		/* Expect one if we send 2 WAKEs */
-		BT_DBG("Received HCI_IBS_WAKE_ACK in tx state %d",
-		       qca->tx_ibs_state);
+	case HCI_IBS_TX_ASLEEP:
+		if (pending)
+			BT_DBG("Late HCI_IBS_WAKE_ACK in tx state %d",
+			       qca->tx_ibs_state);
+		else
+			bt_dev_err_ratelimited(hu->hdev,
+					       "Unexpected HCI_IBS_WAKE_ACK in tx state %d",
+					       qca->tx_ibs_state);
 		break;
 
 	case HCI_IBS_TX_WAKING:
@@ -887,16 +899,9 @@ static void device_woke_up(struct hci_uart *hu)
 		qca->tx_ibs_state = HCI_IBS_TX_AWAKE;
 		break;
 
-	case HCI_IBS_TX_ASLEEP:
 	default:
-		/*
-		 * The device acknowledges a wake-up we already gave up on, so
-		 * this is a benign race rather than a protocol violation; the
-		 * symmetric illegal-state case in device_sleep_ind() is an error
-		 * because a SLEEP_IND there can drop packets.
-		 */
-		BT_DBG("Received HCI_IBS_WAKE_ACK in tx state %d",
-		       qca->tx_ibs_state);
+		bt_dev_err_ratelimited(hu->hdev, "Invalid tx state %d on HCI_IBS_WAKE_ACK",
+				       qca->tx_ibs_state);
 		break;
 	}
 
@@ -954,6 +959,7 @@ static int qca_enqueue(struct hci_uart *hu, struct sk_buff *skb)
 		/* Save packet for later */
 		skb_queue_tail(&qca->tx_wait_q, skb);
 
+		qca->wake_ack_pending = 0;
 		qca->tx_ibs_state = HCI_IBS_TX_WAKING;
 		/* Schedule a work queue to wake up device */
 		queue_work(qca->workqueue, &qca->ws_awake_device);
@@ -2358,6 +2364,7 @@ static int qca_power_off(struct hci_uart *hu)
 	 */
 	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
 	set_bit(QCA_IBS_DISABLED, &qca->flags);
+	qca->wake_ack_pending = 0;
 	qca_flush(hu);
 	spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
 

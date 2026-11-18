@@ -97,6 +97,12 @@ class DriverFaults(unittest.TestCase):
             function(btqca, "qca_download_firmware"), setup,
         ], QCA_FW_TEST.replace("CALL_SETUP", call))
 
+    def test_d04_qca_wake_ack(self):
+        qca = read_source("drivers/bluetooth/hci_qca.c")
+        self.run_fixture(QCA_IBS_STUBS, [
+            function(qca, "send_hci_ibs_cmd"), function(qca, "device_woke_up"),
+        ], QCA_IBS_TEST)
+
 
 UFS_SUPPLY_STUBS = r'''
 #include <assert.h>
@@ -441,7 +447,7 @@ struct hci_dev {
 };
 struct qca_data {
     unsigned long flags;
-    int hci_ibs_lock, wake_retrans_timer, tx_idle_timer, memdump_state;
+    int hci_ibs_lock, wake_retrans_timer, tx_idle_timer, memdump_state, wake_ack_pending;
     bool rx_enabled;
 };
 struct pwrseq_desc { bool powered_on, bt_enable, wlan_vote, rails; int error; };
@@ -625,6 +631,97 @@ int main(void)
     transfer_error = 0;
     CALL_SETUP
     assert(ret == 0 && !rom && patch_sent == 4 && nvm_sent == 1 && resets == 1);
+    return 0;
+}
+'''
+
+
+QCA_IBS_STUBS = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <errno.h>
+#include <stddef.h>
+
+typedef uint8_t u8;
+enum { HCI_IBS_TX_ASLEEP, HCI_IBS_TX_WAKING, HCI_IBS_TX_AWAKE };
+enum { QCA_SUSPENDING };
+enum { HCI_IBS_WAKE_IND = 0xfd, HCI_IBS_WAKE_ACK = 0xfc };
+#define GFP_ATOMIC 0
+#define BT_DBG(...) do {} while (0)
+#define BT_ERR(...) do {} while (0)
+#define bt_dev_err_ratelimited(...) (errors++)
+#define spin_lock_irqsave(lock, flags) ((flags) = 0)
+#define spin_unlock_irqrestore(lock, flags) ((void)(flags))
+#define msecs_to_jiffies(ms) (ms)
+
+struct sk_buff { u8 data; };
+struct queue { int count; };
+struct qca_data {
+    int hci_ibs_lock, tx_ibs_state, wake_ack_pending, ibs_recv_wacks;
+    int wake_retrans_timer, tx_idle_timer, tx_idle_delay;
+    unsigned long flags;
+    struct queue txq, tx_wait_q;
+};
+struct hci_uart { struct qca_data *priv; };
+static unsigned long jiffies;
+static bool alloc_fails;
+static int errors, wakeups;
+static struct sk_buff packet;
+
+static struct sk_buff *bt_skb_alloc(int len, int flags)
+{
+    return alloc_fails ? NULL : &packet;
+}
+static void skb_put_u8(struct sk_buff *s, u8 byte) { s->data = byte; }
+static struct sk_buff *skb_dequeue(struct queue *q)
+{
+    if (!q->count)
+        return NULL;
+    q->count--;
+    return &packet;
+}
+static void skb_queue_tail(struct queue *q, struct sk_buff *s) { q->count++; }
+static void timer_delete(int *timer) { *timer = 0; }
+static void mod_timer(int *timer, unsigned long timeout) { *timer = timeout; }
+static void hci_uart_tx_wakeup(struct hci_uart *hu) { wakeups++; }
+static bool test_bit(int n, unsigned long *v) { return *v & (1UL << n); }
+'''
+
+QCA_IBS_TEST = r'''
+int main(void)
+{
+    struct qca_data qca = { .tx_ibs_state = HCI_IBS_TX_ASLEEP, .tx_idle_delay = 10 };
+    struct hci_uart hu = { .priv = &qca };
+
+    device_woke_up(&hu);
+    assert(errors == 1 && qca.tx_ibs_state == HCI_IBS_TX_ASLEEP);
+
+    qca.tx_ibs_state = HCI_IBS_TX_WAKING;
+    qca.tx_wait_q.count = 1;
+    assert(send_hci_ibs_cmd(HCI_IBS_WAKE_IND, &hu) == 0);
+    assert(send_hci_ibs_cmd(HCI_IBS_WAKE_IND, &hu) == 0);
+    device_woke_up(&hu);
+    assert(qca.tx_ibs_state == HCI_IBS_TX_AWAKE && !qca.tx_wait_q.count);
+    assert(qca.txq.count == 3 && qca.tx_idle_timer == 10 && errors == 1);
+    device_woke_up(&hu);
+    assert(qca.tx_ibs_state == HCI_IBS_TX_AWAKE && errors == 1);
+
+    assert(send_hci_ibs_cmd(HCI_IBS_WAKE_IND, &hu) == 0);
+    qca.tx_ibs_state = HCI_IBS_TX_ASLEEP;
+    device_woke_up(&hu);
+    assert(qca.tx_ibs_state == HCI_IBS_TX_ASLEEP && errors == 1);
+
+    alloc_fails = true;
+    assert(send_hci_ibs_cmd(HCI_IBS_WAKE_IND, &hu) == -ENOMEM);
+    device_woke_up(&hu);
+    assert(errors == 2);
+
+    alloc_fails = false;
+    assert(send_hci_ibs_cmd(HCI_IBS_WAKE_IND, &hu) == 0);
+    qca.tx_ibs_state = 42;
+    device_woke_up(&hu);
+    assert(qca.tx_ibs_state == 42 && errors == 3 && wakeups == 6);
     return 0;
 }
 '''
