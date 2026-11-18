@@ -75,6 +75,17 @@ class DevicetreeFixes(unittest.TestCase):
     def symbol(self, dtb, label):
         return self.get_property(dtb, "/__symbols__", label, "s")
 
+    def test_usb_connector_has_one_direct_hs_port(self):
+        connector = self.symbol(self.dtb, "pm8150b_typec") + "/connector"
+        hs_in = self.symbol(self.dtb, "pm8150b_hs_in")
+        hs_out = self.symbol(self.dtb, "usb_1_dwc3_hs_out")
+        self.assertEqual(self.list_node(self.dtb, connector, "-l"), ["port"])
+        self.assertEqual(hs_in, connector + "/port/endpoint")
+        self.assertEqual(self.get_property(self.dtb, hs_in, "remote-endpoint"),
+                         self.get_property(self.dtb, hs_out, "phandle"))
+        self.assertEqual(self.get_property(self.dtb, hs_out, "remote-endpoint"),
+                         self.get_property(self.dtb, hs_in, "phandle"))
+
     def test_all_reserved_memory_unit_addresses(self):
         address_cells = self.get_property(self.dtb, "/reserved-memory", "#address-cells")[0]
         size_cells = self.get_property(self.dtb, "/reserved-memory", "#size-cells")[0]
