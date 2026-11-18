@@ -6,6 +6,7 @@ only compilation is substituted. Real Kconfig checks run separately.
 """
 
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -289,6 +290,26 @@ class KernelBuildTests(unittest.TestCase):
         self.assert_rejected(self.package(), 'stamp is unverified')
         self.assert_rejected(self.build('--check-ledger'), 'stamp is unverified')
         self.ok(self.package('--force-ledger-bypass'))
+
+    def test_debug_package_preserves_formal_package_at_same_abi(self):
+        self.ok(self.build())
+        self.ok(self.package())
+        formal = next(self.out.glob('*.deb'))
+        digest = hashlib.sha256(formal.read_bytes()).digest()
+        (self.repo / 'source.txt').write_text('unregistered debug source\n')
+        self.ok(self.build('--force-ledger-bypass'))
+        self.ok(self.package('--force-ledger-bypass'))
+        self.assertEqual(hashlib.sha256(formal.read_bytes()).digest(), digest)
+        self.assertEqual(list(self.out.glob('*.deb')), [formal])
+        debug, = (self.out / 'debug').glob('*.deb')
+        metadata = subprocess.run(['dpkg-deb', '-f', str(debug), 'Package',
+                                   'Version', 'Conflicts', 'Description'],
+                                  check=True, capture_output=True, text=True,
+                                  timeout=10).stdout
+        self.assertIn('Package: linux-image-7.3.3-69-stable-lmi-debug\n', metadata)
+        self.assertIn('Version: 7.3.3-69-stable-lmi-1~debug\n', metadata)
+        self.assertIn('linux-image-7.3.3-69-stable-lmi\n', metadata)
+        self.assertIn('Unverified debug', metadata)
 
     def test_legacy_and_invalid_verification_states_are_rejected(self):
         self.ok(self.build())

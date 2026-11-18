@@ -2,6 +2,7 @@
 # package-deb.sh — Package built lmi kernel into a standard Debian/Ubuntu .deb
 #
 # Generates: linux-image-<release>_<release>-<build>_arm64.deb
+# Debug packages have their own name and are published under out/debug/.
 #            (e.g. linux-image-7.3.3-66-stable-lmi_7.3.3-66-stable-lmi-1_arm64.deb)
 # Follows Debian/Ubuntu kernel packaging layout (references/ubuntu.md §2 & §3):
 #   /boot/vmlinuz-<release>
@@ -239,6 +240,14 @@ fi
 # revision stays 1 and a new ABI is a new package, never a re-upload.
 PKG_VERSION="1"
 PKG_NAME="linux-image-${KERNELRELEASE}"
+PKG_OUTPUT="$OUT_DIR"
+PKG_DESCRIPTION="Linux kernel for Redmi K30 Pro (SM8250 / lmi)"
+if [ "$BYPASS_LEDGER" -eq 1 ]; then
+    PKG_VERSION="1~debug"
+    PKG_NAME+="-debug"
+    PKG_OUTPUT="$OUT_DIR/debug"
+    PKG_DESCRIPTION="Unverified debug $PKG_DESCRIPTION"
+fi
 DEB_NAME="${PKG_NAME}_${KERNELRELEASE}-${PKG_VERSION}_arm64.deb"
 
 echo "== Packaging ${PKG_NAME} (${DEB_NAME}) =="
@@ -393,6 +402,10 @@ if [ -n "$CONFLICT_LIST" ]; then
         { grep -Fvx -- "$KERNELRELEASE" || test "$?" -eq 1; } |
         sed 's/^/linux-image-/' | sort -u | paste -sd, -)"
 fi
+if [ "$BYPASS_LEDGER" -eq 1 ]; then
+    # The debug image ships the same installed paths as the verified image.
+    CONFLICTS="${CONFLICTS:+$CONFLICTS,}linux-image-${KERNELRELEASE}"
+fi
 
 cat > "${PKG_DIR}/DEBIAN/control" <<EOF
 Package: ${PKG_NAME}
@@ -408,7 +421,7 @@ ${CONFLICTS:+Conflicts: $CONFLICTS
 Replaces: $CONFLICTS
 }Pre-Depends: lmi-device-support (>= 1.2.49-3)
 Depends: kmod, initramfs-tools
-Description: Linux kernel for Redmi K30 Pro (SM8250 / lmi)
+Description: ${PKG_DESCRIPTION}
  Standard mainline kernel binary (EFI stub), DTB, and module metadata
  for Xiaomi Redmi K30 Pro / POCO F2 Pro.
 EOF
@@ -526,7 +539,7 @@ chmod 0755 "${PKG_DIR}/DEBIAN/prerm" "${PKG_DIR}/DEBIAN/postinst" "${PKG_DIR}/DE
 find "${PKG_DIR}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
 # 8. Build the deb package
-mkdir -p "${OUT_DIR}"
+mkdir -p "${PKG_OUTPUT}"
 dpkg-deb -Zxz --build --root-owner-group "${PKG_DIR}" "${PKG_WORK_DIR}/${DEB_NAME}"
 lmi_check_source_state "$REPO_ROOT" "$BYPASS_LEDGER" "$INITIAL_SOURCE_COMMIT"
 if [ -s "$BUILD_STAMP" ]; then
@@ -540,7 +553,7 @@ if [ -s "$BUILD_STAMP" ]; then
 else
     echo "NOTE: no build completion stamp; payload manifest verification skipped" >&2
 fi
-mv "${PKG_WORK_DIR}/${DEB_NAME}" "${OUT_DIR}/${DEB_NAME}"
+mv "${PKG_WORK_DIR}/${DEB_NAME}" "${PKG_OUTPUT}/${DEB_NAME}"
 
-echo "== Successfully built package: ${OUT_DIR}/${DEB_NAME} =="
-ls -lh "${OUT_DIR}/${DEB_NAME}"
+echo "== Successfully built package: ${PKG_OUTPUT}/${DEB_NAME} =="
+ls -lh "${PKG_OUTPUT}/${DEB_NAME}"
