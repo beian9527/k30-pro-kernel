@@ -162,6 +162,7 @@ static void apr_dev_release(struct device *dev)
 {
 	struct apr_device *adev = to_apr_device(dev);
 
+	of_node_put(dev->of_node);
 	kfree(adev);
 }
 
@@ -447,9 +448,18 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 			  u32 svc_id, u32 domain_id)
 {
 	struct packet_router *apr = dev_get_drvdata(dev);
-	struct apr_device *adev = NULL;
+	const char *service_path = NULL;
+	struct apr_device *adev;
 	struct pkt_router_svc *svc;
 	int ret;
+
+	/* Protection domains are optional on older platforms. */
+	ret = of_property_read_string_index(np, "qcom,protection-domain",
+					    1, &service_path);
+	if (ret < 0 && ret != -EINVAL) {
+		dev_err(dev, "Failed to read second value of qcom,protection-domain\n");
+		return ret;
+	}
 
 	adev = kzalloc_obj(*adev);
 	if (!adev)
@@ -464,54 +474,43 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 	spin_lock_init(&svc->lock);
 
 	adev->domain_id = domain_id;
+	adev->service_path = service_path;
 
 	if (np)
 		snprintf(adev->name, APR_NAME_SIZE, "%pOFn", np);
 
-	switch (apr->type) {
-	case PR_TYPE_APR:
-		dev_set_name(&adev->dev, "aprsvc:%s:%x:%x", adev->name,
-			     domain_id, svc_id);
-		break;
-	case PR_TYPE_GPR:
-		dev_set_name(&adev->dev, "gprsvc:%s:%x:%x", adev->name,
-			     domain_id, svc_id);
-		break;
-	default:
-		break;
-	}
-
+	device_initialize(&adev->dev);
 	adev->dev.bus = &aprbus;
 	adev->dev.parent = dev;
-	adev->dev.of_node = np;
+	adev->dev.of_node = of_node_get(np);
 	adev->dev.release = apr_dev_release;
-	adev->dev.driver = NULL;
+	ret = dev_set_name(&adev->dev, "%ssvc:%s:%x:%x",
+			   apr->type == PR_TYPE_GPR ? "gpr" : "apr",
+			   adev->name, domain_id, svc_id);
+	if (ret)
+		goto put_dev;
 
 	spin_lock(&apr->svcs_lock);
 	ret = idr_alloc(&apr->svcs_idr, svc, svc_id, svc_id + 1, GFP_ATOMIC);
 	spin_unlock(&apr->svcs_lock);
 	if (ret < 0) {
 		dev_err(dev, "idr_alloc failed: %d\n", ret);
-		goto out;
-	}
-
-	/* Protection domain is optional, it does not exist on older platforms */
-	ret = of_property_read_string_index(np, "qcom,protection-domain",
-					    1, &adev->service_path);
-	if (ret < 0 && ret != -EINVAL) {
-		dev_err(dev, "Failed to read second value of qcom,protection-domain\n");
-		goto out;
+		goto put_dev;
 	}
 
 	dev_info(dev, "Adding APR/GPR dev: %s\n", dev_name(&adev->dev));
 
-	ret = device_register(&adev->dev);
-	if (ret) {
-		dev_err(dev, "device_register failed: %d\n", ret);
-		put_device(&adev->dev);
-	}
+	ret = device_add(&adev->dev);
+	if (!ret)
+		return 0;
 
-out:
+	dev_err(dev, "device_add failed: %d\n", ret);
+	spin_lock(&apr->svcs_lock);
+	idr_remove(&apr->svcs_idr, svc_id);
+	spin_unlock(&apr->svcs_lock);
+	synchronize_srcu(&apr->svcs_srcu);
+put_dev:
+	put_device(&adev->dev);
 	return ret;
 }
 

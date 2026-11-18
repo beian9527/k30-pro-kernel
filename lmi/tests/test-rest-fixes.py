@@ -409,6 +409,105 @@ class RestFixes(unittest.TestCase):
     def test_apr_rx_lifetime(self):
         check_apr_rx_lifetime()
 
+    def test_apr_route_registration(self):
+        path = "drivers/soc/qcom/apr.c"
+        run_c(COMMON + r'''
+#include <stddef.h>
+#include <stdlib.h>
+struct device_node { int property_error; };
+struct device {
+    struct device *parent;
+    struct device_node *of_node;
+    void *data, *bus, *driver;
+    void (*release)(struct device *);
+};
+struct packet_router;
+struct pkt_router_svc {
+    unsigned id;
+    struct packet_router *pr;
+    struct device *dev;
+    void *priv;
+    int lock;
+};
+struct apr_device {
+    struct device dev;
+    struct pkt_router_svc svc;
+    const char *service_path;
+    unsigned svc_id, domain_id;
+    char name[32];
+};
+struct packet_router { struct pkt_router_svc *svcs_idr; int svcs_lock, svcs_srcu, type; };
+enum { PR_TYPE_APR, PR_TYPE_GPR };
+#define APR_NAME_SIZE 32
+#define GFP_ATOMIC 0
+#define kzalloc_obj(x) (live++, calloc(1, sizeof(x)))
+#define kfree(x) (live--, free(x))
+#define spin_lock_init(x) ((void)(x))
+#define spin_lock(x) ((void)(x))
+#define spin_unlock(x) ((void)(x))
+#define dev_get_drvdata(dev) ((dev)->data)
+#define dev_info(...) ((void)0)
+#define dev_name(dev) "service"
+#define to_apr_device(p) ((struct apr_device *)((char *)(p) - offsetof(struct apr_device, dev)))
+static int live, nodes, add_error, name_error, idr_error, aprbus;
+static struct device *added;
+static struct device_node *of_node_get(struct device_node *np) { nodes++; return np; }
+static void of_node_put(struct device_node *np) { assert(np); nodes--; }
+static int of_property_read_string_index(struct device_node *np, const char *name,
+                                         int idx, const char **path) {
+    if (!np->property_error)
+        *path = "audio";
+    return np->property_error;
+}
+static void device_initialize(struct device *dev) {}
+static int dev_set_name(struct device *dev, const char *format, ...) { return name_error; }
+static void put_device(struct device *dev) { dev->release(dev); }
+static int device_add(struct device *dev) {
+    if (!add_error)
+        added = dev;
+    return add_error;
+}
+static int device_register(struct device *dev) { return device_add(dev); }
+static int idr_alloc(struct pkt_router_svc **idr, struct pkt_router_svc *svc,
+                     int start, int end, int flags) {
+    if (idr_error || *idr)
+        return idr_error ? idr_error : -ENOSPC;
+    *idr = svc;
+    return start;
+}
+static void idr_remove(struct pkt_router_svc **idr, int id) { *idr = NULL; }
+static void synchronize_srcu(int *srcu) {}
+''' + function(path, "apr_dev_release") + function(path, "apr_add_device") + r'''
+int main(void) {
+    struct packet_router apr = {};
+    struct device dev = { .data = &apr };
+    struct device_node node = {};
+    add_error = -EIO;
+    assert(apr_add_device(&dev, &node, 1, 0) == -EIO);
+    assert(!apr.svcs_idr && !live && !nodes);
+    add_error = 0;
+    idr_error = -ENOMEM;
+    assert(apr_add_device(&dev, &node, 1, 0) == -ENOMEM);
+    assert(!apr.svcs_idr && !live && !nodes);
+    idr_error = 0;
+    name_error = -ENOMEM;
+    assert(apr_add_device(&dev, &node, 1, 0) == -ENOMEM);
+    assert(!apr.svcs_idr && !live && !nodes);
+    name_error = 0;
+    node.property_error = -EILSEQ;
+    assert(apr_add_device(&dev, &node, 1, 0) == -EILSEQ);
+    assert(!apr.svcs_idr && !live && !nodes);
+    node.property_error = -EINVAL;
+    assert(!apr_add_device(&dev, &node, 1, 0));
+    assert(apr.svcs_idr && live == 1 && nodes == 1);
+    assert(apr_add_device(&dev, &node, 1, 0) == -ENOSPC);
+    assert(apr.svcs_idr == &to_apr_device(added)->svc && live == 1 && nodes == 1);
+    idr_remove(&apr.svcs_idr, 1);
+    put_device(added);
+    assert(!live && !nodes);
+}
+''')
+
     def test_apr_route_binding(self):
         path = "drivers/soc/qcom/apr.c"
         run_c(COMMON + r'''
