@@ -208,6 +208,10 @@ struct pm8xxx_rtc { struct device *dev; void *nvmem_cell; bool use_uefi, has_off
 static u32 raw_seconds, stored_offset;
 static int backend_writes, backend_error;
 static int pm8xxx_rtc_read_raw(struct pm8xxx_rtc *r, u32 *v) { *v = raw_seconds; return 0; }
+#define CONFIG_EFI 1
+#define IS_ENABLED(x) (x)
+static int __attribute__((unused)) pm8xxx_rtc_lock_uefi_write(void) { return 0; }
+static void __attribute__((unused)) efivar_unlock(void) { }
 static int pm8xxx_rtc_write_nvmem_offset(struct pm8xxx_rtc *r, u32 v)
 { backend_writes++; stored_offset = v; return backend_error; }
 static int pm8xxx_rtc_write_uefi_offset(struct pm8xxx_rtc *r, u32 v)
@@ -1021,10 +1025,15 @@ int main(void) {
 
     def test_rtc_probe_real_efi_nvmem_backends(self):
         source = (ROOT / 'drivers/rtc/rtc-pm8xxx.c').read_text()
-        functions = '\n'.join(function(source, n) for n in (
+        lock = (function(source, 'pm8xxx_rtc_lock_uefi_write')
+                if 'static int pm8xxx_rtc_lock_uefi_write(' in source else '')
+        functions = lock + '\n' + '\n'.join(function(source, n) for n in (
             'pm8xxx_rtc_read_uefi_offset', 'pm8xxx_rtc_write_uefi_offset',
             'pm8xxx_rtc_read_nvmem_offset', 'pm8xxx_rtc_write_nvmem_offset',
             'pm8xxx_rtc_probe_offset', 'pm8xxx_rtc_write_offset', 'pm8xxx_rtc_update_offset'))
+        functions += '\n' + '\n'.join(function(source, n) for n in (
+            'pm8xxx_rtc_set_time', 'pm8xxx_rtc_read_time',
+            'pm8xxx_rtc_set_alarm', 'pm8xxx_rtc_read_alarm'))
         probe = function(source, 'pm8xxx_rtc_probe')
         shim = r'''
 #include <assert.h>
@@ -1055,25 +1064,32 @@ typedef unsigned long efi_status_t;
 #define U32_MAX UINT32_MAX
 #define IRQF_TRIGGER_RISING 1
 #define RTC_FEATURE_ALARM 1
+#define NUM_8_BIT_RTC_REGS 4
+#define PM8xxx_RTC_ALARM_ENABLE 0x80
 #define dev_dbg(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define kfree free
 struct device { struct device *parent; void *of_node, *data; };
 struct platform_device { struct device dev; };
 struct rtc_device { void *ops; unsigned long range_max, features[1]; };
+struct rtc_time { u32 secs; };
+struct rtc_wkalrm { struct rtc_time time; bool enabled; };
 struct of_device_id { const void *data; };
+struct pm8xxx_rtc_regs { unsigned alarm_rw, alarm_ctrl, alarm_en; };
 struct qcom_uefi_rtc_info { __le32 offset_gps; u8 reserved[8]; } __packed;
 struct pm8xxx_rtc { struct rtc_device *rtc; void *regmap; bool allow_set_time,use_uefi;
- int alarm_irq; const void *regs; struct device *dev; struct qcom_uefi_rtc_info rtc_info;
+ int alarm_irq; const struct pm8xxx_rtc_regs *regs; struct device *dev; struct qcom_uefi_rtc_info rtc_info;
  void *nvmem_cell; u32 offset, persisted_offset;
  bool has_offset, has_persisted_offset; };
 static int QCOM_UEFI_GUID, pm8xxx_rtc_ops;
-static const struct of_device_id pm8xxx_id_table[1]={{(void *)1}};
+static const struct pm8xxx_rtc_regs alarm_regs = { 0x10, 0x20, PM8xxx_RTC_ALARM_ENABLE };
+static const struct of_device_id pm8xxx_id_table[1]={{&alarm_regs}};
 static int nvmem_error=-ENOENT, efi_error, lock_error, read_error, write_error;
 static bool request_efi=true, efi_available=true, locked;
 static bool efi_writable=true;
 static size_t nvmem_size=4; static unsigned long efi_size=12;
 static u32 saved=100, raw=1000; static unsigned reads,writes,registered;
+static u32 alarm_raw; static unsigned alarm_ctrl;
 static struct pm8xxx_rtc *instance;
 static void *devm_nvmem_cell_get(struct device *d,const char *name) { return nvmem_error ? ERR_PTR(nvmem_error) : (void *)1; }
 static void *nvmem_cell_read(void *cell,size_t *len)
@@ -1089,10 +1105,10 @@ static efi_status_t efivar_get_variable(const void *name,void *guid,void *attrs,
 static bool efivar_supports_writes(void) { assert(locked); return efi_writable; }
 static efi_status_t efivar_set_variable_locked(const void *name,void *guid,unsigned attrs,unsigned long size,void *data,bool nonblocking)
 { assert(locked && !nonblocking); if(write_error)return 1; assert(size==12 && attrs==7); saved=((struct qcom_uefi_rtc_info *)data)->offset_gps; writes++; return 0; }
-static int efi_status_to_err(efi_status_t status) { return status ? -EIO : 0; }
+static int efi_status_to_err(efi_status_t status) { return status == 2 ? -ENOENT : status ? -EIO : 0; }
 static bool efivar_is_available(void) { return efi_available; }
 static bool of_property_read_bool(void *node,const char *name)
-{ if(!strcmp(name,"qcom,no-alarm")) return true; if(!strcmp(name,"qcom,uefi-rtc-info")) return request_efi; return false; }
+{ return !strcmp(name,"qcom,uefi-rtc-info") && request_efi; }
 static const struct of_device_id *of_match_node(const void *table,void *node) { return pm8xxx_id_table; }
 static void *devm_kzalloc(struct device *d,size_t size,int flags) { return instance=calloc(1,size); }
 static void *dev_get_regmap(struct device *d,void *name) { return (void *)1; }
@@ -1107,6 +1123,18 @@ static void devm_device_init_wakeup(struct device *d) { }
 static void clear_bit(int n,unsigned long *bits) { *bits &= ~(1UL<<n); }
 static int devm_rtc_register_device(struct rtc_device *r) { assert(r->ops==&pm8xxx_rtc_ops && r->range_max==U32_MAX); registered++; return 0; }
 static int pm8xxx_rtc_read_raw(struct pm8xxx_rtc *r,u32 *v) { *v=raw; return 0; }
+static int __pm8xxx_rtc_set_time(struct pm8xxx_rtc *r,u32 v) { assert(false); return -EINVAL; }
+static void *dev_get_drvdata(struct device *d) { return d->data; }
+static u32 rtc_tm_to_time64(struct rtc_time *tm) { return tm->secs; }
+static void rtc_time64_to_tm(u32 secs, struct rtc_time *tm) { tm->secs=secs; }
+static int regmap_update_bits(void *map,unsigned reg,unsigned mask,unsigned val)
+{ assert(reg==alarm_regs.alarm_ctrl); alarm_ctrl=(alarm_ctrl & ~mask) | val; return 0; }
+static int regmap_bulk_write(void *map,unsigned reg,void *buf,size_t size)
+{ assert(reg==alarm_regs.alarm_rw && size==4); alarm_raw=get_unaligned_le32(buf); return 0; }
+static int regmap_bulk_read(void *map,unsigned reg,void *buf,size_t size)
+{ assert(reg==alarm_regs.alarm_rw && size==4); put_unaligned_le32(alarm_raw,buf); return 0; }
+static int regmap_read(void *map,unsigned reg,unsigned *val)
+{ assert(reg==alarm_regs.alarm_ctrl); *val=alarm_ctrl; return 0; }
 '''
         main = r'''
 int main(void) {
@@ -1120,7 +1148,27 @@ int main(void) {
  assert(pm8xxx_rtc_update_offset(r,raw+previous+100)==-EIO && r->offset==previous);
  write_error=0; free(r);
  efi_writable=false; unsigned before=registered;
- assert(pm8xxx_rtc_probe(&p)==-EROFS && registered==before && !locked); free(instance);
+ assert(!pm8xxx_rtc_probe(&p) && registered==before+1 && !locked);
+ r=instance;
+ struct rtc_time tm;
+ assert(!pm8xxx_rtc_read_time(&p.dev,&tm) && tm.secs==raw+315965000);
+ struct rtc_wkalrm alarm={.time={tm.secs+60},.enabled=true};
+ assert(!pm8xxx_rtc_set_alarm(&p.dev,&alarm) && alarm_raw==raw+60);
+ memset(&alarm,0,sizeof(alarm));
+ assert(!pm8xxx_rtc_read_alarm(&p.dev,&alarm) && alarm.enabled && alarm.time.secs==tm.secs+60);
+ unsigned old_writes=writes;
+ tm.secs++;
+ assert(pm8xxx_rtc_set_time(&p.dev,&tm)==-EROFS && r->offset==315965000);
+ tm.secs+=30;
+ assert(pm8xxx_rtc_set_time(&p.dev,&tm)==-EROFS && writes==old_writes && !locked);
+ free(r);
+ efi_error=2;
+ assert(!pm8xxx_rtc_probe(&p) && registered==before+2);
+ assert(pm8xxx_rtc_read_time(&p.dev,&tm)==-ENODATA);
+ assert(pm8xxx_rtc_set_alarm(&p.dev,&alarm)==-ENODATA);
+ assert(pm8xxx_rtc_set_time(&p.dev,&tm)==-EROFS && !instance->has_offset && !locked);
+ free(instance);
+ efi_error=0;
  efi_writable=true;
  nvmem_error=0; reads=writes=0; saved=123;
  assert(!pm8xxx_rtc_probe(&p)); r=instance;

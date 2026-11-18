@@ -86,6 +86,22 @@ struct pm8xxx_rtc {
 	bool has_persisted_offset;
 };
 
+/* On success, the caller owns the EFI variable lock. */
+static int pm8xxx_rtc_lock_uefi_write(void)
+{
+	int rc;
+
+	rc = efivar_lock();
+	if (rc)
+		return rc;
+	if (!efivar_supports_writes()) {
+		efivar_unlock();
+		return -EROFS;
+	}
+
+	return 0;
+}
+
 #ifdef CONFIG_EFI
 
 MODULE_IMPORT_NS("EFIVAR");
@@ -109,11 +125,6 @@ static int pm8xxx_rtc_read_uefi_offset(struct pm8xxx_rtc *rtc_dd)
 	rc = efivar_lock();
 	if (rc)
 		return rc;
-
-	if (!efivar_supports_writes()) {
-		efivar_unlock();
-		return -EROFS;
-	}
 
 	status = efivar_get_variable(QCOM_UEFI_NAME, &QCOM_UEFI_GUID, NULL,
 				     &size, rtc_info);
@@ -147,13 +158,9 @@ static int pm8xxx_rtc_write_uefi_offset(struct pm8xxx_rtc *rtc_dd, u32 offset)
 	u32 offset_gps;
 	int rc;
 
-	rc = efivar_lock();
+	rc = pm8xxx_rtc_lock_uefi_write();
 	if (rc)
 		return rc;
-	if (!efivar_supports_writes()) {
-		efivar_unlock();
-		return -EROFS;
-	}
 
 	/* Convert from Unix to GPS time offset */
 	offset_gps = offset - (u32)RTC_TIMESTAMP_EPOCH_GPS;
@@ -317,6 +324,11 @@ static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
 		rc = pm8xxx_rtc_write_offset(rtc_dd, offset);
 		if (rc)
 			return rc;
+	} else if (IS_ENABLED(CONFIG_EFI) && rtc_dd->use_uefi) {
+		rc = pm8xxx_rtc_lock_uefi_write();
+		if (rc)
+			return rc;
+		efivar_unlock();
 	}
 
 	rtc_dd->offset = offset;
