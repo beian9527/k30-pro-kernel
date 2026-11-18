@@ -66,6 +66,11 @@ int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt)
 
 	spin_lock_irqsave(&adev->svc.lock, flags);
 
+	if (READ_ONCE(adev->service_down) || !READ_ONCE(apr->rx_enabled)) {
+		spin_unlock_irqrestore(&adev->svc.lock, flags);
+		return -ENODEV;
+	}
+
 	hdr = &pkt->hdr;
 	hdr->src_domain = APR_DOMAIN_APPS;
 	hdr->src_svc = adev->svc.id;
@@ -418,6 +423,9 @@ static void apr_device_remove(struct device *dev)
 	const struct apr_driver *adrv = to_apr_driver(dev->driver);
 	struct packet_router *apr = dev_get_drvdata(dev->parent);
 
+	if (adrv->quiesce && !READ_ONCE(adev->service_down) && READ_ONCE(apr->rx_enabled))
+		adrv->quiesce(adev);
+
 	spin_lock(&apr->svcs_lock);
 	adev->driver = NULL;
 	adev->svc.callback = NULL;
@@ -606,6 +614,7 @@ static int apr_remove_device(struct device *dev, void *svc_path)
 	if (svc_path && (!adev->service_path || strcmp(adev->service_path, svc_path)))
 		return 0;
 
+	WRITE_ONCE(adev->service_down, true);
 	spin_lock(&apr->svcs_lock);
 	idr_remove(&apr->svcs_idr, adev->svc.id);
 	spin_unlock(&apr->svcs_lock);
@@ -635,7 +644,7 @@ static void apr_remove(struct rpmsg_device *rpdev)
 	unsigned long flags;
 
 	spin_lock_irqsave(&apr_rx_lock, flags);
-	apr->rx_enabled = false;
+	WRITE_ONCE(apr->rx_enabled, false);
 	spin_unlock_irqrestore(&apr_rx_lock, flags);
 
 	pdr_handle_release(apr->pdr);
@@ -702,7 +711,7 @@ static int apr_probe(struct rpmsg_device *rpdev)
 	idr_init(&apr->svcs_idr);
 
 	spin_lock_irqsave(&apr_rx_lock, flags);
-	apr->rx_enabled = true;
+	WRITE_ONCE(apr->rx_enabled, true);
 	dev_set_drvdata(dev, apr);
 	spin_unlock_irqrestore(&apr_rx_lock, flags);
 

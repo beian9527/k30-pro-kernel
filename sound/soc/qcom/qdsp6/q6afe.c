@@ -412,6 +412,8 @@ struct q6afe {
 	bool waiting;
 	bool completed;
 	bool stopping;
+	bool closing;
+	unsigned long close_deadline;
 	struct aprv2_ibasic_rsp_result_t result;
 	u32 vote_handle;
 	wait_queue_head_t wait;
@@ -1230,6 +1232,41 @@ int q6afe_get_port_id(int index)
 }
 EXPORT_SYMBOL_GPL(q6afe_get_port_id);
 
+static bool q6afe_is_release(const struct apr_pkt *pkt)
+{
+	const struct afe_port_param_data_v2 *param;
+	const void *data;
+
+	switch (pkt->hdr.opcode) {
+	case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
+	case AFE_PORT_CMD_DEVICE_STOP:
+		return true;
+	case AFE_SVC_CMD_SET_PARAM:
+		param = (const void *)(pkt->payload + sizeof(struct afe_svc_cmd_set_param));
+		break;
+	case AFE_PORT_CMD_SET_PARAM_V2:
+		param = (const void *)(pkt->payload + sizeof(struct afe_port_cmd_set_param_v2));
+		break;
+	default:
+		return false;
+	}
+
+	data = param + 1;
+	switch (param->param_id) {
+	case AFE_PARAM_ID_CLOCK_SET:
+		return !((const struct afe_clk_set *)data)->enable;
+	case AFE_PARAM_ID_LPAIF_CLK_CONFIG: {
+		const struct afe_clk_cfg *cfg = data;
+
+		return !cfg->clk_val1 && !cfg->clk_val2;
+	}
+	case AFE_PARAM_ID_INT_DIGITAL_CDC_CLK_CONFIG:
+		return !((const struct afe_digital_clk_cfg *)data)->clk_val;
+	default:
+		return false;
+	}
+}
+
 static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 			    struct q6afe_port *port, uint32_t rsp_opcode,
 			    uint32_t *client_handle, bool *sent)
@@ -1237,6 +1274,7 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	struct q6afe_late_vote *vote = NULL, *entry;
 	wait_queue_head_t *wait;
 	struct aprv2_ibasic_rsp_result_t *result;
+	unsigned long timeout = msecs_to_jiffies(TIMEOUT_MS);
 	unsigned long flags;
 	int ret;
 	bool submitted = false, recovering = false;
@@ -1270,6 +1308,16 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 		ret = -ENODEV;
 		spin_unlock_irqrestore(&afe->response_lock, flags);
 		goto unlock;
+	}
+	if (afe->closing) {
+		unsigned long now = jiffies;
+
+		if (!q6afe_is_release(pkt) || time_after_eq(now, afe->close_deadline)) {
+			ret = -ENODEV;
+			spin_unlock_irqrestore(&afe->response_lock, flags);
+			goto unlock;
+		}
+		timeout = afe->close_deadline - now;
 	}
 	if (port && port->recovery_pending) {
 		if (pkt->hdr.opcode != AFE_PORT_CMD_DEVICE_STOP ||
@@ -1332,7 +1380,7 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 
 	ret = wait_event_timeout(*wait, READ_ONCE(afe->completed) ||
 				 READ_ONCE(afe->stopping),
-				 msecs_to_jiffies(TIMEOUT_MS));
+				 timeout);
 	ret = ret ? 0 : -ETIMEDOUT;
 
 out:
@@ -2139,6 +2187,8 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 
 	/* Serialize the lookup and publication of a new port instance. */
 	guard(mutex)(&afe->lock);
+	if (READ_ONCE(afe->closing) || READ_ONCE(afe->stopping))
+		return ERR_PTR(-ENODEV);
 
 	/* if port is multiple times bind/unbind before callback finishes */
 	port = q6afe_find_port(afe, id);
@@ -2420,6 +2470,32 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 }
 EXPORT_SYMBOL(q6afe_vote_lpass_core_hw);
 
+static void q6afe_quiesce(struct apr_device *adev)
+{
+	struct q6afe *afe = dev_get_drvdata(&adev->dev);
+	struct q6afe_late_vote *vote;
+	unsigned long flags;
+
+	spin_lock_irqsave(&afe->response_lock, flags);
+	afe->close_deadline = jiffies + msecs_to_jiffies(TIMEOUT_MS);
+	WRITE_ONCE(afe->closing, true);
+	spin_unlock_irqrestore(&afe->response_lock, flags);
+
+	of_platform_depopulate(&adev->dev);
+
+	/* Child owners are gone. Reclaim known resources within the same budget. */
+	spin_lock_irqsave(&afe->response_lock, flags);
+	list_for_each_entry(vote, &afe->late_votes, node) {
+		if (vote->owned) {
+			vote->owned = false;
+			mod_delayed_work(system_wq, &afe->vote_work, 0);
+		}
+	}
+	spin_unlock_irqrestore(&afe->response_lock, flags);
+	flush_delayed_work(&afe->vote_work);
+	flush_delayed_work(&afe->port_work);
+}
+
 static void q6afe_remove(struct apr_device *adev)
 {
 	struct device *dev = &adev->dev;
@@ -2443,7 +2519,8 @@ static void q6afe_remove(struct apr_device *adev)
 	/* Wait for an aborted sender before removing its child consumers. */
 	mutex_lock(&afe->lock);
 	mutex_unlock(&afe->lock);
-	of_platform_depopulate(dev);
+	if (!afe->closing)
+		of_platform_depopulate(dev);
 
 	spin_lock_irqsave(&q6afe_callback_lock, flags);
 	dev_set_drvdata(dev, NULL);
@@ -2520,6 +2597,7 @@ MODULE_DEVICE_TABLE(of, q6afe_device_id);
 
 static struct apr_driver qcom_q6afe_driver = {
 	.probe = q6afe_probe,
+	.quiesce = q6afe_quiesce,
 	.remove = q6afe_remove,
 	.callback = q6afe_callback,
 	.driver = {

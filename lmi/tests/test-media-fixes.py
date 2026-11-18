@@ -908,6 +908,13 @@ def afe_vote_protocol():
         "q6afe_late_port_response", "q6afe_late_vote_response",
         "q6afe_complete_response", "q6afe_callback") if f"{name}(" in source)
     helper = function(source, "afe_apr_send_pkt")
+    if "q6afe_is_release(" in source:
+        structs += "\n" + "\n".join(re.search(
+            rf"struct {name} \{{.*?\}}(?: __packed)?;", source, re.S).group()
+            for name in ["afe_port_param_data_v2", "afe_svc_cmd_set_param",
+                         "afe_port_cmd_set_param_v2", "afe_clk_set",
+                         "afe_digital_clk_cfg", "afe_clk_cfg"])
+        helper = function(source, "q6afe_is_release") + helper
     vote = function(source, "q6afe_vote_lpass_core_hw")
     unvote = function(source, "q6afe_unvote") + function(source, "q6afe_unvote_lpass_core_hw")
     shim = COMMON + r'''
@@ -932,6 +939,9 @@ typedef uint16_t u16;
 #define AFE_PORT_CMD_DEVICE_STOP 0x100e6
 #define AFE_PORT_CMD_DEVICE_START 0x100e5
 #define AFE_SVC_CMD_SET_PARAM 0x100f3
+#define AFE_PARAM_ID_CLOCK_SET 0x10200
+#define AFE_PARAM_ID_LPAIF_CLK_CONFIG 0x10201
+#define AFE_PARAM_ID_INT_DIGITAL_CDC_CLK_CONFIG 0x10202
 #define AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST 0x100f4
 #define AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST 0x100f5
 #define AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST 0x100f6
@@ -940,6 +950,8 @@ typedef uint16_t u16;
 #define APR_HDR_LEN(n) (n)
 #define APR_HDR_FIELD(type, len, ver) (len)
 #define msecs_to_jiffies(n) (n)
+static unsigned long jiffies;
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
 #define wait_event_timeout(wait, condition, timeout) ((void)&(wait), (void)(timeout), (condition) ? 1 : 0)
 static void free_local(void *ptr) { free(*(void **)ptr); }
 #define __free(fn) __attribute__((cleanup(free_local)))
@@ -989,7 +1001,8 @@ struct q6afe {
     spinlock_t response_lock;
     struct q6afe_port *active_port;
     u32 token, command_opcode, response_opcode;
-    bool waiting, completed, stopping;
+    bool waiting, completed, stopping, closing;
+    unsigned long close_deadline;
     struct list_head late_votes;
     struct delayed_work vote_work, port_work;
     struct list_head port_list;
@@ -1228,6 +1241,7 @@ int main(void)
     order_shim = order_shim.replace("static unsigned char *guard_payload;", "")
     order_shim = order_shim.replace("static int remote_votes;", "").replace("static u32 next_handle;", "")
     order_shim = order_shim.replace("static bool remote_started;", "").replace("static int stops;", "")
+    order_shim = order_shim.replace("static unsigned long jiffies;", "")
     order_shim = order_shim.replace("static u32 q6afe_token = AFE_CLK_TOKEN;", "")
     order_shim = order_shim.replace("static int wakes, mode, sends, callback_ret, allocation_error;",
                                     "static int wakes, allocation_error;")
@@ -1363,12 +1377,28 @@ int main(void)
     q6afe_reclaim_votes(&afe.vote_work.work);
     assert(!remote_votes && list_empty(&afe.late_votes));
     assert(!q6afe_callback(&apr, &rsp) && afe.vote_work.work.queued == queued);
+    assert(!q6afe_vote_lpass_core_hw(&child, 2, "client", &handle));
+    afe.closing = true;
+    afe.close_deadline = jiffies + 1;
+    assert(q6afe_vote_lpass_core_hw(&child, 2, "client", &(u32){0}) == -ENODEV);
+    assert(!q6afe_unvote_lpass_core_hw(&child, 2, handle) && !remote_votes);
+    struct q6afe_port port = { .afe = &afe, .refcount = 1, .token = 1, .id = 1 };
+    INIT_LIST_HEAD(&afe.port_list);
+    list_add_tail(&port.node, &afe.port_list);
+    struct apr_pkt start = { .hdr.opcode = AFE_PORT_CMD_DEVICE_START };
+    assert(afe_apr_send_pkt(&afe, &start, &port, start.hdr.opcode, NULL, NULL) == -ENODEV);
+    mode = 34;
+    remote_started = true;
+    assert(!q6afe_port_stop(&port) && !remote_started);
+    jiffies = afe.close_deadline;
+    int old_sends = sends;
+    assert(q6afe_port_stop(&port) == -ENODEV && sends == old_sends);
     return 0;
 }
 '''
-    run_c("AFE ordinary unvote keeps ownership across transport/rejection/lost ACK; late ACK reconciles",
-          shim + structs + callback + send + helper + vote + unvote + worker + owner_main)
     port_funcs = function(source, "q6afe_port_put") + function(source, "q6afe_port_stop") + function(source, "q6afe_reclaim_ports")
+    run_c("AFE unvote recovery and closing permits only bounded release requests",
+          shim + structs + callback + send + helper + vote + unvote + worker + port_funcs + owner_main)
     port_main = r'''
 static void late_port_ack(struct apr_device *apr, struct q6afe_port *port, u32 status)
 {
@@ -1489,12 +1519,18 @@ int main(void)
 def afe_remove_fixture():
     source = (ROOT / 'sound/soc/qcom/qdsp6/q6afe.c').read_text()
     remove = function(source, 'q6afe_remove')
+    if "q6afe_quiesce(" in source:
+        remove = function(source, 'q6afe_quiesce') + remove
     callback = function(source, 'q6afe_callback')
     table = re.search(r'static struct apr_driver qcom_q6afe_driver = \{.*?\n\};', source, re.S).group()
     shim = COMMON + r'''
 #include <stddef.h>
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define READ_ONCE(x) (x)
+#define msecs_to_jiffies(n) (n)
+#define TIMEOUT_MS 3000
+#define system_wq NULL
+static unsigned long jiffies;
 #define APR_BASIC_RSP_RESULT 1
 #define AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST 2
 #define of_match_ptr(x) NULL
@@ -1514,9 +1550,9 @@ struct afe_cmd_rsp_remote_lpass_core_hw_vote_request { uint32_t client_handle; }
 struct mutex { int held; };
 struct delayed_work { bool pending; };
 struct q6afe_port { struct list_head node; bool recovery_pending; int refs,wait; };
-struct q6afe_late_vote { struct list_head node; };
+struct q6afe_late_vote { struct list_head node; bool owned; };
 struct q6afe { struct mutex lock; int response_lock,port_list_lock,wait;
- bool stopping; struct q6afe_port *active_port;
+ bool stopping, closing; unsigned long close_deadline; struct q6afe_port *active_port;
  struct delayed_work vote_work,port_work; struct list_head late_votes,port_list; };
 static int q6afe_callback_lock, cancellations,children_removed,frees,completions;
 #define spin_lock_irqsave(l,f) do { (f)=0; assert(!(*(l))++); } while(0)
@@ -1530,10 +1566,25 @@ static void dev_set_drvdata(struct device *d,void *p) { assert(q6afe_callback_lo
 static void wake_up(int *wait) { (*wait)++; }
 static struct q6afe *active_afe;
 static struct device *active_dev;
+static bool route;
+static unsigned release_acks, drain_runs;
+static bool mod_delayed_work(void *q, struct delayed_work *w, unsigned long delay)
+{ w->pending = true; return true; }
+static bool flush_delayed_work(struct delayed_work *w)
+{ assert(route && active_afe->closing); drain_runs++; w->pending = false; return true; }
 static void cancel_delayed_work_sync(struct delayed_work *w)
 { assert(active_afe->stopping && active_dev->data==active_afe); w->pending=false; cancellations++; }
 static void of_platform_depopulate(struct device *d)
-{ assert(cancellations==2 && d->data==active_afe && active_afe->stopping); children_removed++; }
+{
+    assert(d->data==active_afe);
+    if (route) {
+        assert(active_afe->closing && !active_afe->stopping && !cancellations);
+        release_acks++;
+    } else {
+        assert(cancellations==2 && active_afe->stopping);
+    }
+    children_removed++;
+}
 static void test_free(void *p) { assert(!active_dev->data && children_removed); frees++; free(p); }
 #define kfree test_free
 static void q6afe_port_put(struct q6afe_port *p)
@@ -1541,6 +1592,7 @@ static void q6afe_port_put(struct q6afe_port *p)
 static void q6afe_complete_response(struct q6afe *a,const struct apr_hdr *h,uint32_t op,uint32_t status,uint32_t handle) { completions++; }
 static int q6afe_probe(struct apr_device *a) { return 0; }
 struct apr_driver { int (*probe)(struct apr_device *); void (*remove)(struct apr_device *);
+ void (*quiesce)(struct apr_device *);
  int (*callback)(struct apr_device *,const struct apr_resp_pkt *);
  struct { const char *name; const void *of_match_table; } driver; };
 '''
@@ -1566,6 +1618,21 @@ int main(void) {
  struct apr_resp_pkt reply={.hdr.opcode=APR_BASIC_RSP_RESULT,.payload=(void *)1,.payload_size=8};
  assert(!qcom_q6afe_driver.callback(&adev,&reply) && !completions);
  puts("AFE real driver remove table -> stop/wake/cancel/depopulate/revoke/references PASS");
+
+ struct q6afe online={0};
+ INIT_LIST_HEAD(&online.port_list); INIT_LIST_HEAD(&online.late_votes);
+ active_afe=&online; adev.dev.data=&online; cancellations=children_removed=0;
+ v=calloc(1,sizeof(*v)); v->owned=true; list_add_tail(&v->node,&online.late_votes);
+ route=true;
+ if (!qcom_q6afe_driver.quiesce)
+     return 1;
+ qcom_q6afe_driver.quiesce(&adev);
+ assert(online.closing && !online.stopping && !v->owned);
+ assert(children_removed==1 && release_acks==1 && drain_runs==2);
+ route=false;
+ qcom_q6afe_driver.remove(&adev);
+ assert(online.stopping && !adev.dev.data && cancellations==2 && children_removed==1);
+ return 0;
 }
 '''
     run_c('AFE full real remove and late callback after drvdata revocation', shim + remove + callback + table + main)
@@ -2422,7 +2489,9 @@ static int refcount_dec_and_test(atomic_uint *ref)
 struct list_head { struct list_head *next, *prev; };
 typedef struct { pthread_mutex_t mutex; } spinlock_t;
 struct mutex { pthread_mutex_t mutex; };
-struct q6afe { struct list_head port_list; spinlock_t port_list_lock; struct mutex lock; };
+struct q6afe { struct list_head port_list; spinlock_t port_list_lock; struct mutex lock;
+    bool closing, stopping; };
+#define READ_ONCE(x) (x)
 struct q6afe_port { int token; struct kref refcount; struct q6afe *afe;
                     struct list_head node; void *scfg; int id, cfg_type, wait; };
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))

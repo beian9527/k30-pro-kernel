@@ -703,6 +703,7 @@ static int msm_dai_q6_dai_remove(struct snd_soc_dai *dai)
 {
 	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
 
+	q6afe_dai_shutdown(NULL, dai);
 	q6afe_port_put(dai_data->port[dai->id]);
 	dai_data->port[dai->id] = NULL;
 

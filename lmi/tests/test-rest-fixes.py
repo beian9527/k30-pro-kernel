@@ -145,6 +145,7 @@ static int apr_rx_lock, lock_depth;
 static struct rpmsg_device rpdev;
 static char header[20];
 #define APR_HDR_SIZE sizeof(header)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define GFP_ATOMIC 0
 #define kzalloc_flex(x, member, n, flags) calloc(1, sizeof(x) + (n))
 #define kfree free
@@ -579,6 +580,7 @@ struct apr_device;
 struct apr_driver {
     int (*probe)(struct apr_device *);
     void (*remove)(struct apr_device *);
+    void (*quiesce)(struct apr_device *);
     int (*callback)(struct apr_device *, const struct apr_resp_pkt *);
     void *gpr_callback;
 };
@@ -586,9 +588,9 @@ struct device { struct apr_driver *driver; struct device *parent; void *data; };
 struct packet_router;
 struct pkt_router_svc { int id; struct device *dev; void *callback; };
 struct apr_device { struct device dev; struct pkt_router_svc svc;
-                    const struct apr_driver *driver; };
+                    const struct apr_driver *driver; bool service_down; };
 struct packet_router { struct device *dev; struct pkt_router_svc *svcs_idr;
-                       int svcs_lock, svcs_srcu; };
+                       int svcs_lock, svcs_srcu; bool rx_enabled; };
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define to_apr_device(p) container_of(p, struct apr_device, dev)
 #define svc_to_apr_device(p) container_of(p, struct apr_device, svc)
@@ -601,6 +603,7 @@ struct packet_router { struct device *dev; struct pkt_router_svc *svcs_idr;
 #define APR_MSG_TYPE_MAX 4
 #define APR_DOMAIN_MAX 8
 #define APR_SVC_MAX 16
+#define READ_ONCE(x) (x)
 #define spin_lock(x) ((void)(x))
 #define spin_unlock(x) ((void)(x))
 #define spin_lock_irqsave(lock, flags) ((flags) = 0)
@@ -618,7 +621,7 @@ static void synchronize_srcu(int *srcu) { assert(!*srcu); drained++; }
               function(path, "apr_device_remove") + r'''
 static struct packet_router apr;
 static struct apr_rx_buf packet = { .len = APR_HDR_SIZE, .buf = {{ .pkt_size = APR_HDR_SIZE }} };
-static int delivered, probe_status;
+static int delivered, probe_status, quiesced;
 static int callback(struct apr_device *adev, const struct apr_resp_pkt *resp) {
     assert(apr.svcs_srcu == 1 && resp->payload == NULL);
     delivered++;
@@ -628,16 +631,21 @@ static int probe(struct apr_device *adev) {
     assert(apr_do_rx_callback(&apr, &packet) == -EINVAL);
     return probe_status;
 }
+static void quiesce(struct apr_device *adev) {
+    assert(apr_do_rx_callback(&apr, &packet) == 0);
+    quiesced++;
+}
 static void remove_device(struct apr_device *adev) {
     assert(drained && apr_do_rx_callback(&apr, &packet) == -EINVAL);
 }
 int main(void) {
-    struct apr_driver driver = { .probe = probe, .remove = remove_device,
+    struct apr_driver driver = { .probe = probe, .remove = remove_device, .quiesce = quiesce,
                                  .callback = callback };
     struct device parent = { .driver = &driver, .data = &apr };
     struct apr_device adev = { .dev = { .parent = &parent, .driver = &driver },
                                .svc = { .dev = &parent } };
     apr.dev = &parent;
+    apr.rx_enabled = true;
     apr.svcs_idr = &adev.svc;
     probe_status = -EAGAIN;
     assert(apr_device_probe(&adev.dev) == -EAGAIN);
@@ -646,9 +654,18 @@ int main(void) {
     assert(!apr_device_probe(&adev.dev));
     assert(!apr_do_rx_callback(&apr, &packet) && delivered == 1);
     apr_device_remove(&adev.dev);
+    assert(quiesced == 1 && delivered == 2);
     assert(apr.svcs_idr == &adev.svc);
     assert(!apr_device_probe(&adev.dev));
-    assert(!apr_do_rx_callback(&apr, &packet) && delivered == 2);
+    assert(!apr_do_rx_callback(&apr, &packet) && delivered == 3);
+    adev.service_down = true;
+    apr_device_remove(&adev.dev);
+    assert(quiesced == 1 && delivered == 3);
+    adev.service_down = false;
+    apr.rx_enabled = false;
+    assert(!apr_device_probe(&adev.dev));
+    apr_device_remove(&adev.dev);
+    assert(quiesced == 1 && delivered == 3);
 }
 ''')
 
@@ -780,12 +797,14 @@ int main(void) {
 #include <string.h>
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 struct apr_device;
-struct apr_driver { void (*remove)(struct apr_device *); };
+struct apr_driver { void (*remove)(struct apr_device *); void (*quiesce)(struct apr_device *); };
 struct device { struct apr_driver *driver; struct device *parent; void *data; };
 struct pkt_router_svc { int id; void *callback; };
 struct apr_device { struct device dev; struct pkt_router_svc svc; const char *service_path;
-                    const struct apr_driver *driver; };
-struct packet_router { int svcs_lock, svcs_srcu; struct pkt_router_svc *svcs_idr; };
+                    const struct apr_driver *driver; bool service_down; };
+struct packet_router { int svcs_lock, svcs_srcu; struct pkt_router_svc *svcs_idr; bool rx_enabled; };
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define to_apr_device(p) container_of(p,struct apr_device,dev)
 #define to_apr_driver(p) (p)
 #define dev_get_drvdata(p) ((p)->data)

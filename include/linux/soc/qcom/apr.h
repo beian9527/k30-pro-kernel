@@ -142,6 +142,7 @@ struct apr_device {
 	char name[APR_NAME_SIZE];
 	const char *service_path;
 	const struct apr_driver *driver;
+	bool service_down;
 	struct pkt_router_svc svc;
 	struct list_head node;
 };
@@ -153,6 +154,8 @@ typedef struct apr_device gpr_device_t;
 
 struct apr_driver {
 	int	(*probe)(struct apr_device *sl);
+	/* Online unbind, while the bound driver's RX route is still published. */
+	void	(*quiesce)(struct apr_device *sl);
 	void	(*remove)(struct apr_device *sl);
 	int	(*callback)(struct apr_device *a,
 			    const struct apr_resp_pkt *d);
