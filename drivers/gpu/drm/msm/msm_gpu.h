@@ -220,6 +220,7 @@ struct msm_gpu {
 
 	void __iomem *mmio;
 	int irq;
+	bool irq_enabled;
 
 	struct drm_gpuvm *vm;
 
@@ -753,6 +754,8 @@ struct drm_gpuvm *
 msm_gpu_create_private_vm(struct msm_gpu *gpu, struct task_struct *task,
 			  bool kernel_managed);
 
+int msm_gpu_irq_init(struct msm_gpu *gpu);
+void msm_gpu_irq_fini(struct msm_gpu *gpu);
 void msm_gpu_cleanup(struct msm_gpu *gpu);
 
 struct msm_gpu *adreno_load_gpu(struct drm_device *dev);

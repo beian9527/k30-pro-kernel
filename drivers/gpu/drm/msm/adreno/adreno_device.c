@@ -245,9 +245,16 @@ static int adreno_bind(struct device *dev, struct device *master, void *data)
 
 	ret = dev_pm_opp_of_find_icc_paths(dev, NULL);
 	if (ret)
-		return ret;
+		goto err_destroy;
 
-	return 0;
+	ret = msm_gpu_irq_init(gpu);
+	if (!ret)
+		return 0;
+
+err_destroy:
+	gpu->funcs->destroy(gpu);
+	priv->gpu_pdev = NULL;
+	return ret;
 }
 
 static int adreno_system_suspend(struct device *dev);
@@ -259,6 +266,7 @@ static void adreno_unbind(struct device *dev, struct device *master,
 
 	if (pm_runtime_enabled(dev))
 		WARN_ON_ONCE(adreno_system_suspend(dev));
+	msm_gpu_irq_fini(gpu);
 	gpu->funcs->destroy(gpu);
 
 	priv->gpu_pdev = NULL;

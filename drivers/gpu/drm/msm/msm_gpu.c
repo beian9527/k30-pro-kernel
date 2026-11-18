@@ -166,11 +166,19 @@ int msm_gpu_hw_init(struct msm_gpu *gpu)
 	if (!gpu->needs_hw_init)
 		return 0;
 
-	disable_irq(gpu->irq);
+	if (gpu->irq_enabled) {
+		disable_irq(gpu->irq);
+		gpu->irq_enabled = false;
+	}
+
 	ret = gpu->funcs->hw_init(gpu);
-	if (!ret)
+	if (!ret) {
 		gpu->needs_hw_init = false;
-	enable_irq(gpu->irq);
+		if (gpu->irq) {
+			enable_irq(gpu->irq);
+			gpu->irq_enabled = true;
+		}
+	}
 
 	return ret;
 }
@@ -839,6 +847,36 @@ static irqreturn_t irq_handler(int irq, void *data)
 	return gpu->funcs->irq(gpu);
 }
 
+int msm_gpu_irq_init(struct msm_gpu *gpu)
+{
+	struct platform_device *pdev = gpu->pdev;
+	int irq, ret;
+
+	irq = platform_get_irq(pdev, 0);
+	if (irq < 0)
+		return irq;
+
+	ret = devm_request_irq(&pdev->dev, irq, irq_handler,
+			       IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, "gpu-irq", gpu);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "failed to request IRQ%u\n", irq);
+
+	gpu->irq = irq;
+	return 0;
+}
+
+void msm_gpu_irq_fini(struct msm_gpu *gpu)
+{
+	timer_shutdown_sync(&gpu->hangcheck_timer);
+	scoped_guard(mutex, &gpu->lock) {
+		/* Free masks the IRQ and waits for any running handler. */
+		devm_free_irq(&gpu->pdev->dev, gpu->irq, gpu);
+		gpu->irq_enabled = false;
+		gpu->irq = 0;
+	}
+	kthread_flush_worker(gpu->worker);
+}
+
 static int get_clocks(struct platform_device *pdev, struct msm_gpu *gpu)
 {
 	int ret = devm_clk_bulk_get_all(&pdev->dev, &gpu->grp_clks);
@@ -929,20 +967,6 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 	gpu->mmio = msm_ioremap(pdev, config->ioname);
 	if (IS_ERR(gpu->mmio)) {
 		ret = PTR_ERR(gpu->mmio);
-		goto fail;
-	}
-
-	/* Get Interrupt: */
-	gpu->irq = platform_get_irq(pdev, 0);
-	if (gpu->irq < 0) {
-		ret = gpu->irq;
-		goto fail;
-	}
-
-	ret = devm_request_irq(&pdev->dev, gpu->irq, irq_handler,
-			IRQF_TRIGGER_HIGH, "gpu-irq", gpu);
-	if (ret) {
-		DRM_DEV_ERROR(drm->dev, "failed to request IRQ%u: %d\n", gpu->irq, ret);
 		goto fail;
 	}
 

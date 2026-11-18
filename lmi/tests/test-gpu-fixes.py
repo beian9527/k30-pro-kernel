@@ -180,6 +180,71 @@ int main(void)
 }
 ''')
 
+    def test_gpu_pending_irq(self):
+        fn = function("drivers/gpu/drm/msm/msm_gpu.c", "msm_gpu_hw_init", "int ")
+        run_c(r'''
+#include <assert.h>
+#include <stdbool.h>
+struct msm_gpu;
+struct msm_gpu_funcs { int (*hw_init)(struct msm_gpu *); };
+struct msm_gpu {
+    bool lock, needs_hw_init, irq_enabled;
+    int irq;
+    const struct msm_gpu_funcs *funcs;
+};
+static int depth, init_error, handled;
+static bool rings_ready;
+#define WARN_ON(cond) assert(!(cond))
+#define mutex_is_locked(lock) (*(lock))
+static void disable_irq(int irq) { depth++; }
+static void enable_irq(int irq)
+{
+    assert(depth > 0);
+    if (!--depth) {
+        assert(rings_ready);
+        handled++;
+    }
+}
+static int init(struct msm_gpu *gpu)
+{
+    assert(depth > 0);
+    rings_ready = !init_error;
+    return init_error;
+}
+''' + fn + r'''
+int main(void)
+{
+    const struct msm_gpu_funcs funcs = {.hw_init=init};
+    struct msm_gpu gpu = {.lock=true,.needs_hw_init=true,.irq=1,.funcs=&funcs};
+    depth=1;
+    init_error=-EIO;
+    assert(msm_gpu_hw_init(&gpu)==-EIO);
+    assert(!handled && depth==1 && gpu.needs_hw_init);
+    init_error=0;
+    assert(!msm_gpu_hw_init(&gpu));
+    assert(handled==1 && !depth && !gpu.needs_hw_init);
+    gpu.needs_hw_init=true;
+    init_error=-EIO;
+    assert(msm_gpu_hw_init(&gpu)==-EIO);
+    assert(handled==1 && depth==1 && gpu.needs_hw_init);
+    init_error=0;
+    assert(!msm_gpu_hw_init(&gpu));
+    assert(handled==2 && !depth);
+}
+''')
+        msm = "drivers/gpu/drm/msm/msm_gpu.c"
+        adreno = "drivers/gpu/drm/msm/adreno/adreno_device.c"
+        self.assertNotIn("request_irq", function(msm, "msm_gpu_init", "int "))
+        irq_init = function(msm, "msm_gpu_irq_init", "int ")
+        self.assertIn("IRQF_NO_AUTOEN", irq_init)
+        bind = function(adreno, "adreno_bind")
+        self.assertLess(bind.index("dev_pm_opp_of_find_icc_paths"),
+                        bind.index("msm_gpu_irq_init"))
+        unbind = function(adreno, "adreno_unbind")
+        self.assertLess(unbind.index("msm_gpu_irq_fini"), unbind.index("->destroy"))
+        fini = function(msm, "msm_gpu_irq_fini", "void ")
+        self.assertLess(fini.index("devm_free_irq"), fini.index("kthread_flush_worker"))
+
     def test_master_teardown(self):
         # Pause the real recovery at its trylock; real detach must drain it
         # before revoking the borrowed connector. No in-worker commit exists.
