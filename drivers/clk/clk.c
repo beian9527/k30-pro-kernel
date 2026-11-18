@@ -24,6 +24,7 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/stringhash.h>
+#include <linux/workqueue.h>
 
 #include "clk.h"
 
@@ -2165,7 +2166,8 @@ static void clk_reparent(struct clk_core *core, struct clk_core *new_parent)
 }
 
 static struct clk_core *__clk_set_parent_before(struct clk_core *core,
-					   struct clk_core *parent)
+						   struct clk_core *parent,
+						   bool enable_parents)
 {
 	unsigned long flags;
 	struct clk_core *old_parent = core->parent;
@@ -2192,7 +2194,7 @@ static struct clk_core *__clk_set_parent_before(struct clk_core *core,
 	 */
 
 	/* enable old_parent & parent if CLK_OPS_PARENT_ENABLE is set */
-	if (core->flags & CLK_OPS_PARENT_ENABLE) {
+	if (enable_parents) {
 		ret = clk_core_prepare_enable(old_parent);
 		if (ret)
 			return ERR_PTR(ret);
@@ -2221,17 +2223,18 @@ static struct clk_core *__clk_set_parent_before(struct clk_core *core,
 disable_parent:
 	clk_core_disable_unprepare(parent);
 disable_parents:
-	if (core->flags & CLK_OPS_PARENT_ENABLE)
+	if (enable_parents)
 		clk_core_disable_unprepare(parent);
 disable_old_parent:
-	if (core->flags & CLK_OPS_PARENT_ENABLE)
+	if (enable_parents)
 		clk_core_disable_unprepare(old_parent);
 	return ERR_PTR(ret);
 }
 
 static void __clk_set_parent_after(struct clk_core *core,
 				   struct clk_core *parent,
-				   struct clk_core *old_parent)
+				   struct clk_core *old_parent,
+				   bool enable_parents)
 {
 	/*
 	 * Finish the migration of prepare state and undo the changes done
@@ -2243,7 +2246,7 @@ static void __clk_set_parent_after(struct clk_core *core,
 	}
 
 	/* re-balance ref counting if CLK_OPS_PARENT_ENABLE is set */
-	if (core->flags & CLK_OPS_PARENT_ENABLE) {
+	if (enable_parents) {
 		clk_core_disable_unprepare(parent);
 		clk_core_disable_unprepare(old_parent);
 	}
@@ -2255,8 +2258,9 @@ static int __clk_set_parent(struct clk_core *core, struct clk_core *parent,
 	unsigned long flags;
 	int ret = 0;
 	struct clk_core *old_parent;
+	bool enable_parents = core->flags & CLK_OPS_PARENT_ENABLE;
 
-	old_parent = __clk_set_parent_before(core, parent);
+	old_parent = __clk_set_parent_before(core, parent, enable_parents);
 	if (IS_ERR(old_parent))
 		return PTR_ERR(old_parent);
 
@@ -2273,12 +2277,12 @@ static int __clk_set_parent(struct clk_core *core, struct clk_core *parent,
 		clk_reparent(core, old_parent);
 		clk_enable_unlock(flags);
 
-		__clk_set_parent_after(core, old_parent, parent);
+		__clk_set_parent_after(core, old_parent, parent, enable_parents);
 
 		return ret;
 	}
 
-	__clk_set_parent_after(core, parent, old_parent);
+	__clk_set_parent_after(core, parent, old_parent, enable_parents);
 
 	return 0;
 }
@@ -2485,6 +2489,7 @@ static int clk_change_rate(struct clk_core *core)
 	struct clk_core *old_parent = core->parent;
 	struct clk_core *parent = core->new_parent ?: old_parent;
 	bool reparent = parent != old_parent;
+	bool enable_parents = core->flags & CLK_OPS_PARENT_ENABLE;
 	int ret;
 
 	old_rate = core->rate;
@@ -2503,7 +2508,7 @@ static int clk_change_rate(struct clk_core *core)
 	}
 
 	if (reparent) {
-		old_parent = __clk_set_parent_before(core, parent);
+		old_parent = __clk_set_parent_before(core, parent, enable_parents);
 		if (IS_ERR(old_parent)) {
 			ret = PTR_ERR(old_parent);
 			goto out_ungate;
@@ -2524,10 +2529,10 @@ static int clk_change_rate(struct clk_core *core)
 			flags = clk_enable_lock();
 			clk_reparent(core, old_parent);
 			clk_enable_unlock(flags);
-			__clk_set_parent_after(core, old_parent, parent);
+			__clk_set_parent_after(core, old_parent, parent, enable_parents);
 			goto out_ungate;
 		}
-	} else if (core->flags & CLK_OPS_PARENT_ENABLE) {
+	} else if (enable_parents) {
 		ret = clk_core_prepare_enable(parent);
 		if (ret)
 			goto out_ungate;
@@ -2545,8 +2550,8 @@ static int clk_change_rate(struct clk_core *core)
 
 	/* The switch already holds the parent through any separate set_rate. */
 	if (reparent)
-		__clk_set_parent_after(core, parent, old_parent);
-	else if (core->flags & CLK_OPS_PARENT_ENABLE)
+		__clk_set_parent_after(core, parent, old_parent, enable_parents);
+	else if (enable_parents)
 		clk_core_disable_unprepare(parent);
 
 out_ungate:
@@ -3979,10 +3984,14 @@ static inline void clk_debug_unregister(struct clk_core *core)
 }
 #endif
 
+static void clk_core_retry_orphans(struct work_struct *work);
+static DECLARE_DELAYED_WORK(clk_orphan_retry, clk_core_retry_orphans);
+
 static void clk_core_reparent_orphans_nolock(void)
 {
 	struct clk_core *orphan;
 	struct hlist_node *tmp2;
+	bool retry = false;
 
 	/*
 	 * walk the list of orphan clocks and reparent any that newly finds a
@@ -3992,16 +4001,17 @@ static void clk_core_reparent_orphans_nolock(void)
 		struct clk_core *parent = __clk_init_parent(orphan);
 
 		/*
-		 * We need to use __clk_set_parent_before() and _after() to
-		 * properly migrate any prepare/enable count of the orphan
-		 * clock. This is important for CLK_IS_CRITICAL clocks, which
-		 * are enabled during init but might not have a parent yet.
+		 * Hardware already selected this parent, so no clock ops
+		 * need it temporarily enabled. Existing prepare/enable
+		 * references still need migration, including critical clocks.
 		 */
 		if (parent) {
 			/* update the clk tree topology */
-			if (IS_ERR(__clk_set_parent_before(orphan, parent)))
+			if (IS_ERR(__clk_set_parent_before(orphan, parent, false))) {
+				retry = true;
 				continue;
-			__clk_set_parent_after(orphan, parent, NULL);
+			}
+			__clk_set_parent_after(orphan, parent, NULL, false);
 			__clk_recalc_accuracies(orphan);
 			__clk_recalc_rates(orphan, true, 0);
 
@@ -4019,6 +4029,16 @@ static void clk_core_reparent_orphans_nolock(void)
 			orphan->req_rate = orphan->rate;
 		}
 	}
+
+	if (retry)
+		schedule_delayed_work(&clk_orphan_retry, HZ);
+}
+
+static void clk_core_retry_orphans(struct work_struct *work)
+{
+	clk_prepare_lock();
+	clk_core_reparent_orphans_nolock();
+	clk_prepare_unlock();
 }
 
 /**

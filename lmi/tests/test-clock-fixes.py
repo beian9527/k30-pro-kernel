@@ -133,7 +133,8 @@ static void clk_reparent(struct clk_core *c, struct clk_core *p)
     }
     c->parent = p;
 }
-static struct clk_core *__clk_set_parent_before(struct clk_core *c, struct clk_core *p)
+static struct clk_core *__clk_set_parent_before(struct clk_core *c, struct clk_core *p,
+                                                bool enable_parents)
 {
     if (p->prepare_error)
         return ERR_PTR(p->prepare_error);
@@ -141,7 +142,8 @@ static struct clk_core *__clk_set_parent_before(struct clk_core *c, struct clk_c
     clk_reparent(c, p);
     return old;
 }
-static void __clk_set_parent_after(struct clk_core *c, struct clk_core *p, struct clk_core *old) { }
+static void __clk_set_parent_after(struct clk_core *c, struct clk_core *p,
+                                   struct clk_core *old, bool enable_parents) { }
 static unsigned long clk_recalc(struct clk_core *c, unsigned long parent_rate)
 { return c->programmed ? c->programmed : parent_rate; }
 static void __clk_recalc_rates(struct clk_core *c, bool update_req, unsigned long msg)
@@ -189,6 +191,71 @@ def rate_functions():
 
 
 class ClockFixes(unittest.TestCase):
+    def test_orphan_adoption(self):
+        orphan_pass = support.function(CLOCK, "clk_core_reparent_orphans_nolock")
+        before = support.function(CLOCK, "__clk_set_parent_before")
+        after = support.function(CLOCK, "__clk_set_parent_after")
+        fixture = RATE_FIXTURE[:RATE_FIXTURE.index("static struct clk_core *__clk_set_parent_before")]
+        fixture = fixture.replace(
+            "assert(!c->parent || c->parent->children.first == &c->child_node);",
+            "if (!c->parent) clk_orphan_list.first = c->child_node.next;"
+        ).replace("static void clk_reparent(", "static struct hlist_head clk_orphan_list;\nstatic void clk_reparent(")
+        fixture = fixture.replace("assert(c->enable_count); c->enable_count--;",
+                                  "assert(c->enable_count);\n"
+                                  "    if (!--c->enable_count && c->parent)\n"
+                                  "        clk_core_disable_lock(c->parent);")
+        retry = support.function(CLOCK, "clk_core_retry_orphans")
+        support.run_c(fixture + r'''
+#define HZ 100
+struct work_struct { int unused; };
+static struct work_struct clk_orphan_retry;
+static bool queued, prepare_locked;
+static void clk_prepare_lock(void) { assert(!prepare_locked); prepare_locked=true; }
+static void clk_prepare_unlock(void) { assert(prepare_locked); prepare_locked=false; }
+static void schedule_delayed_work(struct work_struct *work, unsigned long delay)
+{
+    assert(work == &clk_orphan_retry && delay);
+    queued = true;
+}
+static struct clk_core *available_parent;
+static struct clk_core *__clk_init_parent(struct clk_core *core) { return available_parent; }
+static void __clk_recalc_accuracies(struct clk_core *core) { }
+static void __clk_recalc_rates(struct clk_core *core, bool update_req, unsigned long msg)
+{
+    core->rate = core->parent->rate;
+    if (update_req)
+        core->req_rate = core->rate;
+}
+''' + before + after + orphan_pass + retry + r'''
+static void run_case(bool prepared, bool enabled)
+{
+    struct clk_core orphan = {.prepare_count=prepared, .enable_count=enabled,
+                              .flags=CLK_OPS_PARENT_ENABLE};
+    struct clk_core parent = {.rate=100, .prepare_error=-EAGAIN};
+    clk_orphan_list.first = &orphan.child_node;
+    queued = false;
+    available_parent = &parent;
+    clk_core_reparent_orphans_nolock();
+    if (prepared) {
+        assert(queued && !orphan.parent && !parent.prepare_count && !parent.enable_count);
+        parent.prepare_error = 0;
+        queued = false;
+        clk_core_retry_orphans(&clk_orphan_retry);
+    }
+    assert(!queued && orphan.parent == &parent && !clk_orphan_list.first);
+    assert(orphan.rate == 100 && orphan.req_rate == 100);
+    assert(orphan.prepare_count == prepared && orphan.enable_count == enabled);
+    assert(parent.prepare_count == prepared && parent.enable_count == enabled);
+    assert(!prepare_locked);
+}
+int main(void)
+{
+    run_case(false, false);
+    run_case(true, false);
+    run_case(true, true);
+}
+''')
+
     def test_rate_temporary_references(self):
         support.run_c(RATE_FIXTURE + rate_functions() + r'''
 static void run_case(unsigned long flag, bool fail_enable, bool prepared)
