@@ -111,6 +111,9 @@ LEDGER_CONFIG_HASH=""
 LEDGER_STATUS=""
 LEDGER_DATE=""
 LEDGER_HASH_SCHEME=""
+LEDGER_SNAPSHOT=""
+PKG_WORK_DIR=""
+trap 'rm -f -- "$LEDGER_SNAPSHOT"; rm -rf -- "$PKG_WORK_DIR"' EXIT
 
 if [ -z "$LEDGER_FILE" ] || [ ! -f "$LEDGER_FILE" ]; then
     if [ $BYPASS_LEDGER -eq 0 ]; then
@@ -119,7 +122,8 @@ if [ -z "$LEDGER_FILE" ] || [ ! -f "$LEDGER_FILE" ]; then
         exit 1
     fi
 else
-    SHOW_ARGS=(show --ledger "$LEDGER_FILE")
+    lmi_snapshot_ledger "$LEDGER_FILE"
+    SHOW_ARGS=(show --ledger "$LEDGER_SNAPSHOT")
     if [ -n "$TARGET_ABI" ]; then
         SHOW_ARGS+=(--abi "$TARGET_ABI" --allow-superseded)
     fi
@@ -219,7 +223,7 @@ if [ -f "${LEDGER_FILE}" ] && [ -n "${LEDGER_KERNELRELEASE:-}" ]; then
 
     # 3. .config SHA256 check (normalized-hash scheme, see kernel_ledger.py)
     if [ -n "${LEDGER_CONFIG_HASH:-}" ]; then
-        VERIFY_ARGS=(verify-config --ledger "$LEDGER_FILE" --config "${OUT_DIR}/.config")
+        VERIFY_ARGS=(verify-config --ledger "$LEDGER_SNAPSHOT" --config "${OUT_DIR}/.config")
         if [ -n "${TARGET_ABI:-}" ]; then
             VERIFY_ARGS+=(--abi "$TARGET_ABI" --allow-superseded)
         fi
@@ -253,7 +257,6 @@ DEB_NAME="${PKG_NAME}_${KERNELRELEASE}-${PKG_VERSION}_arm64.deb"
 echo "== Packaging ${PKG_NAME} (${DEB_NAME}) =="
 
 PKG_WORK_DIR="$(mktemp -d "$OUT_DIR/.lmi-package.XXXXXX")"
-trap 'rm -rf "$PKG_WORK_DIR"' EXIT
 PKG_DIR="$PKG_WORK_DIR/root"
 mkdir -p "${PKG_DIR}/DEBIAN"
 mkdir -p "${PKG_DIR}/boot"
@@ -389,8 +392,8 @@ INSTALLED_SIZE=0
 # /boot partition (DR-44).  Declare the other ledger ABIs as Conflicts so an
 # upgrade is an atomic replacement instead of an accumulation.
 CONFLICT_LIST=""
-if [ -f "${LEDGER_FILE:-/nonexistent}" ]; then
-    CONFLICT_LIST="$(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" releases --ledger "$LEDGER_FILE")" || {
+if [ -n "$LEDGER_SNAPSHOT" ]; then
+    CONFLICT_LIST="$("${LEDGER_CLI[@]}" releases --ledger "$LEDGER_SNAPSHOT")" || {
         echo "FATAL: cannot read the registered ABI list from ${LEDGER_FILE}" >&2
         exit 1
     }
@@ -553,6 +556,7 @@ if [ -s "$BUILD_STAMP" ]; then
 else
     echo "NOTE: no build completion stamp; payload manifest verification skipped" >&2
 fi
+lmi_check_current_ledger "$LEDGER_FILE" "$LEDGER_SNAPSHOT" "$TARGET_ABI" "$BYPASS_LEDGER"
 mv "${PKG_WORK_DIR}/${DEB_NAME}" "${PKG_OUTPUT}/${DEB_NAME}"
 
 echo "== Successfully built package: ${PKG_OUTPUT}/${DEB_NAME} =="

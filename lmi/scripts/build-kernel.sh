@@ -154,6 +154,9 @@ lmi_check_source_state "$REPO_ROOT" "$BYPASS_LEDGER"
 INITIAL_SOURCE_COMMIT="$LMI_SOURCE_COMMIT"
 
 LEDGER_CLI=(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py")
+LEDGER_SNAPSHOT=""
+DRY_RUN_OUT=""
+trap 'rm -f -- "$LEDGER_SNAPSHOT"; rm -rf -- "$DRY_RUN_OUT"' EXIT
 
 # Resolve ABI and expected KERNELRELEASE from the ledger through the single
 # canonical parser (lmi/scripts/kernel_ledger.py).  That parser owns field
@@ -189,7 +192,8 @@ else
 		echo "       According to AGENTS.md §4 and references/ubuntu.md §3, all kernel builds must track kernel-abi.ledger." >&2
 		exit 1
 	fi
-	SHOW_ARGS=(show --ledger "$LEDGER_FILE")
+	lmi_snapshot_ledger "$LEDGER_FILE"
+	SHOW_ARGS=(show --ledger "$LEDGER_SNAPSHOT")
 	if [ -n "$TARGET_ABI" ]; then
 		SHOW_ARGS+=(--abi "$TARGET_ABI" --allow-superseded)
 	fi
@@ -263,7 +267,8 @@ validate_config_sha256() {
 			echo "ERROR: $OUT_DIR/.config does not exist for SHA256 validation" >&2
 			return 1
 		fi
-		local -a args=(verify-config --ledger "$LEDGER_FILE" --config "$OUT_DIR/.config")
+		local -a args=(verify-config --ledger "$LEDGER_SNAPSHOT"
+			--config "$OUT_DIR/.config")
 		if [ -n "${TARGET_ABI:-}" ]; then
 			args+=(--abi "$TARGET_ABI" --allow-superseded)
 		fi
@@ -377,8 +382,8 @@ if [ -f "$OUT_DIR/.build-arch" ]; then
 fi
 if [ "$DRY_RUN" -eq 1 ]; then
 	REQUESTED_OUT="$OUT_DIR"
-	OUT_DIR="$(mktemp -d "$REQUESTED_OUT/.lmi-dry-run.XXXXXX")"
-	trap 'rm -rf "$OUT_DIR"' EXIT
+	DRY_RUN_OUT="$(mktemp -d "$REQUESTED_OUT/.lmi-dry-run.XXXXXX")"
+	OUT_DIR="$DRY_RUN_OUT"
 else
 	# Invalidate the previous build before Kconfig can change its inputs.
 	rm -f "$OUT_DIR/.build-complete"
@@ -662,6 +667,7 @@ config_hash_scheme=$STAMP_SCHEME
 payload_manifest_sha256=$STAMP_MANIFEST
 built_at=$STAMP_TIME
 EOF
+lmi_check_current_ledger "$LEDGER_FILE" "$LEDGER_SNAPSHOT" "$TARGET_ABI" "$BYPASS_LEDGER"
 mv "$STAMP_TMP" "$OUT_DIR/.build-complete"
 )
 

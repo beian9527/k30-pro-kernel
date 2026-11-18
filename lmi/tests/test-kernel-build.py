@@ -311,6 +311,52 @@ class KernelBuildTests(unittest.TestCase):
         self.assertIn('linux-image-7.3.3-69-stable-lmi\n', metadata)
         self.assertIn('Unverified debug', metadata)
 
+    def replace_ledger_after(self, tool, stage, replacement):
+        executable = shutil.which(tool)
+        wrapper = self.base / 'bin' / tool
+        wrapper.write_text(
+            f'#!{shutil.which("python3")}\nimport subprocess, sys\nfrom pathlib import Path\n'
+            f'result = subprocess.call([{executable!r}, *sys.argv[1:]])\n'
+            f'if result == 0 and {stage!r} in sys.argv:\n'
+            f'    pending = Path({str(self.base / "ledger.pending")!r})\n'
+            f'    pending.write_text({replacement!r})\n'
+            f'    pending.replace({str(self.ledger)!r})\n'
+            'sys.exit(result)\n')
+        wrapper.chmod(0o755)
+
+    def test_explicit_abi_uses_one_ledger_snapshot(self):
+        original = self.ledger.read_text()
+        changed = original.replace(' | current |', ' | superseded |')
+        replacement = changed + (f'70 | 7.3.3-70-stable-lmi | {self.commit} | '
+                                 f'{"0" * 64} | 2026-11-15 | current | replacement\n')
+        digest = original.splitlines()[-1].split('|')[3].strip()
+        replacement = replacement.replace(digest, 'f' * 64)
+        self.replace_ledger_after('python3', 'show', replacement)
+        self.ok(self.build('--abi', '69'))
+        self.assertEqual(self.stamp()['config_sha256'], digest)
+        self.assertEqual(self.ledger.read_text(), replacement)
+        self.ledger.write_text(original)
+        self.ok(self.package('--abi', '69'))
+        self.assertEqual(self.ledger.read_text(), replacement)
+        deb, = self.out.glob('*.deb')
+        conflicts = subprocess.run(['dpkg-deb', '-f', str(deb), 'Conflicts'],
+                                   check=True, capture_output=True, text=True,
+                                   timeout=10).stdout.strip()
+        self.assertEqual(conflicts, 'linux-image-7.3.3-68-stable-lmi')
+
+    def test_current_abi_rechecks_ledger_at_publication(self):
+        original = self.ledger.read_text()
+        changed = original.replace(' | current | fixture', ' | current | revised fixture')
+        self.replace_ledger_after('python3', 'write', changed)
+        self.assert_rejected(self.build(), 'kernel ABI ledger changed')
+        self.assertFalse((self.out / '.build-complete').exists())
+        (self.base / 'bin/python3').unlink()
+        self.ledger.write_text(original)
+        self.ok(self.build())
+        self.replace_ledger_after('dpkg-deb', '--build', changed)
+        self.assert_rejected(self.package(), 'kernel ABI ledger changed')
+        self.assertFalse(list(self.out.glob('*.deb')))
+
     def test_legacy_and_invalid_verification_states_are_rejected(self):
         self.ok(self.build())
         stamp = self.out / '.build-complete'

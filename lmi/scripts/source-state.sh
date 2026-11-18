@@ -69,6 +69,21 @@ lmi_locate_ledger() {
 	return 1
 }
 
+# The caller owns cleanup. Read the ledger once for all parser invocations.
+lmi_snapshot_ledger() {
+	LEDGER_SNAPSHOT="$(mktemp)" || return 1
+	cp -- "$1" "$LEDGER_SNAPSHOT"
+}
+
+lmi_check_current_ledger() {
+	local ledger="$1" snapshot="$2" abi="$3" bypass="$4"
+
+	if [ -z "$abi" ] && [ "$bypass" -eq 0 ] && ! cmp -s -- "$ledger" "$snapshot"; then
+		echo "FATAL: kernel ABI ledger changed during the operation: $ledger" >&2
+		return 1
+	fi
+}
+
 # Shared completion/payload checks for packaging and --check-ledger.
 # STAMP_* and CUR_CONFIG_STAMP remain available for the final packaging check.
 lmi_check_build_complete() {
