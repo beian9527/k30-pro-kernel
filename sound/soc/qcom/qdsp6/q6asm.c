@@ -1698,7 +1698,7 @@ static int q6asm_probe(struct apr_device *adev)
 	struct q6asm *q6asm;
 
 	/* APR_ENOSERVICE (0x16) race on lmi; see lmi/q6core-startup.md. */
-	if (!q6core_is_adsp_ready())
+	if (!q6core_is_adsp_ready(adev))
 		return dev_err_probe(dev, -EPROBE_DEFER,
 				     "ADSP static services are not ready\n");
 

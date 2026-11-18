@@ -555,10 +555,20 @@ def afe_service_readiness():
                          "avcs_cmdrsp_get_fwk_version", "q6core"])
     definitions = "\n".join(re.findall(r"^#define (?:AVCS_\w+|\w*READY_TIMEOUT_MS)\s+.*$",
                                         core_source, re.M))
+    definitions += "\n" + "\n".join(re.findall(r"^#define Q6_READY_(?:MIN|MAX)_DELAY_MS.*$",
+                                                 core_source, re.M))
     refs = function(core_source, "q6core_get") + function(core_source, "q6core_put")
     callback = function(core_source, "q6core_callback")
     query = function(core_source, "q6core_query")
     ready = function(core_source, "q6core_is_adsp_ready")
+    worker = ""
+    if "q6core_check_ready(" in core_source:
+        worker = function(core_source, "q6core_retry_consumer")
+        worker += function(core_source, "q6core_check_ready")
+    else:
+        structs = structs.replace("struct q6core {", "struct q6core {\n"
+                                  "    struct delayed_work ready_work;\n"
+                                  "    unsigned int ready_delay_ms; bool ready;")
     probe = function(afe_source, "q6afe_probe")
     shim = COMMON + r'''
 #define __packed __attribute__((packed))
@@ -567,6 +577,11 @@ def afe_service_readiness():
 #define EPROBE_DEFER 517
 #define ENOTSUPP 524
 #define ADSP_EUNSUPPORTED 3
+#define ADSP_EBUSY 12
+#define ADSP_ENOTREADY 10
+#define APR_SVC_AFE 4
+#define APR_SVC_ASM 7
+#define APR_SVC_ADM 8
 #define APR_BASIC_RSP_RESULT 0x110e8
 #define APR_MSG_TYPE_SEQ_CMD 0
 #define APR_PKT_VER 0
@@ -580,6 +595,15 @@ def afe_service_readiness():
 #define dev_err(...) ((void)0)
 #define dev_err_probe(dev, error, ...) (error)
 #define dev_info(...) ((void)0)
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#include <stddef.h>
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+struct work_struct { bool pending; unsigned int delay; void (*fn)(struct work_struct *); };
+struct delayed_work { struct work_struct work; };
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+static bool schedule_delayed_work(struct delayed_work *w, unsigned int delay)
+{ assert(!w->work.pending); w->work.pending = true; w->work.delay = delay; return true; }
+static void cancel_delayed_work_sync(struct delayed_work *w) { w->work.pending = false; }
 static void dev_warn(void *dev, const char *fmt, ...) { }
 typedef uint32_t u32;
 typedef int wait_queue_head_t;
@@ -591,12 +615,33 @@ struct completion { int done; };
 static void refcount_inc(int *p) { ++*p; }
 static bool refcount_dec_and_test(int *p) { return --*p == 0; }
 static void complete(struct completion *c) { c->done++; }
+static void init_completion(struct completion *c) { c->done = 0; }
+static void wait_for_completion(struct completion *c) { assert(c->done == 1); }
+static void refcount_set(int *refs, int count) { *refs = count; }
+static void *kzalloc(size_t size, int flags) { return calloc(1, size); }
+#define kfree free
 static spinlock_t q6core_lock, q6afe_callback_lock;
 static int q6core_token;
 static int atomic_inc_return(int *token) { return ++*token; }
 struct mutex { bool held; };
-struct device { void *data, *of_node; };
+struct device { void *data, *of_node; struct device *parent; };
 struct apr_device { struct device dev; unsigned int svc_id; };
+#define to_apr_device(d) container_of(d, struct apr_device, dev)
+static const int aprbus __attribute__((unused)) = 0;
+static struct apr_device *devices[6];
+static unsigned int retries[6];
+static void driver_deferred_probe_trigger_device(struct device *dev)
+{
+    for (unsigned int i = 0; i < ARRAY_SIZE(devices); i++)
+        if (devices[i] && dev == &devices[i]->dev) retries[i]++;
+}
+static int bus_for_each_dev(const int *bus, struct device *start, void *data,
+                            int (*fn)(struct device *, void *))
+{
+    for (unsigned int i = 0; i < ARRAY_SIZE(devices); i++)
+        if (devices[i]) assert(!fn(&devices[i]->dev, data));
+    return 0;
+}
 struct apr_hdr { u32 hdr_field, pkt_size, src_port, dest_port, token, opcode; };
 struct apr_pkt { struct apr_hdr hdr; };
 struct apr_resp_pkt { struct apr_hdr hdr; void *payload; int payload_size; };
@@ -623,6 +668,7 @@ static int apr_send_pkt(struct apr_device *apr, struct apr_pkt *pkt)
     assert(pkt->hdr.opcode == AVCS_CMD_ADSP_EVENT_GET_STATE);
     queries++; jiffies += Q6_READY_TIMEOUT_MS;
     if (mode == 6) return -ENOTCONN;
+    if (mode == 13) return -EBUSY;
     if (mode == 2 || (mode == 1 && queries < 4)) return 0;
     u32 state = mode == 3 ? 0 : 1;
     struct aprv2_ibasic_rsp_result_t basic = {
@@ -658,7 +704,13 @@ static void mutex_init(struct mutex *lock) { lock->held = false; }
 static void spin_lock_init(spinlock_t *lock) { lock->held = false; }
 static void init_waitqueue_head(int *wait) { *wait = 0; }
 #define INIT_LIST_HEAD(head) (*(head) = 0)
-#define INIT_DELAYED_WORK(work, fn) (*(work) = 0)
+static void afe_init_delayed_work(int *work, int fn) { *work = 0; }
+static void core_init_delayed_work(struct delayed_work *work, void (*fn)(struct work_struct *))
+{ work->work.fn = fn; }
+#define INIT_DELAYED_WORK(w, fn) _Generic((w), \
+    int *: afe_init_delayed_work, struct delayed_work *: core_init_delayed_work)(w, fn)
+#define q6afe_reclaim_votes 0
+#define q6afe_reclaim_ports 0
 static void dev_set_drvdata(struct device *dev, void *data) { dev->data = data; }
 static int of_platform_populate(void *node, void *matches, void *lookup, struct device *dev)
 { populations++; return 0; }
@@ -677,38 +729,102 @@ static int devm_of_platform_populate(struct device *dev)
 { populations++; return 0; }
 '''
     main = r'''
+static void run_ready_work(struct q6core *core)
+{
+    struct work_struct *work = &core->ready_work.work;
+
+    assert(work->pending);
+    jiffies += work->delay;
+    work->pending = false;
+    work->fn(work);
+}
+
 int main(void)
 {
-    static struct apr_device afe_apr, core_apr;
-    static struct q6core core;
-    core.adev = &core_apr; core.users = 1;
-    core_apr.dev.data = &core;
+    static struct device parent, other_parent;
+    struct apr_device afe_apr = { .dev.parent = &parent, .svc_id = APR_SVC_AFE };
+    struct apr_device core_apr = { .dev.parent = &parent, .svc_id = 3 };
+    struct apr_device asm_apr = { .dev.parent = &parent, .svc_id = APR_SVC_ASM };
+    struct apr_device adm_apr = { .dev.parent = &parent, .svc_id = APR_SVC_ADM };
+    struct apr_device other = { .dev.parent = &other_parent, .svc_id = APR_SVC_AFE };
+    struct apr_device unrelated = { .dev.parent = &parent, .svc_id = 5 };
+
     assert(q6afe_probe(&afe_apr) == -EPROBE_DEFER);
     assert(!queries && !allocations && !versions && !populations);
-    g_core = &core;
+    struct apr_device *siblings[] = { &afe_apr, &asm_apr, &adm_apr, &other, &unrelated, &core_apr };
+    memcpy(devices, siblings, sizeof(devices));
+
+    mode = 13;
+    assert(!q6core_probe(&core_apr));
+    struct q6core *core = core_apr.dev.data;
+    if (!core->ready_work.work.pending)
+        return 4;
+    assert(q6afe_probe(&afe_apr) == -EPROBE_DEFER && !queries);
+    run_ready_work(core); /* GLINK intent unavailable */
+    if (!core->ready_work.work.pending || core->ready_work.work.delay != 100)
+        return 5;
+    mode = 3;
+    for (int i = 0; i < 9; i++) {
+        run_ready_work(core);
+        assert(core->ready_work.work.pending && core->ready_work.work.delay <= 1000);
+    }
+    assert(jiffies > 3000 && !retries[0]);
+    mode = 0;
+    run_ready_work(core);
+    if (retries[0] != 1 || retries[1] != 1 || retries[2] != 1)
+        return 6;
+    assert(!retries[3] && !retries[4] && !retries[5]);
+    u32 old_token = core->token;
+    assert(!core->ready_work.work.pending && core->ready);
+    assert(!q6afe_probe(&afe_apr));
+    free(afe_apr.dev.data);
+    q6core_exit(&core_apr);
+    assert(!g_core && !core_apr.dev.data);
+    assert(q6afe_probe(&afe_apr) == -EPROBE_DEFER);
+    assert(!q6core_probe(&core_apr));
+    core = core_apr.dev.data;
+    assert(!core->ready && core->ready_work.work.pending);
+    mode = 11; /* stale response, with the old generation's token */
+    run_ready_work(core);
+    assert(core->token != old_token && !core->ready && core->ready_work.work.pending);
+    mode = 0;
+    run_ready_work(core);
+    assert(core->ready && retries[0] == 2 && retries[1] == 2 && retries[2] == 2);
+    assert(!retries[3] && !retries[4] && !retries[5]);
+    q6core_exit(&core_apr);
+    assert(!g_core && !core_apr.dev.data);
+
     for (mode = 0; mode <= 12; mode++) {
         bool expected = mode == 0 || mode == 1 || mode == 4;
-        core.avcs_state = 1; core.completed = true;
         queries = callbacks = allocations = versions = populations = 0; jiffies = 0;
+        assert(!q6core_probe(&core_apr));
+        core = core_apr.dev.data;
+        core->avcs_state = 1; core->completed = true;
+        for (int i = 0; i < 4 && core->ready_work.work.pending; i++)
+            run_ready_work(core);
         int result = q6afe_probe(&afe_apr);
         if (result != (expected ? 0 : -EPROBE_DEFER)) return 1;
         if (allocations != expected || versions != expected || populations != expected) return 2;
         int expected_queries = (mode == 1 ? 4 :
-            mode == 2 || mode == 3 || mode == 9 || mode == 11 || mode == 12 ? 30 : 1);
+            mode == 2 || mode == 3 || mode == 6 || mode == 9 || mode == 11 || mode == 12 ? 4 : 1);
         if (queries != expected_queries) return 3;
-        assert(!core.lock.held && !core.waiting && core.users == 1);
+        assert(!core->lock.held && !core->waiting && core->users == 1);
         if (expected) free(afe_apr.dev.data);
+        q6core_exit(&core_apr);
     }
     return 0;
 }
 '''
-    prefix = '\n'.join([shim, definitions, structs, 'static struct q6core *g_core;', refs, callback, send])
+    lifecycle = function(core_source, "q6core_probe") + function(core_source, "q6core_exit")
+    prefix = '\n'.join([shim, definitions, structs, 'static struct q6core *g_core;',
+                        refs, callback, send, query, ready])
+    suffix = worker + lifecycle
     run_c("AFE waits for token-matched AVCS static services before publishing clocks/DAIs",
-          prefix + query + ready + probe + main)
-    mutant = re.sub(r'\n\tif \(!q6core_is_adsp_ready\(\)\).*?;\n', '', probe, flags=re.S)
+          prefix + suffix + probe + main)
+    mutant = re.sub(r'\n\tif \(!q6core_is_adsp_ready\(\w*\)\).*?;\n', '', probe, flags=re.S)
     assert mutant != probe
     run_c("AFE old PDR-UP-only startup races the unregistered DSP service",
-          prefix + query + ready + mutant + main, negative=True)
+          prefix + suffix + mutant + main, negative=True)
     for name in ("q6asm", "q6adm"):
         peer_source = (ROOT / f"sound/soc/qcom/qdsp6/{name}.c").read_text()
         peer_probe = function(peer_source, name + "_probe")
@@ -717,19 +833,24 @@ int main(void)
                                      "static spinlock_t q6core_lock;")
         run_c(name + " defers before allocation/version query on absent CORE, "
               "APR_ENOSERVICE, timeout and malformed readiness",
-              peer_prefix + query + ready + peer_probe + peer_main)
-        peer_mutant = re.sub(r'\n\tif \(!q6core_is_adsp_ready\(\)\).*?;\n',
+              peer_prefix + suffix + peer_probe + peer_main)
+        peer_mutant = re.sub(r'\n\tif \(!q6core_is_adsp_ready\(\w*\)\).*?;\n',
                              '', peer_probe, flags=re.S)
         assert peer_mutant != peer_probe
         run_c(name + " missing readiness barrier queries an unregistered CORE",
-              peer_prefix + query + ready + peer_mutant + peer_main, negative=True)
-    mutant = ready.replace('ret == -ENOTSUPP ||', 'ret == -ETIMEDOUT || ret == -ENOTSUPP ||')
+              peer_prefix + suffix + peer_mutant + peer_main, negative=True)
+    mutant = worker.replace('ret == -EOPNOTSUPP ||', 'ret == -ETIMEDOUT || ret == -EOPNOTSUPP ||')
+    assert mutant != worker
     run_c("Q6CORE timeout is not evidence of unsupported readiness",
-          prefix + query + mutant + probe + main, negative=True)
+          prefix + mutant + lifecycle + probe + main, negative=True)
+    mutant = worker.replace("driver_deferred_probe_trigger_device(dev);", "(void)dev;")
+    assert mutant != worker
+    run_c("Q6CORE omitting the readiness event strands deferred consumers",
+          prefix + mutant + lifecycle + probe + main, negative=True)
     mutant = callback.replace(' ||\n\t    hdr->token != core->token', '')
     assert mutant != callback
     run_c("Q6CORE rejects stale ready responses from an earlier transaction",
-          '\n'.join([shim, definitions, structs, 'static struct q6core *g_core;', refs, mutant, send]) + query + ready + probe + main,
+          prefix.replace(callback, mutant) + suffix + probe + main,
           negative=True)
     return shim, definitions, structs, refs, callback, query
 
@@ -885,7 +1006,7 @@ int main(void)
                         'static struct q6core *g_core;', refs, callback, transport])
     run_c("Q6CORE version failures log one transaction; unsupported falls back without warnings",
           prefix + query + get_info + main, cflags=("-fsanitize=undefined", "-fno-sanitize-recover=all"))
-    mutant = re.sub(r'\n\tif \(ret < 0 && ret != -ENOTSUPP.*?status, ret\);\n',
+    mutant = re.sub(r'\n\tif \(ret < 0 && ret != -EOPNOTSUPP.*?status, ret\);\n',
                     '\n\t(void)status;\n', query, flags=re.S)
     assert mutant != query
     run_c("Q6CORE original silent version transaction failure",

@@ -2557,7 +2557,7 @@ static int q6afe_probe(struct apr_device *adev)
 	unsigned long flags;
 	int ret;
 
-	if (!q6core_is_adsp_ready())
+	if (!q6core_is_adsp_ready(adev))
 		return dev_err_probe(dev, -EPROBE_DEFER,
 				     "ADSP static services are not ready\n");
 

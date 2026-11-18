@@ -4,6 +4,7 @@
 
 #include <linux/atomic.h>
 #include <linux/completion.h>
+#include <linux/device/driver.h>
 #include <linux/refcount.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -14,12 +15,14 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/jiffies.h>
+#include <linux/workqueue.h>
 #include <linux/soc/qcom/apr.h>
 #include "q6core.h"
 #include "q6dsp-errno.h"
 
-#define ADSP_STATE_READY_TIMEOUT_MS    3000
 #define Q6_READY_TIMEOUT_MS 100
+#define Q6_READY_MIN_DELAY_MS 100U
+#define Q6_READY_MAX_DELAY_MS 1000U
 #define AVCS_CMD_ADSP_EVENT_GET_STATE		0x0001290C
 #define AVCS_CMDRSP_ADSP_EVENT_GET_STATE	0x0001290D
 #define AVCS_GET_VERSIONS       0x00012905
@@ -62,6 +65,9 @@ struct q6core {
 	struct mutex lock;
 	/* Protect transaction state shared with the APR callback and teardown. */
 	spinlock_t response_lock;
+	struct delayed_work ready_work;
+	unsigned int ready_delay_ms;
+	bool ready;
 	bool dying;
 	bool waiting;
 	bool completed;
@@ -245,8 +251,13 @@ static int q6core_query(struct q6core *core, u32 command, u32 response)
 	} else if (ret >= 0) {
 		if (!core->completed)
 			ret = -ETIMEDOUT;
+		else if (core->status == ADSP_EUNSUPPORTED)
+			ret = -EOPNOTSUPP;
+		else if (command == AVCS_CMD_ADSP_EVENT_GET_STATE &&
+			 (core->status == ADSP_EBUSY || core->status == ADSP_ENOTREADY))
+			ret = -EAGAIN;
 		else if (core->status)
-			ret = core->status == ADSP_EUNSUPPORTED ? -ENOTSUPP : -EINVAL;
+			ret = -EINVAL;
 		else
 			ret = core->result;
 	}
@@ -254,7 +265,7 @@ static int q6core_query(struct q6core *core, u32 command, u32 response)
 	spin_unlock_irqrestore(&core->response_lock, flags);
 
 out:
-	if (ret < 0 && ret != -ENOTSUPP &&
+	if (ret < 0 && ret != -EOPNOTSUPP &&
 	    (command == AVCS_CMD_GET_FWK_VERSION || command == AVCS_GET_VERSIONS))
 		dev_warn(&core->adev->dev,
 			 "version query failed: command %#x token %#x response %#x DSP status %#x: %d\n",
@@ -286,9 +297,9 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 	if (!core->is_version_requested) {
 		ret = q6core_query(core, AVCS_CMD_GET_FWK_VERSION,
 				   AVCS_CMDRSP_GET_FWK_VERSION);
-		if (ret == -ENOTSUPP)
+		if (ret == -EOPNOTSUPP)
 			ret = q6core_query(core, AVCS_GET_VERSIONS, AVCS_GET_VERSIONS_RSP);
-		if (ret && ret != -ENOTSUPP)
+		if (ret && ret != -EOPNOTSUPP)
 			goto out;
 		core->is_version_requested = true;
 		if (core->fwk_version)
@@ -340,36 +351,67 @@ EXPORT_SYMBOL_GPL(q6core_get_svc_api_info);
 
 /**
  * q6core_is_adsp_ready() - Get status of adsp
+ * @adev: APR consumer checking its transport's CORE
  *
- * Return: Will be an true if adsp is ready and false if not.
+ * Return: true when the current CORE instance has confirmed readiness.
  */
-bool q6core_is_adsp_ready(void)
+bool q6core_is_adsp_ready(struct apr_device *adev)
 {
 	struct q6core *core = q6core_get(NULL);
-	unsigned long timeout;
-	bool ready = false;
-	int ret;
+	bool ready;
 
 	if (!core)
 		return false;
 
-	mutex_lock(&core->lock);
-	timeout = jiffies + msecs_to_jiffies(ADSP_STATE_READY_TIMEOUT_MS);
-	for (;;) {
-		ret = q6core_query(core, AVCS_CMD_ADSP_EVENT_GET_STATE,
-				   AVCS_CMDRSP_ADSP_EVENT_GET_STATE);
-		if (ret == -ENOTSUPP || (!ret && core->avcs_state)) {
-			ready = true;
-			break;
-		}
-		if ((ret && ret != -ETIMEDOUT) || time_after_eq(jiffies, timeout))
-			break;
-	}
-	mutex_unlock(&core->lock);
+	ready = core->adev->dev.parent == adev->dev.parent &&
+		READ_ONCE(core->ready) && !READ_ONCE(core->dying);
 	q6core_put(core);
 	return ready;
 }
 EXPORT_SYMBOL_GPL(q6core_is_adsp_ready);
+
+static int q6core_retry_consumer(struct device *dev, void *data)
+{
+	struct q6core *core = data;
+
+	if (dev->parent != core->adev->dev.parent)
+		return 0;
+
+	switch (to_apr_device(dev)->svc_id) {
+	case APR_SVC_AFE:
+	case APR_SVC_ASM:
+	case APR_SVC_ADM:
+		driver_deferred_probe_trigger_device(dev);
+		break;
+	}
+	return 0;
+}
+
+static void q6core_check_ready(struct work_struct *work)
+{
+	struct q6core *core = container_of(to_delayed_work(work), struct q6core, ready_work);
+	bool ready;
+	int ret;
+
+	mutex_lock(&core->lock);
+	ret = q6core_query(core, AVCS_CMD_ADSP_EVENT_GET_STATE,
+			   AVCS_CMDRSP_ADSP_EVENT_GET_STATE);
+	/* Older firmware does not implement the readiness query. */
+	ready = ret == -EOPNOTSUPP || (!ret && core->avcs_state);
+	WRITE_ONCE(core->ready, ready);
+	mutex_unlock(&core->lock);
+
+	if (READ_ONCE(core->dying))
+		return;
+
+	if (ready) {
+		bus_for_each_dev(&aprbus, NULL, core, q6core_retry_consumer);
+	} else if (!ret || ret == -EBUSY || ret == -EAGAIN ||
+		   ret == -ETIMEDOUT || ret == -ENOTCONN) {
+		schedule_delayed_work(&core->ready_work, msecs_to_jiffies(core->ready_delay_ms));
+		core->ready_delay_ms = min(core->ready_delay_ms * 2, Q6_READY_MAX_DELAY_MS);
+	}
+}
 
 static int q6core_probe(struct apr_device *adev)
 {
@@ -386,6 +428,8 @@ static int q6core_probe(struct apr_device *adev)
 	init_completion(&core->released);
 	init_waitqueue_head(&core->wait);
 	core->adev = adev;
+	INIT_DELAYED_WORK(&core->ready_work, q6core_check_ready);
+	core->ready_delay_ms = Q6_READY_MIN_DELAY_MS;
 
 	spin_lock_irqsave(&q6core_lock, flags);
 	if (g_core) {
@@ -396,6 +440,8 @@ static int q6core_probe(struct apr_device *adev)
 	dev_set_drvdata(&adev->dev, core);
 	g_core = core;
 	spin_unlock_irqrestore(&q6core_lock, flags);
+
+	schedule_delayed_work(&core->ready_work, 0);
 	return 0;
 }
 
@@ -415,6 +461,7 @@ static void q6core_exit(struct apr_device *adev)
 	wake_up(&core->wait);
 	spin_unlock_irqrestore(&core->response_lock, flags);
 
+	cancel_delayed_work_sync(&core->ready_work);
 	q6core_put(core);
 	wait_for_completion(&core->released);
 	kfree(core->fwk_version);

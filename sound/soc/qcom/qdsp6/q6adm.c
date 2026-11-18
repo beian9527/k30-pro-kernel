@@ -574,7 +574,7 @@ static int q6adm_probe(struct apr_device *adev)
 	struct q6adm *adm;
 
 	/* Match AFE/ASM: PDR UP does not guarantee CORE registration. */
-	if (!q6core_is_adsp_ready())
+	if (!q6core_is_adsp_ready(adev))
 		return dev_err_probe(dev, -EPROBE_DEFER,
 				     "ADSP static services are not ready\n");
 

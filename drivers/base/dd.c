@@ -156,6 +156,31 @@ void driver_deferred_probe_del(struct device *dev)
 }
 
 static bool driver_deferred_probe_enable;
+
+/**
+ * driver_deferred_probe_trigger_device() - retry a deferred consumer
+ * @dev: consumer whose asynchronous supplier has become ready
+ */
+void driver_deferred_probe_trigger_device(struct device *dev)
+{
+	bool pending;
+
+	if (!READ_ONCE(driver_deferred_probe_enable))
+		return;
+
+	mutex_lock(&deferred_probe_mutex);
+	/* Cover a consumer still returning -EPROBE_DEFER from probe. */
+	atomic_inc(&deferred_trigger_count);
+	pending = !list_empty(&dev->p->deferred_probe);
+	if (pending)
+		list_move_tail(&dev->p->deferred_probe, &deferred_probe_active_list);
+	mutex_unlock(&deferred_probe_mutex);
+
+	if (pending)
+		queue_work(system_dfl_wq, &deferred_probe_work);
+}
+EXPORT_SYMBOL_GPL(driver_deferred_probe_trigger_device);
+
 /**
  * driver_deferred_probe_trigger() - Kick off re-probing deferred devices
  *
