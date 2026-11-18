@@ -978,6 +978,8 @@ int main(void)
             'qcom_fg_get_current', 'qcom_fg_get_voltage', 'qcom_fg_get_property',
             'qcom_fg_handle_battery_change', 'qcom_fg_status_changed_work',
             'qcom_fg_notifier_call', 'qcom_fg_unregister_notifier'))
+        if 'static int qcom_fg_link_charger(' in source:
+            functions += '\n' + function(source, 'qcom_fg_link_charger')
         probe = function(source, 'qcom_fg_probe')
         shim = r'''
 #include <assert.h>
@@ -1021,7 +1023,12 @@ enum { POWER_SUPPLY_STATUS_UNKNOWN, POWER_SUPPLY_STATUS_DISCHARGING,
  POWER_SUPPLY_STATUS_CHARGING, POWER_SUPPLY_STATUS_FULL, POWER_SUPPLY_STATUS_NOT_CHARGING,
  POWER_SUPPLY_TECHNOLOGY_LION, POWER_SUPPLY_TYPE_BATTERY };
 union power_supply_propval { int intval; };
-struct device { struct device *parent; };
+enum { DL_DEV_PROBING, DL_DEV_DRIVER_BOUND, DL_DEV_UNBINDING };
+enum { DL_STATE_CONSUMER_PROBE, DL_STATE_SUPPLIER_UNBIND };
+#define DL_FLAG_AUTOREMOVE_CONSUMER 1
+struct fwnode_handle { int unused; };
+struct device { struct device *parent; struct { int status; } links; };
+struct device_link { int status; };
 struct platform_device { struct device dev; };
 struct regmap { int unused; };
 struct work_struct { void (*fn)(struct work_struct *); };
@@ -1033,6 +1040,10 @@ struct power_supply_desc { const char *name; int type;
  enum power_supply_property *properties; size_t num_properties;
  int (*get_property)(struct power_supply *,enum power_supply_property,union power_supply_propval *); };
 static struct power_supply battery, charger;
+static struct device supplier={.links={DL_DEV_DRIVER_BOUND}};
+static struct device_link link;
+static bool linked, unbind_on_link;
+static int reference_count, platform_bus_type;
 static struct notifier_block *registered_nb;
 static struct delayed_work *queued;
 static void (*cleanup)(void *); static void *cleanup_data, *allocated;
@@ -1046,8 +1057,28 @@ static struct regmap *dev_get_regmap(struct device *d,void *unused) { return (vo
 static int device_property_read_u32(struct device *d,const char *name,unsigned *v) { *v=0x100; return 0; }
 static bool device_property_present(struct device *d,const char *name) { return true; }
 static struct power_supply *devm_power_supply_get_by_reference(struct device *d,const char *name)
-{ return supplier_error ? ERR_PTR(supplier_error) : &charger; }
+{
+ assert(linked && supplier.links.status==DL_DEV_DRIVER_BOUND);
+ if (supplier_error) return ERR_PTR(supplier_error);
+ reference_count++;
+ return &charger;
+}
 static void *dev_fwnode(struct device *d) { return d; }
+static struct fwnode_handle *fwnode_find_reference(void *node,const char *name,int index)
+{ static struct fwnode_handle fwnode; assert(!strcmp(name,"power-supplies") && !index); return &fwnode; }
+static void __free_fwnode_handle(struct fwnode_handle **node) { assert(*node); }
+static void __free_put_device(struct device **dev) { assert(!*dev || *dev==&supplier); }
+#define __free(name) __attribute__((cleanup(__free_##name)))
+static struct device *bus_find_device_by_fwnode(int *bus,struct fwnode_handle *node)
+{ assert(bus==&platform_bus_type && node); return &supplier; }
+static struct device_link *device_link_add(struct device *consumer,struct device *provider,int flags)
+{
+ assert(provider==&supplier && flags==DL_FLAG_AUTOREMOVE_CONSUMER);
+ linked=true;
+ if (unbind_on_link) supplier.links.status=DL_DEV_UNBINDING;
+ link.status=unbind_on_link ? DL_STATE_SUPPLIER_UNBIND : DL_STATE_CONSUMER_PROBE;
+ return &link;
+}
 static struct power_supply *devm_power_supply_register(struct device *d,const struct power_supply_desc *desc,const struct power_supply_config *cfg)
 { registrations++; battery.data=cfg->drv_data; return &battery; }
 static int platform_get_irq_byname(struct platform_device *d,const char *name) { return 7; }
@@ -1073,10 +1104,31 @@ static void mod_delayed_work(void *wq,struct delayed_work *work,unsigned delay)
 { assert(delay==1000 && work->work.fn); queued=work; work->pending=true; }
 '''
         main = r'''
+static void unbind_supplier(void)
+{
+ assert(linked);
+ if (registered_nb) cleanup(cleanup_data);
+ assert(!registered_nb && (!queued || !queued->pending));
+ if (reference_count) {
+     assert(reference_count==1 && battery.data);
+     battery.data=NULL;
+     reference_count--;
+ }
+ assert(!reference_count);
+ linked=false;
+ free(allocated);
+}
 int main(void) {
  struct platform_device pdev={0}; union power_supply_propval value;
+ supplier.links.status=DL_DEV_PROBING;
+ assert(qcom_fg_probe(&pdev)==-EPROBE_DEFER && !registrations && !reference_count); free(allocated);
+ supplier.links.status=DL_DEV_DRIVER_BOUND;
+ unbind_on_link=true;
+ assert(qcom_fg_probe(&pdev)==-EPROBE_DEFER && !registrations && !reference_count);
+ unbind_supplier();
+ unbind_on_link=false; supplier.links.status=DL_DEV_DRIVER_BOUND;
  supplier_error=-EPROBE_DEFER;
- assert(qcom_fg_probe(&pdev)==-EPROBE_DEFER && !registrations); free(allocated);
+ assert(qcom_fg_probe(&pdev)==-EPROBE_DEFER && !registrations); unbind_supplier();
  supplier_error=0; assert(!qcom_fg_probe(&pdev));
  assert(registrations==1 && registered_nb && soc_irq && cleanup);
  assert(qcom_fg_psy_desc.get_property);
@@ -1119,13 +1171,14 @@ int main(void) {
  read_error=0; registers[0x310]=0;
  assert(missing_irq(8,irq_data)==IRQ_HANDLED && changes==5);
  assert(!qcom_fg_psy_desc.get_property(&battery,POWER_SUPPLY_PROP_PRESENT,&value) && value.intval==1);
- cleanup(cleanup_data); assert(!registered_nb && !queued->pending); free(allocated);
+ assert(reference_count==1);
+ unbind_supplier(); queued=NULL;
  missing_irq=NULL; missing_irq_number=-ENXIO;
  assert(!qcom_fg_probe(&pdev) && !missing_irq);
  assert(!qcom_fg_psy_desc.get_property(&battery,POWER_SUPPLY_PROP_PRESENT,&value) && value.intval==1);
- cleanup(cleanup_data); free(allocated);
+ unbind_supplier();
  missing_irq_number=-EPROBE_DEFER;
- assert(qcom_fg_probe(&pdev)==-EPROBE_DEFER && !registered_nb); free(allocated);
+ assert(qcom_fg_probe(&pdev)==-EPROBE_DEFER && !registered_nb); unbind_supplier();
  puts("FG full probe -> property table -> real samples/IRQ/notifier/work -> devres PASS");
 }
 '''

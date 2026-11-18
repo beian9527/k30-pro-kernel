@@ -307,6 +307,32 @@ static void qcom_fg_unregister_notifier(void *data)
 	cancel_delayed_work_sync(&chip->status_changed_work);
 }
 
+static int qcom_fg_link_charger(struct device *dev)
+{
+	struct fwnode_handle *fwnode __free(fwnode_handle) =
+		fwnode_find_reference(dev_fwnode(dev), "power-supplies", 0);
+	struct device *supplier __free(put_device) = NULL;
+	struct device_link *link;
+
+	if (IS_ERR(fwnode))
+		return PTR_ERR(fwnode);
+
+	supplier = bus_find_device_by_fwnode(&platform_bus_type, fwnode);
+	if (!supplier || READ_ONCE(supplier->links.status) != DL_DEV_DRIVER_BOUND)
+		return -EPROBE_DEFER;
+
+	link = device_link_add(dev, supplier, DL_FLAG_AUTOREMOVE_CONSUMER);
+	if (!link)
+		return -EINVAL;
+
+	/* Unbind may have started before the link was installed. */
+	if (READ_ONCE(link->status) != DL_STATE_CONSUMER_PROBE ||
+	    READ_ONCE(supplier->links.status) != DL_DEV_DRIVER_BOUND)
+		return -EPROBE_DEFER;
+
+	return 0;
+}
+
 static int qcom_fg_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
@@ -336,6 +362,10 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	 * devm reference must also outlive the battery's property callbacks.
 	 */
 	if (device_property_present(chip->dev, "power-supplies")) {
+		ret = qcom_fg_link_charger(chip->dev);
+		if (ret)
+			return dev_err_probe(chip->dev, ret, "failed to link charger\n");
+
 		charger = devm_power_supply_get_by_reference(chip->dev,
 							  "power-supplies");
 		if (IS_ERR(charger))
