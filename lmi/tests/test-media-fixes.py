@@ -473,9 +473,20 @@ static int snd_soc_dai_set_sysclk(struct snd_soc_dai *d,int id,int rate,int dir)
 static int snd_soc_dai_set_fmt(struct snd_soc_dai *d,unsigned int f)
 { return ++fmt_calls==fmt_fail ? -EREMOTEIO : 0; }
 static int qcom_snd_sdw_startup(struct snd_pcm_substream *s) { sdw_calls++;return 0; }
+static void qcom_snd_sdw_shutdown(struct snd_pcm_substream *s) { sdw_calls++; }
 static int qcom_snd_sdw_hw_free(struct snd_pcm_substream *s,bool *prepared) { return 0; }
+static void qcom_snd_usb_offload_jack_remove(struct snd_soc_pcm_runtime *rtd, bool *setup) { }
+#define USB_RX 101
 '''
+    shim = shim.replace("unsigned int mi2s_clk_id[AFE_PORT_MAX];",
+                        "unsigned int mi2s_clk_id[AFE_PORT_MAX]; bool usb_offload_jack_setup;")
     funcs=function(source,'sm8250_snd_hw_params')+function(source,'sm8250_snd_hw_free')
+    if "static int sm8250_disable_bclk(" in source:
+        funcs = function(source, "sm8250_disable_bclk") + funcs
+    shutdown = re.search(r"\.shutdown = (\w+),", source).group(1)
+    if shutdown != "qcom_snd_sdw_shutdown":
+        funcs += function(source, shutdown)
+    funcs += function(source, "sm8250_snd_exit")
     main=r'''
 int main(void) {
  struct snd_soc_dai cpu,codec[2]={{0},{0}};
@@ -499,13 +510,31 @@ int main(void) {
  }
  cpu.id=1;sub.stream=0;fmt_calls=0;fmt_fail=2;disable_error=-EIO;warnings=0;
  assert(sm8250_snd_hw_params(&sub,&params)==-EREMOTEIO && clk_on && warnings==1 && data.mi2s_clk_id[1]);
- disable_error=0;assert(!sm8250_snd_hw_free(&sub) && !clk_on);
+ disable_error=0;SHUTDOWN(&sub);
+ if (clk_on || data.mi2s_clk_id[1] || sdw_calls != 1) return 1;
+
+ /* A new hw_params cannot start until it releases the old vote. */
+ fmt_calls=0;fmt_fail=2;disable_error=-EIO;
+ assert(sm8250_snd_hw_params(&sub,&params)==-EREMOTEIO && clk_on);
+ fmt_calls=0;fmt_fail=0;
+ if (sm8250_snd_hw_params(&sub,&params) != -EIO || fmt_calls) return 1;
+ disable_error=0;assert(!sm8250_snd_hw_params(&sub,&params) && clk_on);
+
+ /* A failed hw_free and close leave the vote for link exit. */
+ disable_error=-EIO;
+ assert(sm8250_snd_hw_free(&sub)==-EIO);
+ SHUTDOWN(&sub);
+ assert(clk_on && data.mi2s_clk_id[1]);
+ disable_error=0;
+ sm8250_snd_exit(&rtd);
+ if (clk_on || data.mi2s_clk_id[1] || sdw_calls != 2) return 1;
  cpu.id=100;fmt_calls=0;assert(!sm8250_snd_hw_params(&sub,&params) && !fmt_calls);
  printf("%d CPU/codec set_fmt faults: errno preserved, BCLK rolled back; 6 clock enable faults propagated\n",cases);
  puts("6 downstream hw_params rollback + repeated hw_free: PASS; rollback error visible/original errno preserved: PASS");
  return 0;
 }
 '''
+    main = main.replace("SHUTDOWN", shutdown)
     run_c('G14 machine hw_params/hw_free error unwind',shim+defines+funcs+main)
     mutant=funcs.replace('\t\tif (ret)\n\t\t\tgoto err_disable_bclk;', '\t\t(void)ret;')
     assert mutant != funcs

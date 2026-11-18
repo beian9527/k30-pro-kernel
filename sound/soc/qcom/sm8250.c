@@ -29,6 +29,31 @@ struct sm8250_snd_data {
 	bool jack_setup;
 };
 
+static int sm8250_disable_bclk(struct snd_soc_pcm_runtime *rtd)
+{
+	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	unsigned int clk_id;
+	int dir, ret;
+
+	if (!cpu_dai || (unsigned int)cpu_dai->id >= AFE_PORT_MAX)
+		return 0;
+
+	clk_id = data->mi2s_clk_id[cpu_dai->id];
+	if (!clk_id)
+		return 0;
+
+	dir = cpu_dai->id == LPI_MI2S_TX_3 ? SNDRV_PCM_STREAM_CAPTURE :
+					   SNDRV_PCM_STREAM_PLAYBACK;
+	ret = snd_soc_dai_set_sysclk(cpu_dai, clk_id, 0, dir);
+	if (ret)
+		dev_err(rtd->dev, "failed to disable MI2S BCLK: %d\n", ret);
+	else
+		data->mi2s_clk_id[cpu_dai->id] = 0;
+
+	return ret;
+}
+
 static int sm8250_snd_init(struct snd_soc_pcm_runtime *rtd)
 {
 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
@@ -55,6 +80,8 @@ static void sm8250_snd_exit(struct snd_soc_pcm_runtime *rtd)
 
 	if (!cpu_dai)
 		return;
+
+	sm8250_disable_bclk(rtd);
 	if (cpu_dai->id == USB_RX)
 		qcom_snd_usb_offload_jack_remove(rtd,
 						 &data->usb_offload_jack_setup);
@@ -118,7 +145,7 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 	struct snd_soc_dai *codec_dai;
 	unsigned int clk_id;
 	int dir = SNDRV_PCM_STREAM_PLAYBACK;
-	int i, ret, err;
+	int i, ret;
 
 	switch (cpu_dai->id) {
 	case PRIMARY_MI2S_RX:
@@ -144,6 +171,10 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 		return 0;
 	}
 
+	ret = sm8250_disable_bclk(rtd);
+	if (ret)
+		return ret;
+
 	ret = snd_soc_dai_set_sysclk(cpu_dai, clk_id, MI2S_BCLK_RATE, dir);
 	if (ret)
 		return ret;
@@ -162,11 +193,7 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 	return 0;
 
 err_disable_bclk:
-	err = snd_soc_dai_set_sysclk(cpu_dai, clk_id, 0, dir);
-	if (err)
-		dev_err(rtd->dev, "failed to disable MI2S BCLK: %d\n", err);
-	else
-		data->mi2s_clk_id[cpu_dai->id] = 0;
+	sm8250_disable_bclk(rtd);
 	return ret;
 }
 
@@ -192,21 +219,23 @@ static int sm8250_snd_hw_free(struct snd_pcm_substream *substream)
 	if (!cpu_dai)
 		return -EINVAL;
 
-	if (data->mi2s_clk_id[cpu_dai->id]) {
-		ret = snd_soc_dai_set_sysclk(cpu_dai,
-				data->mi2s_clk_id[cpu_dai->id], 0, substream->stream);
-		if (ret)
-			return ret;
-		data->mi2s_clk_id[cpu_dai->id] = 0;
-	}
+	ret = sm8250_disable_bclk(rtd);
+	if (ret)
+		return ret;
 
 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
+}
+
+static void sm8250_snd_shutdown(struct snd_pcm_substream *substream)
+{
+	sm8250_disable_bclk(snd_soc_substream_to_rtd(substream));
+	qcom_snd_sdw_shutdown(substream);
 }
 
 static const struct snd_soc_ops sm8250_be_ops = {
 	.startup = qcom_snd_sdw_startup,
 	.hw_params = sm8250_snd_hw_params,
-	.shutdown = qcom_snd_sdw_shutdown,
+	.shutdown = sm8250_snd_shutdown,
 	.hw_free = sm8250_snd_hw_free,
 	.prepare = sm8250_snd_prepare,
 };
