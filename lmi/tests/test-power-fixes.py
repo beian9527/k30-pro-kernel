@@ -158,6 +158,8 @@ enum power_supply_property {
     POWER_SUPPLY_PROP_USB_TYPE, POWER_SUPPLY_PROP_STATUS,
     POWER_SUPPLY_PROP_TECHNOLOGY, POWER_SUPPLY_PROP_CAPACITY,
     POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_TEMP,
+    POWER_SUPPLY_PROP_MANUFACTURER, POWER_SUPPLY_PROP_MODEL_NAME, POWER_SUPPLY_PROP_CURRENT_MAX,
+    POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, POWER_SUPPLY_PROP_HEALTH,
 };
 enum {
     POWER_SUPPLY_USB_TYPE_UNKNOWN, POWER_SUPPLY_USB_TYPE_C,
@@ -170,6 +172,8 @@ enum {
     POWER_SUPPLY_HEALTH_OVERHEAT, POWER_SUPPLY_HEALTH_COOL,
     POWER_SUPPLY_HEALTH_WARM, POWER_SUPPLY_HEALTH_GOOD,
     POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO, POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE,
+    POWER_SUPPLY_USB_TYPE_PD_DRP, POWER_SUPPLY_USB_TYPE_PD_SPR_AVS, POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS,
+    POWER_SUPPLY_USB_TYPE_ACA, POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID,
 };
 union power_supply_propval { int intval; const char *strval; };
 struct power_supply { void *drv_data; };
@@ -192,9 +196,13 @@ static int power_supply_get_property_from_supplier(struct power_supply *psy,
 }
 static void power_supply_changed(struct power_supply *psy) { notifications++; }
 static void *power_supply_get_drvdata(struct power_supply *psy) { return psy->drv_data; }
+struct smb_chip;
+struct iio_channel;
+static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan, int *val)
+{ return -EIO; }
+static int smb_get_current_now(struct smb_chip *chip, int *val) { return -EIO; }
 static int charger_status, charger_error;
 static bool charger_live;
-struct smb_chip;
 static int smb_get_prop_status(struct smb_chip *chip, int *val);
 static int power_supply_get_property(struct power_supply *p,
                   enum power_supply_property prop, union power_supply_propval *val)
@@ -475,6 +483,36 @@ static void default_rp_cases(void)
     port.cc1 = TYPEC_CC_RP_DEF;
     source_ua = tcpm_get_current_limit(&port) * 1000;
     source_online = 0; work(); assert(limit() == 0);
+}
+static void pd_type_cases(unsigned int advertised_types)
+{
+    const int pd_types[] = { POWER_SUPPLY_USB_TYPE_PD, POWER_SUPPLY_USB_TYPE_PD_PPS,
+        POWER_SUPPLY_USB_TYPE_PD_DRP, POWER_SUPPLY_USB_TYPE_PD_SPR_AVS,
+        POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS };
+    union power_supply_propval val;
+
+    for (size_t i = 0; i < ARRAY_SIZE(pd_types); i++) {
+        reset(&pm8150b_variant); dev.supplier = true;
+        source_type = pd_types[i]; source_ua = 2000000;
+        map.regs[APSD_STATUS] = 0;
+        assert(!smb_get_property(&psy, POWER_SUPPLY_PROP_USB_TYPE, &val));
+        assert(val.intval == source_type && (advertised_types & BIT(val.intval)));
+        work();
+        assert(limit() == 2000000 && !queued && !map.writes[CMD_APSD]);
+        assert(!map.reads[APSD_STATUS] && !map.reads[APSD_RESULT_STATUS]);
+        map.regs[APSD_STATUS] = APSD_DTC_STATUS_DONE_BIT;
+        map.regs[APSD_RESULT_STATUS] = DCP_CHARGER_BIT;
+        assert(!smb_get_property(&psy, POWER_SUPPLY_PROP_USB_TYPE, &val));
+        assert(val.intval == source_type);
+        source_type = POWER_SUPPLY_USB_TYPE_C; source_ua = 500000;
+        work(); assert(limit() == 1500000);
+        assert(!smb_get_property(&psy, POWER_SUPPLY_PROP_USB_TYPE, &val));
+        assert(val.intval == POWER_SUPPLY_USB_TYPE_DCP);
+        source_online = 0;
+        work(); assert(limit() == 0);
+        assert(!smb_get_property(&psy, POWER_SUPPLY_PROP_USB_TYPE, &val));
+        assert(val.intval == POWER_SUPPLY_USB_TYPE_UNKNOWN);
+    }
 }
 static void usb_input_lifetime_cases(void)
 {
@@ -805,6 +843,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "apsd")) apsd_cases();
     else if (!strcmp(argv[1], "recovery")) recovery_cases();
     else if (!strcmp(argv[1], "default-rp")) default_rp_cases();
+    else if (!strcmp(argv[1], "pd-type")) pd_type_cases(usb_types);
     else if (!strcmp(argv[1], "usb-input-lifetime")) usb_input_lifetime_cases();
     else if (!strcmp(argv[1], "aicl-errors")) aicl_error_cases();
     else if (!strcmp(argv[1], "health")) health_cases();
@@ -837,6 +876,8 @@ class PowerFixes(unittest.TestCase):
         for item in ("struct smb_init_register {", "struct smb_chip {",
                      "struct smb_variant {"):
             pieces.append(declaration(source, item))
+        if 'struct smb_input_state {' in source:
+            pieces.append(declaration(source, 'struct smb_input_state {'))
         pieces.append(function(source, "smbx_bat_ov_status"))
         pieces.append('struct smb_chip;\nstatic void smb_retry_input_limit(struct smb_chip *chip);'
                       if 'static void smb_retry_input_limit(' in source else '')
@@ -844,13 +885,17 @@ class PowerFixes(unittest.TestCase):
             pieces.append(function(source, name))
         for name in (
             "smb_get_prop_usb_online", "smb_get_usb_present", "smb_apsd_get_charger_type",
-            "smb_usb_type_current_ua", "smb_get_current_max_apsd", "smb_get_current_max", "smb_get_configured_current_limit",
+            "smb_usb_type_current_ua", "smb_get_input_state", "smb_get_current_max_apsd",
+            "smb_get_current_max", "smb_get_usb_type", "smb_get_configured_current_limit",
             "smb_run_aicl", "smb_set_current_limit", "smb_set_user_current_limit",
             "smb_disable_status_change_work", "smb_status_change_work", "smb_get_prop_status",
             "smb2_get_prop_health", "smb5_get_prop_health", "smb_get_prop_health",
             "smb_handle_batt_overvoltage",
-            "smb_set_charge_behaviour", "smb_handle_usb_plugin", "smb_external_power_changed",
+            "smb_get_charge_behaviour", "smb_set_charge_behaviour", "smb_get_property",
+            "smb_handle_usb_plugin", "smb_external_power_changed",
         ):
+            if name in ('smb_get_input_state', 'smb_get_current_max_apsd', 'smb_get_usb_type') and f'static int {name}(' not in source:
+                continue
             pieces.append(function(source, name))
         if 'static void smb_retry_input_limit(' in source:
             pieces.append(function(source, 'smb_retry_input_limit'))
@@ -892,6 +937,8 @@ class PowerFixes(unittest.TestCase):
             pieces.append(function(port, wiring[1]))
         pieces.append('static void qcom_register_current_limit(struct pmic_typec *tcpm)\n'
                       '{\n' + (wiring[0] if wiring else '') + '\n}')
+        usb_types = re.search(r'\.usb_types\s*=\s*([^,]+),', source)[1]
+        pieces.append(f'static const unsigned int usb_types = {usb_types};')
         for name in ("pm8xxx_rtc_write_offset", "pm8xxx_rtc_update_offset"):
             pieces.append(function((ROOT / "drivers/rtc/rtc-pm8xxx.c").read_text(), name))
         pieces.append(CASES)
@@ -922,6 +969,9 @@ class PowerFixes(unittest.TestCase):
 
     def test_qcom_default_rp_uses_bc12_without_overriding_pd_or_detach(self):
         self.run_case("default-rp")
+
+    def test_charger_reports_pd_without_accessing_apsd(self):
+        self.run_case("pd-type")
 
     def test_bounded_apsd_retries_and_write_failure(self):
         self.run_case("apsd")

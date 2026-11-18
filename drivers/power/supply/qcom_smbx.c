@@ -337,6 +337,12 @@ struct smb_variant {
 	size_t init_seq_len;
 };
 
+struct smb_input_state {
+	int current_ua;
+	int usb_type;
+	bool apsd_pending;
+};
+
 static enum power_supply_property smb_properties[] = {
 	POWER_SUPPLY_PROP_MANUFACTURER,
 	POWER_SUPPLY_PROP_MODEL_NAME,
@@ -389,16 +395,7 @@ static int smb_get_usb_present(struct smb_chip *chip, int *val)
 static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 {
 	unsigned int apsd_stat, stat;
-	int usb_online = 0;
 	int rc;
-
-	rc = smb_get_usb_present(chip, &usb_online);
-	if (rc < 0)
-		return rc;
-	if (!usb_online) {
-		*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
-		return 0;
-	}
 
 	rc = regmap_read(chip->regmap, chip->base + APSD_STATUS, &apsd_stat);
 	if (rc < 0) {
@@ -559,31 +556,22 @@ static unsigned int smb_usb_type_current_ua(int charger_type)
 	}
 }
 
-static int smb_get_current_max_apsd(struct smb_chip *chip, int *val,
-				  const int *apsd_type)
+static int smb_get_input_state(struct smb_chip *chip, struct smb_input_state *state)
 {
 	union power_supply_propval online, budget, type;
-	int charger_type;
-	int usb_online = 0;
+	int present;
 	int rc;
 
-	rc = smb_get_usb_present(chip, &usb_online);
-	if (rc < 0)
+	*state = (struct smb_input_state) {};
+	rc = smb_get_usb_present(chip, &present);
+	if (rc || !present)
 		return rc;
-	if (!usb_online) {
-		*val = 0;
-		return 0;
-	}
 
 	if (device_property_present(chip->dev, "power-supplies")) {
 		rc = power_supply_get_property_from_supplier(chip->chg_psy,
 					POWER_SUPPLY_PROP_ONLINE, &online);
-		if (rc)
+		if (rc || !online.intval)
 			return rc;
-		if (!online.intval) {
-			*val = 0;
-			return 0;
-		}
 
 		/* CURRENT_NOW is the effective limit, including PD standby. */
 		rc = power_supply_get_property_from_supplier(chip->chg_psy,
@@ -597,36 +585,56 @@ static int smb_get_current_max_apsd(struct smb_chip *chip, int *val,
 		if (rc)
 			return rc;
 
+		/* Catch a disconnect while sampling the source's budget. */
+		rc = smb_get_usb_present(chip, &present);
+		if (rc || !present)
+			return rc;
+
 		/* Only default USB Type-C current may be superseded by BC1.2. */
 		if (type.intval != POWER_SUPPLY_USB_TYPE_C ||
 		    budget.intval != SDP_CURRENT_UA) {
-			*val = min_t(unsigned int, budget.intval, chip->icl_max_ua);
+			state->usb_type = type.intval;
+			state->current_ua = min_t(unsigned int, budget.intval,
+						  chip->icl_max_ua);
 			return 0;
 		}
 	}
 
-	if (apsd_type) {
-		charger_type = *apsd_type;
+	rc = smb_apsd_get_charger_type(chip, &state->usb_type);
+	if (rc == -EAGAIN) {
+		state->apsd_pending = true;
 		rc = 0;
-	} else {
-		rc = smb_apsd_get_charger_type(chip, &charger_type);
 	}
-	if (rc == -EAGAIN ||
-	    (rc == 0 && charger_type == POWER_SUPPLY_USB_TYPE_UNKNOWN)) {
-		/* No established contract yet: retain the conservative USB cap. */
-		*val = min(SDP_CURRENT_UA, chip->icl_max_ua);
-		return 0;
-	}
-	if (rc < 0)
+	if (rc)
 		return rc;
 
-	*val = min(smb_usb_type_current_ua(charger_type), chip->icl_max_ua);
+	state->current_ua = min(smb_usb_type_current_ua(state->usb_type), chip->icl_max_ua);
 	return 0;
 }
 
 static int smb_get_current_max(struct smb_chip *chip, int *val)
 {
-	return smb_get_current_max_apsd(chip, val, NULL);
+	struct smb_input_state state;
+	int rc;
+
+	rc = smb_get_input_state(chip, &state);
+	if (!rc)
+		*val = state.current_ua;
+	return rc;
+}
+
+static int smb_get_usb_type(struct smb_chip *chip, int *val)
+{
+	struct smb_input_state state;
+	int rc;
+
+	rc = smb_get_input_state(chip, &state);
+	if (rc)
+		return rc;
+	if (state.apsd_pending)
+		return -EAGAIN;
+	*val = state.usb_type;
+	return 0;
 }
 
 static inline int smb_get_configured_current_limit(struct smb_chip *chip,
@@ -904,12 +912,9 @@ static void smb_disable_status_change_work(void *data)
 
 static void smb_status_change_work(struct work_struct *work)
 {
-	int charger_type;
-	int current_ua;
-	int usb_online = 0;
-	int apsd_rc = 0;
-	int rc;
 	struct smb_chip *chip;
+	struct smb_input_state state;
+	int rc;
 
 	chip = container_of(work, struct smb_chip, status_change_work.work);
 
@@ -917,46 +922,23 @@ static void smb_status_change_work(struct work_struct *work)
 	if (!chip->ready)
 		goto out_unlock;
 
-	rc = smb_get_usb_present(chip, &usb_online);
-	if (rc < 0) {
-		dev_err_ratelimited(chip->dev, "Couldn't read USB presence: %d\n", rc);
-		goto suspend_input;
-	}
-	if (!usb_online)
-		chip->apsd_retries = 0;
-
-	rc = smb_get_current_max(chip, &current_ua);
+	rc = smb_get_input_state(chip, &state);
 	if (rc < 0) {
 		dev_err_ratelimited(chip->dev, "Couldn't read source budget: %d\n", rc);
 		goto suspend_input;
 	}
-	if (usb_online) {
-		apsd_rc = smb_apsd_get_charger_type(chip, &charger_type);
-		if (!apsd_rc) {
-			/* Apply the completed APSD snapshot before clearing retries. */
-			rc = smb_get_current_max_apsd(chip, &current_ua, &charger_type);
-			if (rc < 0) {
-				dev_err(chip->dev, "Couldn't read source budget: %d\n", rc);
-				goto suspend_input;
-			}
-		}
-	}
 	if (chip->icl_user_set)
-		current_ua = min_t(unsigned int, current_ua, chip->icl_user_ua);
-	rc = smb_set_current_limit(chip, current_ua);
+		state.current_ua = min_t(unsigned int, state.current_ua, chip->icl_user_ua);
+	rc = smb_set_current_limit(chip, state.current_ua);
 	if (rc < 0) {
 		dev_err_ratelimited(chip->dev, "Couldn't set input current: %d\n", rc);
 		goto suspend_input;
 	}
 	chip->status_retries = 0;
-	if (!usb_online)
-		goto out_notify;
 
-	rc = apsd_rc;
-	if (!rc) {
+	if (!state.apsd_pending) {
 		chip->apsd_retries = 0;
-	} else if (rc == -EAGAIN &&
-		   chip->apsd_retries <= SMB_APSD_MAX_RETRIES) {
+	} else if (chip->apsd_retries <= SMB_APSD_MAX_RETRIES) {
 		if (chip->apsd_retries++ == SMB_APSD_MAX_RETRIES) {
 			dev_warn(chip->dev, "APSD timed out; retaining safe input limit\n");
 			goto out_notify;
@@ -970,8 +952,6 @@ static void smb_status_change_work(struct work_struct *work)
 		}
 		schedule_delayed_work(&chip->status_change_work,
 			msecs_to_jiffies(1000 << (chip->apsd_retries - 1)));
-	} else if (rc != -EAGAIN) {
-		dev_err_ratelimited(chip->dev, "Couldn't read APSD result: %d\n", rc);
 	}
 	goto out_notify;
 
@@ -1167,7 +1147,7 @@ static int smb_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_HEALTH:
 		return smb_get_prop_health(chip, &val->intval);
 	case POWER_SUPPLY_PROP_USB_TYPE:
-		return smb_apsd_get_charger_type(chip, &val->intval);
+		return smb_get_usb_type(chip, &val->intval);
 	default:
 		dev_err(chip->dev, "invalid property: %d\n", psp);
 		return -EINVAL;
@@ -1275,6 +1255,12 @@ static const struct power_supply_desc smb_psy_desc = {
 	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_C) |
+		     BIT(POWER_SUPPLY_USB_TYPE_PD) |
+		     BIT(POWER_SUPPLY_USB_TYPE_PD_DRP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS) |
+		     BIT(POWER_SUPPLY_USB_TYPE_PD_SPR_AVS) |
+		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS) |
 		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
 	.properties = smb_properties,
 	.num_properties = ARRAY_SIZE(smb_properties),
