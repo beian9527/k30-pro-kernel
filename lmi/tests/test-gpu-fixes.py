@@ -132,6 +132,87 @@ class GpuFixes(unittest.TestCase):
                 self.assertEqual(f"CONFIG_{panel}=y" in config.read_text().splitlines(),
                                  enabled, f"REGULATOR={int(enabled)}")
 
+    def test_panel_probe_requires_both_supply_providers(self):
+        probe = function(PANEL, "ams667uu01_probe")
+        probe = probe.split("ctx->reset_gpio = ", 1)[0]
+        run_c(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <string.h>
+#define ERR_PTR(e) ((void *)(long)(e))
+#define PTR_ERR(p) ((long)(p))
+#define IS_ERR(p) ((unsigned long)(p) >= (unsigned long)-4095)
+#define DRM_MODE_CONNECTOR_DSI 0
+#define AMS667UU01_NUM_SUPPLIES 2
+#define EPROBE_DEFER 517
+#define GFP_KERNEL 0
+struct device { int unused; };
+struct mipi_dsi_device { struct device dev; };
+struct regulator_bulk_data { const char *supply; void *consumer; };
+struct ams667uu01 {
+    struct mipi_dsi_device *dsi;
+    struct regulator_bulk_data *supplies;
+    int lock;
+};
+static const struct regulator_bulk_data ams667uu01_supply_table[] = {
+    {.supply="vddio"}, {.supply="vci"}
+};
+static struct regulator_bulk_data supplies[2];
+static struct ams667uu01 panel;
+static int lookup_error[2], supplies_found;
+#define devm_drm_panel_alloc(...) (&panel)
+#define mutex_init(...)
+#define mipi_dsi_set_drvdata(...)
+#define dev_err_probe(dev, err, ...) (err)
+static void *devm_kmemdup_array(struct device *dev, const void *src,
+                                unsigned count, unsigned size, int gfp)
+{
+    assert(count==2 && size==sizeof(*supplies));
+    return memcpy(supplies, src, count * size);
+}
+static void *devm_regulator_get_optional(struct device *dev, const char *name)
+{
+    int i = !strcmp(name, "vci");
+    if (lookup_error[i])
+        return ERR_PTR(lookup_error[i]);
+    supplies_found++;
+    return &supplies[i];
+}
+static int devm_regulator_bulk_get_const(struct device *dev, int count,
+                                         const struct regulator_bulk_data *src,
+                                         struct regulator_bulk_data **out)
+{
+    *out = devm_kmemdup_array(dev, src, count, sizeof(*src), GFP_KERNEL);
+    for (int i=0; i<count; i++) {
+        if (lookup_error[i] == -EPROBE_DEFER)
+            return -EPROBE_DEFER;
+        /* NORMAL_GET supplies a dummy for an absent regulator. */
+        (*out)[i].consumer = &supplies[i];
+    }
+    return 0;
+}
+''' + probe + r'''
+    (void)bridge;
+    (void)ret;
+    return 0;
+}
+int main(void)
+{
+    struct mipi_dsi_device dsi={0};
+    for (int i=0; i<2; i++) {
+        supplies_found=0;
+        lookup_error[i]=-ENODEV;
+        assert(ams667uu01_probe(&dsi)==-ENODEV && supplies_found==i);
+        supplies_found=0;
+        lookup_error[i]=-EPROBE_DEFER;
+        assert(ams667uu01_probe(&dsi)==-EPROBE_DEFER && supplies_found==i);
+        lookup_error[i]=0;
+    }
+    supplies_found=0;
+    assert(!ams667uu01_probe(&dsi) && supplies_found==2);
+}
+''')
+
     def test_panel_actual_brightness(self):
         fixture = core.PANEL.replace("u16 brightness;", "u16 brightness, actual_brightness;", 1)
         fixture = fixture.replace("struct mipi_dsi_device {",

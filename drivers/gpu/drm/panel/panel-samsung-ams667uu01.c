@@ -9,6 +9,7 @@
 
 #include <linux/backlight.h>
 #include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
@@ -852,7 +853,7 @@ static int ams667uu01_probe(struct mipi_dsi_device *dsi)
 	struct device *dev = &dsi->dev;
 	struct ams667uu01_bridge *bridge;
 	struct ams667uu01 *ctx;
-	int ret;
+	int i, ret;
 
 	ctx = devm_drm_panel_alloc(dev, struct ams667uu01, panel,
 				   &ams667uu01_panel_funcs,
@@ -864,11 +865,21 @@ static int ams667uu01_probe(struct mipi_dsi_device *dsi)
 	mutex_init(&ctx->lock);
 	mipi_dsi_set_drvdata(dsi, ctx);
 
-	ret = devm_regulator_bulk_get_const(dev, AMS667UU01_NUM_SUPPLIES,
-					    ams667uu01_supply_table,
-					    &ctx->supplies);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to get regulators\n");
+	ctx->supplies = devm_kmemdup_array(dev, ams667uu01_supply_table,
+					   AMS667UU01_NUM_SUPPLIES,
+					   sizeof(*ctx->supplies), GFP_KERNEL);
+	if (!ctx->supplies)
+		return -ENOMEM;
+
+	for (i = 0; i < AMS667UU01_NUM_SUPPLIES; i++) {
+		struct regulator_bulk_data *supply = &ctx->supplies[i];
+
+		/* Both rails are required. Reject the dummy regulator fallback. */
+		supply->consumer = devm_regulator_get_optional(dev, supply->supply);
+		if (IS_ERR(supply->consumer))
+			return dev_err_probe(dev, PTR_ERR(supply->consumer),
+					     "failed to get %s regulator\n", supply->supply);
+	}
 
 	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(ctx->reset_gpio))
