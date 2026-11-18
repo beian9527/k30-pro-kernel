@@ -475,6 +475,47 @@ static void usb_input_lifetime_cases(void)
     reset(&pmi8998_variant); usb_input_release = NULL;
     assert(probe_init_usb_input(&chip, chip.variant) == 0 && !usb_input_release);
 }
+static void inject_aicl_error(bool fail_read)
+{
+    unsigned int reg = SMB_POWER_PATH_STATUS(&chip);
+
+    map.regs[reg] = P_PATH_USE_USBIN_BIT | P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT;
+    if (fail_read) {
+        map.read_fault = reg;
+        map.read_fault_nth = 1;
+    } else {
+        map.write_fault = AICL_CMD;
+        map.write_fault_nth = 1;
+    }
+}
+static void aicl_error_cases(void)
+{
+    for (int fail_read = 0; fail_read <= 1; fail_read++) {
+        reset(&pm8150b_variant);
+        chip.ready = false;
+        inject_aicl_error(fail_read);
+        assert(probe_enable_charger(&chip) == -EIO);
+        assert(!chip.ready && !map.regs[CHARGING_ENABLE_CMD]);
+
+        reset(&pm8150b_variant);
+        chip.icl_user_set = true;
+        chip.icl_user_ua = 1000000;
+        inject_aicl_error(fail_read);
+        assert(smb_set_user_current_limit(&chip, 500000) == -EIO);
+        assert(chip.icl_user_ua == 1000000 && limit() == 0 && queued == 1);
+        queued--; work();
+        assert(map.regs[AICL_CMD] & RESTART_AICL_BIT);
+        assert(limit() == 1000000 && !queued && chip.status_retries == 0);
+
+        reset(&pm8150b_variant);
+        inject_aicl_error(fail_read);
+        work();
+        assert(limit() == 0 && queued == 1 && chip.status_retries == 1);
+        queued--; work();
+        assert(limit() == 1500000 && !queued && chip.status_retries == 0);
+        assert(map.regs[AICL_CMD] & RESTART_AICL_BIT);
+    }
+}
 static void apsd_cases(void)
 {
     reset(&pm8150b_variant); map.regs[APSD_STATUS] = 0;
@@ -733,6 +774,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "apsd")) apsd_cases();
     else if (!strcmp(argv[1], "recovery")) recovery_cases();
     else if (!strcmp(argv[1], "usb-input-lifetime")) usb_input_lifetime_cases();
+    else if (!strcmp(argv[1], "aicl-errors")) aicl_error_cases();
     else if (!strcmp(argv[1], "health")) health_cases();
     else if (!strcmp(argv[1], "ov")) ov_cases();
     else if (!strcmp(argv[1], "recharge")) recharge_cases();
@@ -764,6 +806,8 @@ class PowerFixes(unittest.TestCase):
                      "struct smb_variant {"):
             pieces.append(declaration(source, item))
         pieces.append(function(source, "smbx_bat_ov_status"))
+        pieces.append('struct smb_chip;\nstatic void smb_retry_input_limit(struct smb_chip *chip);'
+                      if 'static void smb_retry_input_limit(' in source else '')
         for name in re.findall(r"^static int (smb[25]_decode_status)\(", source, re.M):
             pieces.append(function(source, name))
         for name in (
@@ -776,6 +820,8 @@ class PowerFixes(unittest.TestCase):
             "smb_set_charge_behaviour", "smb_handle_usb_plugin", "smb_external_power_changed",
         ):
             pieces.append(function(source, name))
+        if 'static void smb_retry_input_limit(' in source:
+            pieces.append(function(source, 'smb_retry_input_limit'))
         probe = function(source, "smb_probe")
         # Execute every CFG2 write in the probe, including the early disable.
         start = probe.index("\trc = regmap_update_bits(")
@@ -796,6 +842,11 @@ class PowerFixes(unittest.TestCase):
         pieces.append('static int probe_init_usb_input(struct smb_chip *chip,\n'
                       'const struct smb_variant *variant)\n{\nint rc;\n' +
                       probe[init_start:init_end] + '\nreturn 0;\n}')
+        enable_start = probe.index('\n\tmutex_lock', probe.index('Publish readiness'))
+        enable_end = probe.index('\n\t/* Initialise charger state', enable_start)
+        pieces.append('static int probe_enable_charger(struct smb_chip *chip)\n'
+                      '{\nint rc, current_ua;\n' +
+                      probe[enable_start:enable_end] + '\nreturn 0;\n}')
         pieces.append(function((ROOT / "drivers/power/supply/qcom_fg.c").read_text(),
                                "qcom_fg_get_property"))
         for name in ("pm8xxx_rtc_write_offset", "pm8xxx_rtc_update_offset"):
@@ -834,6 +885,9 @@ class PowerFixes(unittest.TestCase):
 
     def test_smb5_usb_input_is_quiesced_during_probe_and_teardown(self):
         self.run_case("usb-input-lifetime")
+
+    def test_smb5_aicl_failure_is_reported_and_reconciled(self):
+        self.run_case("aicl-errors")
 
     def test_health_snapshot_and_disable_error(self):
         self.run_case("health")

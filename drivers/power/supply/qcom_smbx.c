@@ -823,7 +823,22 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 	if (rc < 0)
 		dev_warn(chip->dev, "Couldn't restart AICL rc=%d\n", rc);
 
-	return 0;
+	return rc;
+}
+
+static void smb_retry_input_limit(struct smb_chip *chip)
+{
+	int rc;
+
+	/* A failed transaction must not leave a higher limit in use. */
+	rc = smb_set_current_limit(chip, 0);
+	if (rc < 0)
+		dev_err_ratelimited(chip->dev, "Couldn't suspend input: %d\n", rc);
+
+	schedule_delayed_work(&chip->status_change_work,
+		msecs_to_jiffies(min(1000U << chip->status_retries, 60000U)));
+	if (chip->status_retries < 6)
+		chip->status_retries++;
 }
 
 /*
@@ -861,6 +876,8 @@ static int smb_set_user_current_limit(struct smb_chip *chip, unsigned int val)
 		if (!rc) {
 			chip->icl_user_ua = val;
 			chip->icl_user_set = true;
+		} else {
+			smb_retry_input_limit(chip);
 		}
 	}
 	if (!rc) {
@@ -959,16 +976,7 @@ static void smb_status_change_work(struct work_struct *work)
 	goto out_notify;
 
 suspend_input:
-	/* An unknown budget must not leave an old, higher limit in use. */
-	rc = smb_set_current_limit(chip, 0);
-	if (rc < 0)
-		dev_err_ratelimited(chip->dev, "Couldn't suspend input: %d\n", rc);
-
-	/* Keep reconciling bus/supplier faults independently of APSD reruns. */
-	schedule_delayed_work(&chip->status_change_work,
-		msecs_to_jiffies(min(1000U << chip->status_retries, 60000U)));
-	if (chip->status_retries < 6)
-		chip->status_retries++;
+	smb_retry_input_limit(chip);
 
 out_notify:
 	power_supply_changed(chip->chg_psy);
