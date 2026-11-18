@@ -132,6 +132,54 @@ class GpuFixes(unittest.TestCase):
                 self.assertEqual(f"CONFIG_{panel}=y" in config.read_text().splitlines(),
                                  enabled, f"REGULATOR={int(enabled)}")
 
+    def test_panel_actual_brightness(self):
+        fixture = core.PANEL.replace("u16 brightness;", "u16 brightness, actual_brightness;", 1)
+        fixture = fixture.replace("struct mipi_dsi_device {",
+                                  "struct mipi_dsi_device { unsigned long mode_flags;", 1)
+        fixture = re.sub(r"static int ams667uu01_write_brightness\([^\n]*\n[^}]*}\n",
+                         "", fixture)
+        shim = r'''
+#define MIPI_DSI_MODE_LPM 1
+#define READ_ONCE(x) (x)
+static int dsi_writes;
+static int mipi_dsi_dcs_set_display_brightness_large(struct mipi_dsi_device *dsi, u16 b)
+{
+    assert(!(dsi->mode_flags & MIPI_DSI_MODE_LPM));
+    dsi_writes++;
+    return brightness_error;
+}
+'''
+        callbacks = "\n".join(function(PANEL, name) for name in (
+            "ams667uu01_write_brightness", "ams667uu01_bl_update", "ams667uu01_bl_get"))
+        run_c(core.COMMON + fixture + shim + callbacks + r'''
+int main(void)
+{
+    struct mipi_dsi_device dsi = {.mode_flags=MIPI_DSI_MODE_LPM};
+    struct ams667uu01 c = {.dsi=&dsi,.powered=true,.enabled=true};
+    struct backlight_device bl = {.dsi=&dsi,.brightness=200};
+    dsi.ctx=&c;
+    current=&c;
+    (void)system_dfl_wq;
+    assert(!panel_errors);
+    assert(!ams667uu01_bl_update(&bl));
+    assert(ams667uu01_bl_get(&bl)==200);
+    bl.brightness=300;
+    brightness_error=-EIO;
+    assert(ams667uu01_bl_update(&bl)==-EIO && c.brightness==300);
+    assert(ams667uu01_bl_get(&bl)==200);
+    c.enabled=c.powered=false;
+    bl.brightness=400;
+    assert(!ams667uu01_bl_update(&bl) && c.brightness==400 && dsi_writes==2);
+    assert(!ams667uu01_bl_get(&bl));
+    brightness_error=0;
+    assert(!ams667uu01_write_brightness(&c, c.brightness));
+    c.enabled=c.powered=true;
+    assert(ams667uu01_bl_get(&bl)==400 && dsi_writes==3);
+    c.last_error=-EIO;
+    assert(ams667uu01_bl_get(&bl)==-EIO && dsi.mode_flags==MIPI_DSI_MODE_LPM);
+}
+''')
+
     def test_master_teardown(self):
         # Pause the real recovery at its trylock; real detach must drain it
         # before revoking the borrowed connector. No in-worker commit exists.

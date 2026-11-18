@@ -65,6 +65,7 @@ struct ams667uu01 {
 	enum drm_panel_orientation orientation;
 	/* Effective backlight level, including blanking, for ESD recovery. */
 	u16 brightness;
+	u16 actual_brightness;
 
 	/* Serializes DSI I/O, power and ESD lifecycle state. */
 	struct mutex lock;
@@ -188,6 +189,8 @@ static int ams667uu01_write_brightness(struct ams667uu01 *ctx, u16 brightness)
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, brightness);
 	ctx->dsi->mode_flags = mode_flags;
+	if (!ret)
+		ctx->actual_brightness = brightness;
 
 	return ret;
 }
@@ -840,8 +843,14 @@ static int ams667uu01_bl_get(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
 	struct ams667uu01 *ctx = mipi_dsi_get_drvdata(dsi);
+	int brightness = 0;
 
-	return READ_ONCE(ctx->brightness);
+	mutex_lock(&ctx->lock);
+	if (ctx->powered && ctx->enabled)
+		brightness = ctx->last_error ?: ctx->actual_brightness;
+	mutex_unlock(&ctx->lock);
+
+	return brightness;
 }
 
 static const struct backlight_ops ams667uu01_bl_ops = {
