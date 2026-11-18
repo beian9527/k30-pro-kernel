@@ -263,15 +263,16 @@ typedef uint32_t u32;
 #define APR_DOMAIN_MAX 6
 #define APR_SVC_MAX 0x17
 #define GFP_ATOMIC 0
-struct device { void *driver, *data; };
-struct apr_device { struct device dev; };
+struct device { void *data; };
 struct apr_driver;
-struct pkt_router_svc { struct device *dev; struct apr_device *adev; };
+struct apr_device { const struct apr_driver *driver; };
+struct pkt_router_svc { struct apr_device *adev; };
 struct list_head { int unused; };
 struct apr_rx_buf { struct list_head node; int len; uint8_t buf[]; };
-struct packet_router { struct device *dev; int svcs_lock, svcs_idr, rx_lock,
-                      rx_list, rx_work, svcs_srcu; void *rxwq; bool stopping; };
+struct packet_router { struct device *dev; int svcs_lock, svcs_idr,
+                      rx_list, rx_work, svcs_srcu; void *rxwq; bool rx_enabled; };
 struct rpmsg_device { struct device dev; };
+static int apr_rx_lock;
 static struct pkt_router_svc service;
 static unsigned int deliveries, allocations, queued;
 static struct apr_rx_buf *received;
@@ -281,7 +282,6 @@ static void *expected_payload;
 #define spin_unlock_irqrestore(lock, flags) ((void)(lock), (void)(flags))
 #define dev_err(...) ((void)0)
 #define svc_to_apr_device(s) ((s)->adev)
-#define to_apr_driver(d) ((struct apr_driver *)(d))
 #define kfree(p) free(p)
 static int srcu_read_lock(int *s) { return 0; }
 static void srcu_read_unlock(int *s, int idx) { }
@@ -309,11 +309,11 @@ static int callback(struct apr_device *adev, const struct apr_resp_pkt *response
 int main(void)
 {
     struct apr_driver driver = { .callback = callback };
-    struct apr_device adev = { .dev.driver = &driver };
-    struct device dev = { .driver = &driver };
-    struct packet_router apr = { .dev = &dev };
+    struct apr_device adev = { .driver = &driver };
+    struct device dev = {};
+    struct packet_router apr = { .dev = &dev, .rx_enabled = true };
     struct rpmsg_device rpdev = { .dev.data = &apr };
-    service.dev = &dev; service.adev = &adev;
+    service.adev = &adev;
     long page = sysconf(_SC_PAGESIZE);
     char *area = mmap(NULL, page * 2, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
