@@ -41,8 +41,6 @@
 #define AMS667UU01_KEY_LOCK			0xa5
 #define AMS667UU01_PAGE_MISC			0xfc
 
-/* Maximum attempts to report a single ESD fault to KMS userspace. */
-#define AMS667UU01_ESD_MAX_RECOVERIES		3
 /* Panel settle time before trusting the ESD line after display-on */
 #define AMS667UU01_ESD_ARM_DELAY		msecs_to_jiffies(1000)
 /*
@@ -93,7 +91,6 @@ struct ams667uu01 {
 	struct gpio_desc *esd_gpio;
 	int esd_irq;
 	bool esd_armed;
-	unsigned int esd_recoveries;
 	unsigned int esd_arm_retries;
 	struct delayed_work esd_recover_work;
 	struct delayed_work esd_arm_work;
@@ -356,7 +353,7 @@ static void ams667uu01_esd_arm_work(struct work_struct *work)
 		} else {
 			/*
 			 * A repeatedly asserted line may be latched until reset.
-			 * Let recovery recheck it, with a bounded attempt budget.
+			 * Let recovery recheck it.
 			 * Do not force recovery: a later healthy/error sample wins.
 			 */
 			mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work, 0);
@@ -367,7 +364,6 @@ static void ams667uu01_esd_arm_work(struct work_struct *work)
 	}
 
 	ctx->esd_arm_retries = 0;
-	ctx->esd_recoveries = 0;
 	ctx->esd_armed = true;
 	enable_irq(ctx->esd_irq);
 	dev_dbg(&ctx->dsi->dev, "ESD monitor armed\n");
@@ -426,16 +422,9 @@ static void ams667uu01_esd_recover(struct work_struct *work)
 	if (!ww_mutex_trylock(&connection_mutex->mutex, NULL)) {
 		mutex_lock(&ctx->lock);
 		if (!ctx->stopping && ctx->monitoring && ctx->display_requested &&
-		    ctx->recovery_requested && connector == ctx->connector) {
-			if (++ctx->esd_recoveries < AMS667UU01_ESD_MAX_RECOVERIES) {
-				mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work,
-						 AMS667UU01_ESD_ARM_RETRY_DELAY);
-			} else {
-				ctx->recovery_requested = false;
-				dev_err(&ctx->dsi->dev,
-					"ESD recovery request stopped: KMS connection lock busy\n");
-			}
-		}
+		    ctx->recovery_requested && connector == ctx->connector)
+			mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work,
+					 AMS667UU01_ESD_ARM_RETRY_DELAY);
 		mutex_unlock(&ctx->lock);
 		return;
 	}
@@ -529,7 +518,6 @@ static int ams667uu01_prepare(struct drm_panel *panel)
 		ret = -ENODEV;
 	} else if (!ctx->powered) {
 		ctx->display_requested = true;
-		ctx->esd_recoveries = 0;
 		/*
 		 * ams667uu01_on() restores the cached level, so keep whatever
 		 * the backlight core last asked for instead of forcing a level
@@ -541,7 +529,6 @@ static int ams667uu01_prepare(struct drm_panel *panel)
 		ctx->last_error = ret;
 		if (!ret) {
 			ctx->powered = true;
-			ctx->esd_recoveries = 0;
 			ctx->recovery_requested = false;
 		} else {
 			ctx->recovery_requested = true;

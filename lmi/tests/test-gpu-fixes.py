@@ -313,8 +313,7 @@ int main(void) {
         print('detach missing monitor exclusion: negative control rejected')
 
     def test_fence_deadline_and_rollback(self):
-        # The obsolete bounded-commit API is gone. A busy KMS lock (including
-        # an ioctl waiting for old hw_done/fences) must not hold up this work.
+        # A busy KMS lock must neither block the worker nor consume the fault.
         funcs = core.panel_functions()
         main = r'''
 int main(void) {
@@ -324,39 +323,34 @@ int main(void) {
         .monitoring=true,.display_requested=true,.powered=true,.enabled=true};
     current=&c; struct mutex *busy=&dev.mode_config.connection_mutex.mutex;
     mutex_lock(busy);
-    for (unsigned i=1;i<=3;i++) {
+    for (unsigned i=1;i<=5;i++) {
         c.esd_recover_work.queued=false;
         ams667uu01_esd_recover(&c.esd_recover_work.work);
-        assert(trylocks==(int)i && c.esd_recoveries==i && busy->held);
+        assert(trylocks==(int)i && busy->held);
         assert(!c.lock.held && !notifications && c.powered && c.enabled);
-        assert(c.esd_recover_work.queued==(i<3) && c.recovery_requested==(i<3));
+        assert(c.esd_recover_work.queued && c.recovery_requested);
     }
-    assert(recover_queued==2 && c.last_error==-EIO);
+    assert(recover_queued==5 && c.last_error==-EIO && last_delay);
     mutex_unlock(busy);
-    // A new explicit modeset/request may publish once the lock is available.
-    c.recovery_requested=true; ams667uu01_esd_recover(&c.esd_recover_work.work);
+    c.esd_recover_work.queued=false;
+    ams667uu01_esd_recover(&c.esd_recover_work.work);
     assert(notifications==1 && state.link_status==DRM_MODE_LINK_STATUS_BAD);
-    assert(!busy->held && !c.lock.held && !c.recovery_requested);
+    assert(!busy->held && !c.lock.held && !c.recovery_requested && !c.esd_recover_work.queued);
     c.recovery_requested=true; c.stopping=true; int before=trylocks;
     ams667uu01_esd_recover(&c.esd_recover_work.work);
     assert(trylocks==before && notifications==1);
-    puts("busy old-commit lock: three nonwaiting attempts, two retries, unlocked exit, cancellation PASS");
+    puts("busy old-commit lock: fault retained until unlocked, cancellation PASS");
 }
 '''
         source = core.COMMON + core.PANEL + funcs + main
         run_c(source)
-        mutant = funcs.replace('++ctx->esd_recoveries < AMS667UU01_ESD_MAX_RECOVERIES',
-                               '++ctx->esd_recoveries <= AMS667UU01_ESD_MAX_RECOVERIES')
-        self.assertNotEqual(mutant, funcs)
-        with self.assertRaises(subprocess.CalledProcessError):
-            run_c(core.COMMON + core.PANEL + mutant + main)
         # Simulate the old blocking acquire contract while KMS is already held.
         mutant = core.PANEL.replace('if (m->held) return false;',
                                     'assert(!m->held && "blocking KMS acquire behind old commit");')
         self.assertNotEqual(mutant, core.PANEL)
         with self.assertRaises(subprocess.CalledProcessError):
             run_c(core.COMMON + mutant + funcs + main)
-        print('recovery unbounded retry/blocking KMS acquire: negative controls rejected')
+        print('recovery blocking KMS acquire: negative control rejected')
         # Preserve the ordinary upstream commit and error-unwind vectors from
         # the former combined fixture; only the removed timeout API is obsolete.
         shim = r"""
