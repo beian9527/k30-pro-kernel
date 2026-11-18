@@ -116,6 +116,84 @@ def run_c(source, *, pthread=False):
         run_command([str(exe)], check=True, timeout=15)
 
 
+def check_apr_rx_lifetime():
+    path = "drivers/soc/qcom/apr.c"
+    run_c(COMMON + r'''
+#include <stdlib.h>
+struct device { void *data; };
+struct rpmsg_device { struct device dev; };
+struct list_head { unsigned int count; };
+struct work_struct { unsigned int pending; };
+struct workqueue_struct { bool destroyed; };
+struct packet_router {
+    struct device *dev;
+    struct list_head rx_list;
+    struct work_struct rx_work;
+    struct workqueue_struct *rxwq;
+    int rx_lock;
+    int svcs_idr;
+    void *pdr;
+    bool rx_enabled;
+};
+struct apr_rx_buf {
+    struct list_head node;
+    int len;
+    unsigned char buf[];
+};
+static int apr_rx_lock, lock_depth;
+static struct rpmsg_device rpdev;
+static char header[20];
+#define APR_HDR_SIZE sizeof(header)
+#define GFP_ATOMIC 0
+#define kzalloc_flex(x, member, n, flags) calloc(1, sizeof(x) + (n))
+#define kfree free
+#define spin_lock_irqsave(lock, flags) do { (flags) = 0; assert(!lock_depth++); } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(flags); assert(--lock_depth == 0); } while (0)
+static void *dev_get_drvdata(struct device *dev) { return dev->data; }
+static void dev_set_drvdata(struct device *dev, void *data) { dev->data = data; }
+static void list_add_tail(struct list_head *node, struct list_head *list) {
+    assert(lock_depth);
+    list->count++;
+    free(node);
+}
+static void queue_work(struct workqueue_struct *wq, struct work_struct *work) {
+    assert(lock_depth && !wq->destroyed);
+    work->pending++;
+}
+static void flush_work(struct work_struct *work) { work->pending = 0; }
+static void idr_destroy(int *idr) {}
+static void destroy_workqueue(struct workqueue_struct *wq) {
+    assert(!wq->destroyed);
+    wq->destroyed = true;
+}
+''' + function(path, "apr_callback") + r'''
+static void pdr_handle_release(void *pdr) {
+    assert(apr_callback(&rpdev, header, sizeof(header), NULL, 0) == -ENODEV);
+}
+static int apr_remove_device(struct device *dev, void *path) { return 0; }
+static void device_for_each_child(struct device *dev, void *path,
+                                  int (*remove)(struct device *, void *)) {
+    struct packet_router *apr = dev_get_drvdata(dev);
+    assert(apr->rx_work.pending == 0);
+    assert(apr_callback(&rpdev, header, sizeof(header), NULL, 0) == -ENODEV);
+}
+''' + function(path, "apr_remove") + r'''
+int main(void) {
+    struct workqueue_struct wq = {};
+    struct packet_router apr = { .dev = &rpdev.dev, .rxwq = &wq, .rx_enabled = true };
+
+    assert(apr_callback(&rpdev, header, sizeof(header), NULL, 0) == -ENODEV);
+    dev_set_drvdata(&rpdev.dev, &apr);
+    assert(apr_callback(&rpdev, header, sizeof(header), NULL, 0) == 0);
+    assert(apr.rx_work.pending == 1);
+    apr_remove(&rpdev);
+    assert(wq.destroyed && !dev_get_drvdata(&rpdev.dev));
+    assert(apr_callback(&rpdev, header, sizeof(header), NULL, 0) == -ENODEV);
+    assert(!apr.rx_work.pending && apr.rx_list.count == 1);
+}
+''')
+
+
 COMMON = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -326,6 +404,9 @@ static const struct h4_recv_pkt qca_recv_pkts[] = { { 4, 2, 1, 1, 255, event } }
 
 
 class RestFixes(unittest.TestCase):
+    def test_apr_rx_lifetime(self):
+        check_apr_rx_lifetime()
+
 
     def test_runner_preserves_input_and_failure_output(self):
         command = [sys.executable, "-c", "import sys; "

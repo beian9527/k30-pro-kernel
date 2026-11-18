@@ -28,7 +28,6 @@ struct packet_router {
 	struct rpmsg_endpoint *ch;
 	struct device *dev;
 	spinlock_t svcs_lock;
-	spinlock_t rx_lock;
 	struct idr svcs_idr;
 	int dest_domain_id;
 	int type;
@@ -36,7 +35,11 @@ struct packet_router {
 	struct workqueue_struct *rxwq;
 	struct work_struct rx_work;
 	struct list_head rx_list;
+	bool rx_enabled;
 };
+
+/* Protect RX publication and enqueue against RPMsg probe and removal. */
+static DEFINE_SPINLOCK(apr_rx_lock);
 
 struct apr_rx_buf {
 	struct list_head node;
@@ -161,12 +164,12 @@ static void apr_dev_release(struct device *dev)
 static int apr_callback(struct rpmsg_device *rpdev, void *buf,
 				  int len, void *priv, u32 addr)
 {
-	struct packet_router *apr = dev_get_drvdata(&rpdev->dev);
+	struct packet_router *apr;
 	struct apr_rx_buf *abuf;
 	unsigned long flags;
 
 	if (len < (int)APR_HDR_SIZE) {
-		dev_err(apr->dev, "APR: Improper apr pkt received:%p %d\n",
+		dev_err(&rpdev->dev, "APR: Improper apr pkt received:%p %d\n",
 			buf, len);
 		return -EINVAL;
 	}
@@ -178,11 +181,16 @@ static int apr_callback(struct rpmsg_device *rpdev, void *buf,
 	abuf->len = len;
 	memcpy(abuf->buf, buf, len);
 
-	spin_lock_irqsave(&apr->rx_lock, flags);
+	spin_lock_irqsave(&apr_rx_lock, flags);
+	apr = dev_get_drvdata(&rpdev->dev);
+	if (!apr || !apr->rx_enabled) {
+		spin_unlock_irqrestore(&apr_rx_lock, flags);
+		kfree(abuf);
+		return -ENODEV;
+	}
 	list_add_tail(&abuf->node, &apr->rx_list);
-	spin_unlock_irqrestore(&apr->rx_lock, flags);
-
 	queue_work(apr->rxwq, &apr->rx_work);
+	spin_unlock_irqrestore(&apr_rx_lock, flags);
 
 	return 0;
 }
@@ -322,24 +330,24 @@ static void apr_rxwq(struct work_struct *work)
 	struct packet_router *apr = container_of(work, struct packet_router, rx_work);
 	struct apr_rx_buf *abuf, *b;
 	unsigned long flags;
+	LIST_HEAD(rx_list);
 
-	if (!list_empty(&apr->rx_list)) {
-		list_for_each_entry_safe(abuf, b, &apr->rx_list, node) {
-			switch (apr->type) {
-			case PR_TYPE_APR:
-				apr_do_rx_callback(apr, abuf);
-				break;
-			case PR_TYPE_GPR:
-				gpr_do_rx_callback(apr, abuf);
-				break;
-			default:
-				break;
-			}
-			spin_lock_irqsave(&apr->rx_lock, flags);
-			list_del(&abuf->node);
-			spin_unlock_irqrestore(&apr->rx_lock, flags);
-			kfree(abuf);
+	spin_lock_irqsave(&apr_rx_lock, flags);
+	list_splice_init(&apr->rx_list, &rx_list);
+	spin_unlock_irqrestore(&apr_rx_lock, flags);
+
+	list_for_each_entry_safe(abuf, b, &rx_list, node) {
+		switch (apr->type) {
+		case PR_TYPE_APR:
+			apr_do_rx_callback(apr, abuf);
+			break;
+		case PR_TYPE_GPR:
+			gpr_do_rx_callback(apr, abuf);
+			break;
+		default:
+			break;
 		}
+		kfree(abuf);
 	}
 }
 
@@ -601,10 +609,32 @@ static void apr_pd_status(int state, char *svc_path, void *priv)
 	}
 }
 
+static void apr_remove(struct rpmsg_device *rpdev)
+{
+	struct device *dev = &rpdev->dev;
+	struct packet_router *apr = dev_get_drvdata(dev);
+	unsigned long flags;
+
+	spin_lock_irqsave(&apr_rx_lock, flags);
+	apr->rx_enabled = false;
+	spin_unlock_irqrestore(&apr_rx_lock, flags);
+
+	pdr_handle_release(apr->pdr);
+	flush_work(&apr->rx_work);
+	device_for_each_child(dev, NULL, apr_remove_device);
+
+	spin_lock_irqsave(&apr_rx_lock, flags);
+	dev_set_drvdata(dev, NULL);
+	spin_unlock_irqrestore(&apr_rx_lock, flags);
+	destroy_workqueue(apr->rxwq);
+	idr_destroy(&apr->svcs_idr);
+}
+
 static int apr_probe(struct rpmsg_device *rpdev)
 {
 	struct device *dev = &rpdev->dev;
 	struct packet_router *apr;
+	unsigned long flags;
 	int ret;
 
 	apr = devm_kzalloc(dev, sizeof(*apr), GFP_KERNEL);
@@ -627,7 +657,6 @@ static int apr_probe(struct rpmsg_device *rpdev)
 		return ret;
 	}
 
-	dev_set_drvdata(dev, apr);
 	apr->ch = rpdev->ept;
 	apr->dev = dev;
 	apr->rxwq = create_singlethread_workqueue("qcom_apr_rx");
@@ -645,32 +674,27 @@ static int apr_probe(struct rpmsg_device *rpdev)
 	}
 
 	INIT_LIST_HEAD(&apr->rx_list);
-	spin_lock_init(&apr->rx_lock);
 	spin_lock_init(&apr->svcs_lock);
 	idr_init(&apr->svcs_idr);
 
+	spin_lock_irqsave(&apr_rx_lock, flags);
+	apr->rx_enabled = true;
+	dev_set_drvdata(dev, apr);
+	spin_unlock_irqrestore(&apr_rx_lock, flags);
+
 	ret = of_apr_add_pd_lookups(dev);
-	if (ret)
-		goto handle_release;
+	if (ret) {
+		apr_remove(rpdev);
+		return ret;
+	}
 
 	of_register_apr_devices(dev, NULL);
 
 	return 0;
 
-handle_release:
-	pdr_handle_release(apr->pdr);
 destroy_wq:
 	destroy_workqueue(apr->rxwq);
 	return ret;
-}
-
-static void apr_remove(struct rpmsg_device *rpdev)
-{
-	struct packet_router *apr = dev_get_drvdata(&rpdev->dev);
-
-	pdr_handle_release(apr->pdr);
-	device_for_each_child(&rpdev->dev, NULL, apr_remove_device);
-	destroy_workqueue(apr->rxwq);
 }
 
 /*
