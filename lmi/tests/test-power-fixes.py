@@ -173,6 +173,10 @@ enum {
 };
 union power_supply_propval { int intval; const char *strval; };
 struct power_supply { void *drv_data; };
+enum typec_cc_status { TYPEC_CC_OPEN, TYPEC_CC_RP_DEF, TYPEC_CC_RP_1_5, TYPEC_CC_RP_3_0 };
+struct tcpc_dev { int (*get_current_limit)(struct tcpc_dev *); };
+struct tcpm_port { struct tcpc_dev *tcpc; enum typec_cc_status cc1, cc2; bool polarity; };
+struct pmic_typec { struct tcpc_dev tcpc; };
 static int source_online, source_ua, source_type, source_error, notifications;
 static int power_supply_get_property_from_supplier(struct power_supply *psy,
                   enum power_supply_property prop, union power_supply_propval *val)
@@ -444,6 +448,33 @@ static void recovery_cases(void)
     smb_disable_status_change_work(&chip); queued = 0;
     source_error = -EIO; work(); smb_external_power_changed(&psy);
     assert(queued == 0 && chip.status_change_work.disabled);
+}
+static void default_rp_cases(void)
+{
+    const struct { unsigned int apsd; int ua; } bc12[] = {
+        { 0, 500000 }, { CDP_CHARGER_BIT, 1500000 }, { DCP_CHARGER_BIT, 1500000 },
+    };
+    struct pmic_typec pmic = {0};
+    struct tcpm_port port = { .tcpc = &pmic.tcpc, .cc1 = TYPEC_CC_RP_DEF };
+
+    qcom_register_current_limit(&pmic);
+    for (size_t i = 0; i < ARRAY_SIZE(bc12); i++) {
+        reset(&pm8150b_variant); dev.supplier = true;
+        source_ua = tcpm_get_current_limit(&port) * 1000;
+        map.regs[APSD_RESULT_STATUS] = bc12[i].apsd;
+        work();
+        assert(limit() == bc12[i].ua);
+    }
+    source_type = POWER_SUPPLY_USB_TYPE_PD;
+    source_ua = 500000; work(); assert(limit() == 500000);
+    source_ua = 0; work(); assert(limit() == 0);
+    source_type = POWER_SUPPLY_USB_TYPE_C;
+    port.cc1 = TYPEC_CC_OPEN;
+    source_ua = tcpm_get_current_limit(&port) * 1000;
+    work(); assert(limit() == 0);
+    port.cc1 = TYPEC_CC_RP_DEF;
+    source_ua = tcpm_get_current_limit(&port) * 1000;
+    source_online = 0; work(); assert(limit() == 0);
 }
 static void usb_input_lifetime_cases(void)
 {
@@ -773,6 +804,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "budget")) budget_cases();
     else if (!strcmp(argv[1], "apsd")) apsd_cases();
     else if (!strcmp(argv[1], "recovery")) recovery_cases();
+    else if (!strcmp(argv[1], "default-rp")) default_rp_cases();
     else if (!strcmp(argv[1], "usb-input-lifetime")) usb_input_lifetime_cases();
     else if (!strcmp(argv[1], "aicl-errors")) aicl_error_cases();
     else if (!strcmp(argv[1], "health")) health_cases();
@@ -849,6 +881,17 @@ class PowerFixes(unittest.TestCase):
                       probe[enable_start:enable_end] + '\nreturn 0;\n}')
         pieces.append(function((ROOT / "drivers/power/supply/qcom_fg.c").read_text(),
                                "qcom_fg_get_property"))
+        tcpm = ROOT / 'drivers/usb/typec/tcpm'
+        pieces.append(function((tcpm / 'tcpm.c').read_text(), 'tcpm_get_current_limit'))
+        port = (tcpm / 'qcom/qcom_pmic_typec_port.c').read_text()
+        port_probe = importlib.import_module('test-rest-fixes').function(
+            'drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c',
+            'qcom_pmic_typec_port_probe', static=False)
+        wiring = re.search(r'\btcpm->tcpc\.get_current_limit\s*=\s*(\w+);', port_probe)
+        if wiring:
+            pieces.append(function(port, wiring[1]))
+        pieces.append('static void qcom_register_current_limit(struct pmic_typec *tcpm)\n'
+                      '{\n' + (wiring[0] if wiring else '') + '\n}')
         for name in ("pm8xxx_rtc_write_offset", "pm8xxx_rtc_update_offset"):
             pieces.append(function((ROOT / "drivers/rtc/rtc-pm8xxx.c").read_text(), name))
         pieces.append(CASES)
@@ -876,6 +919,9 @@ class PowerFixes(unittest.TestCase):
 
     def test_tcpm_budget_reductions_standby_detach_and_user_cap(self):
         self.run_case("budget")
+
+    def test_qcom_default_rp_uses_bc12_without_overriding_pd_or_detach(self):
+        self.run_case("default-rp")
 
     def test_bounded_apsd_retries_and_write_failure(self):
         self.run_case("apsd")

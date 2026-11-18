@@ -358,6 +358,12 @@ done:
 	return ret;
 }
 
+static int qcom_pmic_typec_port_get_current_limit(struct tcpc_dev *tcpc)
+{
+	/* The companion charger handles BC1.2 beyond USB 2.0 default current. */
+	return 500;
+}
+
 static int qcom_pmic_typec_port_get_cc(struct tcpc_dev *tcpc,
 				       enum typec_cc_status *cc1,
 				       enum typec_cc_status *cc2)
@@ -772,6 +778,7 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
 
 	tcpm->tcpc.get_vbus = qcom_pmic_typec_port_get_vbus;
 	tcpm->tcpc.set_vbus = qcom_pmic_typec_port_set_vbus;
+	tcpm->tcpc.get_current_limit = qcom_pmic_typec_port_get_current_limit;
 	tcpm->tcpc.set_cc = qcom_pmic_typec_port_set_cc;
 	tcpm->tcpc.get_cc = qcom_pmic_typec_port_get_cc;
 	tcpm->tcpc.set_polarity = qcom_pmic_typec_port_set_polarity;
