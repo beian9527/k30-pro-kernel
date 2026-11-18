@@ -690,6 +690,7 @@ struct q6afe_port {
 	u32 recovery_token;
 	u32 recovery_opcode;
 	u32 recovery_status;
+	unsigned int retry_ms;
 	bool recovery_pending;
 	bool recovery_ready;
 	bool recovery_busy;
@@ -1044,6 +1045,32 @@ static struct q6afe_port *q6afe_find_port(struct q6afe *afe, int token)
 	return ret;
 }
 
+static bool q6afe_retryable_rejection(u32 status)
+{
+	return status == ADSP_EBUSY || status == ADSP_ENOTREADY;
+}
+
+static void q6afe_schedule_vote_retry(struct q6afe *afe,
+				      struct q6afe_late_vote *vote)
+{
+	vote->attempted = false;
+	vote->token = 0;
+	vote->retry_ms = vote->retry_ms ? min(vote->retry_ms * 2, 1000U) : 100;
+	list_move_tail(&vote->node, &afe->late_votes);
+	mod_delayed_work(system_wq, &afe->vote_work, msecs_to_jiffies(vote->retry_ms));
+}
+
+static bool q6afe_port_needs_stop(struct q6afe_port *port)
+{
+	if (!port->recovery_ready)
+		return false;
+
+	if (port->recovery_opcode == AFE_PORT_CMD_DEVICE_START)
+		return !port->recovery_status;
+
+	return q6afe_retryable_rejection(port->recovery_status);
+}
+
 /* Called with response_lock held; never wait for APR from the RX callback. */
 static void q6afe_late_vote_response(struct q6afe *afe, const struct apr_hdr *hdr,
 				     u32 opcode, u32 status, u32 client_handle)
@@ -1055,9 +1082,13 @@ static void q6afe_late_vote_response(struct q6afe *afe, const struct apr_hdr *hd
 			continue;
 		if (vote->client_handle) {
 			if (hdr->opcode == APR_BASIC_RSP_RESULT &&
-			    opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST && !status) {
-				vote->released = true;
-				mod_delayed_work(system_wq, &afe->vote_work, 0);
+			    opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST) {
+				if (!status) {
+					vote->released = true;
+					mod_delayed_work(system_wq, &afe->vote_work, 0);
+				} else if (q6afe_retryable_rejection(status)) {
+					q6afe_schedule_vote_retry(afe, vote);
+				}
 			}
 			break;
 		}
@@ -1107,11 +1138,13 @@ static void q6afe_complete_response(struct q6afe *afe, const struct apr_hdr *hdr
 	spin_lock_irqsave(&afe->response_lock, flags);
 	if (afe->stopping)
 		goto out;
-	if (!afe->waiting || afe->completed || hdr->token != afe->token) {
+	if (!afe->waiting || hdr->token != afe->token) {
 		q6afe_late_vote_response(afe, hdr, opcode, status, client_handle);
 		q6afe_late_port_response(afe, hdr, opcode, status);
 		goto out;
 	}
+	if (afe->completed)
+		goto out;
 
 	if (hdr->opcode == APR_BASIC_RSP_RESULT) {
 		if (opcode != afe->command_opcode)
@@ -1240,8 +1273,7 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	}
 	if (port && port->recovery_pending) {
 		if (pkt->hdr.opcode != AFE_PORT_CMD_DEVICE_STOP ||
-		    !port->recovery_ready || port->recovery_status ||
-		    port->recovery_opcode != AFE_PORT_CMD_DEVICE_START) {
+		    !q6afe_port_needs_stop(port)) {
 			ret = -EAGAIN;
 			spin_unlock_irqrestore(&afe->response_lock, flags);
 			goto unlock;
@@ -1273,11 +1305,6 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 			    entry->client_handle == cfg->client_handle && entry->busy)
 				entry->token = afe->token;
 	}
-	if (recovering) {
-		port->recovery_token = afe->token;
-		port->recovery_opcode = AFE_PORT_CMD_DEVICE_STOP;
-		port->recovery_ready = false;
-	}
 	afe->command_opcode = pkt->hdr.opcode;
 	afe->response_opcode = rsp_opcode;
 	afe->active_port = port;
@@ -1288,6 +1315,11 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	result->status = 0;
 	/* apr_send_pkt() uses rpmsg_trysend() and must not sleep. */
 	ret = apr_send_pkt(afe->apr, pkt);
+	if (ret >= 0 && recovering) {
+		port->recovery_token = afe->token;
+		port->recovery_opcode = AFE_PORT_CMD_DEVICE_STOP;
+		port->recovery_ready = false;
+	}
 	spin_unlock_irqrestore(&afe->response_lock, flags);
 	if (ret < 0) {
 		dev_err(afe->dev, "packet not transmitted (%d)\n", ret);
@@ -1325,6 +1357,9 @@ out:
 		if (result->status) {
 			status = result->status;
 			ret = -EINVAL;
+			if (pkt->hdr.opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST &&
+			    q6afe_retryable_rejection(status))
+				ret = -EAGAIN;
 		} else if (client_handle && !afe->vote_handle) {
 			/* A malformed success does not establish releasable ownership. */
 			list_add_tail(&vote->node, &afe->late_votes);
@@ -1348,13 +1383,8 @@ out:
 			port->recovery_ready = false;
 			port->recovery_token = afe->token;
 			port->recovery_opcode = pkt->hdr.opcode;
-		} else if (recovering) {
-			if (!submitted) {
-				port->recovery_opcode = AFE_PORT_CMD_DEVICE_START;
-				port->recovery_status = 0;
-			} else {
-				port->recovery_status = result->status;
-			}
+		} else if (recovering && submitted) {
+			port->recovery_status = result->status;
 			port->recovery_ready = true;
 		}
 	}
@@ -1637,12 +1667,11 @@ static void q6afe_reclaim_ports(struct work_struct *work)
 				if (!port->recovery_pending || !port->recovery_ready ||
 				    port->recovery_busy)
 					continue;
-				if (port->recovery_opcode == AFE_PORT_CMD_DEVICE_STOP &&
+				stop = q6afe_port_needs_stop(port);
+				if (!stop && port->recovery_opcode == AFE_PORT_CMD_DEVICE_STOP &&
 				    port->recovery_status)
 					continue;
 				port->recovery_busy = true;
-				stop = port->recovery_opcode == AFE_PORT_CMD_DEVICE_START &&
-				       !port->recovery_status;
 				pending = port;
 				break;
 			}
@@ -1662,13 +1691,19 @@ static void q6afe_reclaim_ports(struct work_struct *work)
 			  !pending->recovery_status) ||
 			 (pending->recovery_opcode == AFE_PORT_CMD_DEVICE_START &&
 			  pending->recovery_status));
-		retry = !release && pending->recovery_ready &&
-			pending->recovery_opcode == AFE_PORT_CMD_DEVICE_START;
-		if (release)
+		retry = !afe->stopping && q6afe_port_needs_stop(pending);
+		if (release) {
 			pending->recovery_pending = false;
-		else if (retry)
+			pending->retry_ms = 0;
+		} else if (retry) {
+			pending->retry_ms = pending->retry_ms ?
+				min(pending->retry_ms * 2, 1000U) : 100;
+			spin_lock(&afe->port_list_lock);
+			list_move_tail(&pending->node, &afe->port_list);
+			spin_unlock(&afe->port_list_lock);
 			mod_delayed_work(system_wq, &afe->port_work,
-					 msecs_to_jiffies(100));
+					 msecs_to_jiffies(pending->retry_ms));
+		}
 		spin_unlock_irqrestore(&afe->response_lock, flags);
 		if (release)
 			q6afe_port_put(pending);
@@ -2275,9 +2310,8 @@ int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 	if (!ret || pending->released) {
 		list_del(&pending->node);
 		kfree(pending);
-	} else if (!sent && !afe->stopping) {
-		pending->attempted = false;
-		mod_delayed_work(system_wq, &afe->vote_work, msecs_to_jiffies(100));
+	} else if ((!sent || ret == -EAGAIN) && pending->attempted && !afe->stopping) {
+		q6afe_schedule_vote_retry(afe, pending);
 	}
 	spin_unlock_irqrestore(&afe->response_lock, flags);
 
@@ -2327,24 +2361,20 @@ static void q6afe_reclaim_votes(struct work_struct *work)
 			kfree(pending);
 			continue;
 		}
-		if (ret && !sent && ret != -ENODEV) {
-			pending->attempted = false;
-			pending->retry_ms = pending->retry_ms ?
-				min(pending->retry_ms * 2, 1000U) : 100;
+		if ((!sent || ret == -EAGAIN) && ret != -ENODEV) {
 			if (!afe->stopping)
-				mod_delayed_work(system_wq, &afe->vote_work,
-					msecs_to_jiffies(pending->retry_ms));
+				q6afe_schedule_vote_retry(afe, pending);
+			spin_unlock_irqrestore(&afe->response_lock, flags);
+			return;
+		}
+		if (!pending->attempted) {
 			spin_unlock_irqrestore(&afe->response_lock, flags);
 			return;
 		}
 		spin_unlock_irqrestore(&afe->response_lock, flags);
-		if (ret) {
-			/* A submitted request must not be blindly repeated. */
-			dev_err(afe->dev, "late vote reclaim failed: %d; DSP restart required\n",
-				ret);
-			continue;
-		}
-
+		/* A submitted request must not be blindly repeated. */
+		dev_err(afe->dev, "late vote reclaim failed: %d; awaiting DSP reply or restart\n",
+			ret);
 	}
 }
 
