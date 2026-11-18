@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Run CCF rate-change paths with host-side clock provider fault injection."""
 import importlib
 import unittest
