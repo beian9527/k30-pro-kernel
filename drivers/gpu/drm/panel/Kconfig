@@ -909,6 +909,7 @@ config DRM_PANEL_SAMSUNG_AMS667UU01
 	depends on DRM_BRIDGE
 	depends on OF
 	depends on GPIOLIB
+	depends on REGULATOR
 	depends on DRM_MIPI_DSI
 	depends on BACKLIGHT_CLASS_DEVICE
 	select DRM_KMS_HELPER

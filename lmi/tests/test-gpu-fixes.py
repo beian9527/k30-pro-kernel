@@ -2,6 +2,7 @@
 """Fault-inject real panel/KMS/regulator functions; no hardware claims."""
 from pathlib import Path
 import importlib.util
+import os
 import re
 import subprocess
 import importlib
@@ -102,6 +103,35 @@ static int _regulator_disable(struct regulator *r);
 
 
 class GpuFixes(unittest.TestCase):
+    def test_panel_requires_regulator(self):
+        panel = "DRM_PANEL_SAMSUNG_AMS667UU01"
+        with tempfile.TemporaryDirectory(prefix="lmi-panel-config-") as tmp:
+            out = Path(tmp)
+            kconfig = out / "Kconfig"
+            inputs = ("DRM", "OF", "GPIOLIB", "DRM_BRIDGE", "DRM_MIPI_DSI",
+                      "BACKLIGHT_CLASS_DEVICE", "REGULATOR")
+            kconfig.write_text(
+                "".join(f'config {name}\n\tbool "{name}"\n' for name in inputs)
+                + 'config DRM_KMS_HELPER\n\tbool\n'
+                + 'config TEST_PANEL_FRAMEWORK\n\tdef_bool DRM\n\tselect DRM_PANEL\n'
+                + 'source "drivers/gpu/drm/panel/Kconfig"\n'
+            )
+            for enabled in (True, False):
+                config = out / ".config"
+                config.write_text(
+                    "".join(f"CONFIG_{name}=y\n" for name in inputs[:-1])
+                    + ("CONFIG_REGULATOR=y\n" if enabled else
+                       "# CONFIG_REGULATOR is not set\n")
+                    + f"CONFIG_{panel}=y\n"
+                )
+                run_command(
+                    ["make", "-s", f"O={out}", f"KBUILD_KCONFIG={kconfig}",
+                     "olddefconfig"], cwd=ROOT, check=True, timeout=60,
+                    env={**os.environ, "KCONFIG_CONFIG": str(config)},
+                )
+                self.assertEqual(f"CONFIG_{panel}=y" in config.read_text().splitlines(),
+                                 enabled, f"REGULATOR={int(enabled)}")
+
     def test_master_teardown(self):
         # Pause the real recovery at its trylock; real detach must drain it
         # before revoking the borrowed connector. No in-worker commit exists.
