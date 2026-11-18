@@ -44,6 +44,7 @@
 #define USB_PDPHY_RX_SIZE_REG		0x48
 
 #define USB_PDPHY_RX_ACKNOWLEDGE_REG	0x4B
+#define PDPHY_RX_ACK_MAX_ATTEMPTS	3
 
 #define USB_PDPHY_TX_BUFFER_HDR_REG	0x60
 #define USB_PDPHY_TX_BUFFER_DATA_REG	0x62
@@ -308,7 +309,7 @@ static void qcom_pmic_typec_pdphy_pd_receive(struct pmic_typec_pdphy *pmic_typec
 	struct pd_message msg = {};
 	unsigned int size, rx_status;
 	unsigned long flags;
-	int ret, ack_ret;
+	int ret, ack_ret, attempt;
 
 	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
 
@@ -357,15 +358,20 @@ static void qcom_pmic_typec_pdphy_pd_receive(struct pmic_typec_pdphy *pmic_typec
 
 acknowledge:
 	/* Return the buffer even when a frame is dropped or a read failed. */
-	ack_ret = regmap_write(pmic_typec_pdphy->regmap,
-			       pmic_typec_pdphy->base + USB_PDPHY_RX_ACKNOWLEDGE_REG, 0);
-	if (ack_ret)
-		dev_err_ratelimited(dev, "pd_receive: RX acknowledge failed: %d\n",
-				    ack_ret);
-	if (!ret)
-		ret = ack_ret;
+	for (attempt = 0; attempt < PDPHY_RX_ACK_MAX_ATTEMPTS; attempt++) {
+		ack_ret = regmap_write(pmic_typec_pdphy->regmap,
+				       pmic_typec_pdphy->base + USB_PDPHY_RX_ACKNOWLEDGE_REG, 0);
+		if (!ack_ret)
+			break;
+	}
 
 	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
+
+	if (ack_ret) {
+		dev_err_ratelimited(dev, "pd_receive: RX acknowledge failed: %d\n", ack_ret);
+		tcpm_port_error_recovery(pmic_typec_pdphy->tcpm_port);
+		return;
+	}
 
 	if (!ret) {
 		dev_vdbg(dev, "pd_receive: handing %d bytes to tcpm\n", size);

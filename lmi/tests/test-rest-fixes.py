@@ -218,9 +218,19 @@ PD = r'''
 #define USB_PDPHY_RX_SIZE_REG 0x48
 #define USB_PDPHY_RX_STATUS_REG 0x4a
 #define USB_PDPHY_RX_ACKNOWLEDGE_REG 0x4b
+#define PDPHY_RX_ACK_MAX_ATTEMPTS 3
 #define USB_PDPHY_RX_BUFFER_REG 0x80
 #define RX_FRAME_TYPE 7
-#define TCPC_TX_SOP 0
+enum tcpm_transmit_type { TCPC_TX_SOP };
+#define USB_PDPHY_TX_CONTROL_REG 0x44
+#define USB_PDPHY_TX_SIZE_REG 0x42
+#define USB_PDPHY_TX_BUFFER_HDR_REG 0x60
+#define USB_PDPHY_TX_BUFFER_DATA_REG 0x62
+#define TX_CONTROL_FRAME_TYPE(n) ((n) << 2)
+#define TX_CONTROL_RETRY_COUNT(n) ((n) << 5)
+#define TX_CONTROL_SEND_MSG 1
+#define PD_REV30 2
+#define pd_header_rev(h) (((h) >> 6) & 3)
 struct device {};
 struct pd_message { uint16_t header; uint32_t payload[7]; } __attribute__((packed));
 struct pmic_typec_pdphy {
@@ -231,17 +241,30 @@ struct pmic_typec { struct pmic_typec_pdphy *pmic_typec_pdphy; };
 struct tcpc_dev { struct pmic_typec *tcpm; };
 #define tcpc_to_tcpm(p) ((p)->tcpm)
 #define pd_header_cnt_le(h) (((h) >> 12) & 7)
-static unsigned ack, reads, writes, delivered, fail_read;
+static unsigned ack, reads, writes, delivered, fail_read, ack_failures, recoveries;
+static unsigned rx_size=1, tx_control;
 static bool fail_write;
 static int regmap_write(void *map, unsigned reg, unsigned value) {
-    assert(reg == USB_PDPHY_RX_ACKNOWLEDGE_REG); writes++;
+    if (reg != USB_PDPHY_RX_ACKNOWLEDGE_REG) {
+        assert(reg == USB_PDPHY_TX_CONTROL_REG || reg == USB_PDPHY_TX_SIZE_REG);
+        if (reg == USB_PDPHY_TX_CONTROL_REG) tx_control = value;
+        return 0;
+    }
+    writes++;
     if (fail_write) return -EIO;
+    if (ack_failures) { ack_failures--; return -EIO; }
     ack = value; return 0;
 }
 static int regmap_read(void *map, unsigned reg, unsigned *value) {
     reads++;
     if (reg == fail_read) return -EIO;
-    *value = reg == USB_PDPHY_RX_SIZE_REG ? 1 : 0; return 0;
+    switch (reg) {
+    case USB_PDPHY_RX_SIZE_REG: *value = rx_size; break;
+    case USB_PDPHY_RX_ACKNOWLEDGE_REG: *value = ack; break;
+    case USB_PDPHY_TX_CONTROL_REG: *value = tx_control; break;
+    default: *value = 0; break;
+    }
+    return 0;
 }
 static int regmap_bulk_read(void *map, unsigned reg, u8 *data, unsigned size) {
     reads++;
@@ -249,6 +272,14 @@ static int regmap_bulk_read(void *map, unsigned reg, u8 *data, unsigned size) {
     memset(data, 0, size); return 0;
 }
 static void tcpm_pd_receive(void *port, struct pd_message *msg, int type) { delivered++; }
+static void tcpm_port_error_recovery(void *port) {
+    assert(port && !((struct pmic_typec_pdphy *)port)->lock);
+    recoveries++;
+}
+static int regmap_bulk_write(void *map, unsigned reg, const void *data, unsigned size) {
+    assert(reg == USB_PDPHY_TX_BUFFER_HDR_REG && size == sizeof(uint16_t));
+    return 0;
+}
 '''
 
 
@@ -1312,6 +1343,42 @@ int main(void) {
     assert(qcom_pmic_typec_pdphy_set_pd_rx(&tcpc, true) == -EIO);
     assert(!phy.pd_rx_enabled && ack == 1);
     puts("PD: 3 read faults x both RX/disable orders, valid RX and failed toggles PASS");
+}
+''')
+
+    def test_pd_rx_acknowledgement_fault_recovers_the_phy(self):
+        path = "drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c"
+        functions = '\n'.join(function(path, name) for name in (
+            'qcom_pmic_typec_pdphy_clear_tx_control_reg',
+            'qcom_pmic_typec_pdphy_pd_transmit_payload',
+            'qcom_pmic_typec_pdphy_pd_receive', 'qcom_pmic_typec_pdphy_set_pd_rx'))
+        run_c(COMMON + PD + functions + r'''
+int main(void) {
+    struct pmic_typec_pdphy phy = { .pd_rx_enabled = true };
+    struct pmic_typec tcpm = { &phy };
+    struct tcpc_dev tcpc = { &tcpm };
+    struct pd_message msg = {};
+    phy.tcpm_port = &phy;
+    for (int valid = 0; valid <= 1; valid++) {
+        unsigned old_writes = writes;
+        ack = 1; ack_failures = 1; rx_size = valid ? 1 : 0;
+        qcom_pmic_typec_pdphy_pd_receive(&phy);
+        assert(ack == 0 && writes == old_writes + 2 && delivered == valid && !recoveries);
+        assert(!qcom_pmic_typec_pdphy_pd_transmit_payload(&phy, TCPC_TX_SOP, &msg, 0));
+        assert(tx_control & TX_CONTROL_SEND_MSG);
+    }
+    ack = 1; fail_write = true;
+    unsigned old_writes = writes;
+    qcom_pmic_typec_pdphy_pd_receive(&phy);
+    assert(writes == old_writes + 3 && recoveries == 1 && delivered == 1);
+    assert(qcom_pmic_typec_pdphy_pd_transmit_payload(&phy, TCPC_TX_SOP, &msg, 0) == -EBUSY);
+    fail_write = false;
+    assert(!qcom_pmic_typec_pdphy_set_pd_rx(&tcpc, false));
+    old_writes = writes;
+    qcom_pmic_typec_pdphy_pd_receive(&phy);
+    assert(writes == old_writes && recoveries == 1 && delivered == 1);
+    assert(!qcom_pmic_typec_pdphy_set_pd_rx(&tcpc, true));
+    assert(!qcom_pmic_typec_pdphy_pd_transmit_payload(&phy, TCPC_TX_SOP, &msg, 0));
 }
 ''')
 
