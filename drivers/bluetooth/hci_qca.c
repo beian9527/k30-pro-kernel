@@ -82,6 +82,7 @@ enum qca_flags {
 	QCA_BT_OFF,
 	QCA_POWER_OFF_FAILED,
 	QCA_ROM_FW,
+	QCA_FW_INCOMPLETE,
 	QCA_DEBUGFS_CREATED,
 };
 
@@ -2020,6 +2021,7 @@ static int qca_setup(struct hci_uart *hu)
 	const char *rampatch_name = qca_get_rampatch_name(hu);
 	int ret;
 	int power_err;
+	bool rom_fallback;
 	struct qca_btsoc_version ver;
 	struct qca_serdev *qcadev = NULL;
 	const char *soc_name;
@@ -2149,8 +2151,9 @@ retry:
 
 	/* Setup patch / NVM configurations */
 	ret = qca_uart_setup(hdev, qca_baudrate, soc_type, ver,
-			firmware_name, rampatch_name);
+			    firmware_name, rampatch_name, &rom_fallback);
 	if (!ret) {
+		clear_bit(QCA_FW_INCOMPLETE, &qca->flags);
 		clear_bit(QCA_IBS_DISABLED, &qca->flags);
 		qca_debugfs_init(hdev);
 		hu->hdev->hw_error = qca_hw_error;
@@ -2159,17 +2162,11 @@ retry:
 			if (device_can_wakeup(hu->serdev->ctrl->dev.parent))
 				hu->hdev->wakeup = qca_wakeup;
 		}
-	} else if (ret == -ENOENT) {
-		/* No patch/nvm-config found, run with original fw/config */
+	} else if (rom_fallback && !test_bit(QCA_FW_INCOMPLETE, &qca->flags)) {
 		set_bit(QCA_ROM_FW, &qca->flags);
 		ret = 0;
-	} else if (ret == -EAGAIN) {
-		/*
-		 * Userspace firmware loader will return -EAGAIN in case no
-		 * patch/nvm-config is found, so run with original fw/config.
-		 */
-		set_bit(QCA_ROM_FW, &qca->flags);
-		ret = 0;
+	} else {
+		set_bit(QCA_FW_INCOMPLETE, &qca->flags);
 	}
 
 out:
@@ -2177,6 +2174,9 @@ out:
 		power_err = qca_power_off(hu);
 		if (power_err)
 			return power_err;
+
+		if (test_bit(QCA_FW_INCOMPLETE, &qca->flags))
+			return ret;
 
 		if (retries < MAX_INIT_RETRIES) {
 			bt_dev_warn(hdev, "Retry BT power ON:%d", retries);
@@ -2424,6 +2424,8 @@ static int qca_power_off(struct hci_uart *hu)
 
 powered_off:
 	clear_bit(QCA_POWER_OFF_FAILED, &qca->flags);
+	if (hci_test_quirk(hu->hdev, HCI_QUIRK_NON_PERSISTENT_SETUP))
+		clear_bit(QCA_FW_INCOMPLETE, &qca->flags);
 	set_bit(QCA_BT_OFF, &qca->flags);
 	return 0;
 }

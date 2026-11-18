@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Exercise UFS, ICE, and Bluetooth driver functions with host-side faults."""
 
 import importlib
@@ -83,6 +84,18 @@ class DriverFaults(unittest.TestCase):
         self.run_fixture(QCA_POWER_STUBS, [
             function(qca, "qca_power_off"), function(qca, "qca_hci_shutdown"),
         ], QCA_POWER_TEST)
+
+    def test_d09_qca_firmware(self):
+        btqca = read_source("drivers/bluetooth/btqca.c")
+        setup = function(btqca, "qca_uart_setup")
+        call = "ret = qca_uart_setup(&hdev, 0, QCA_QCA6390, ver, NULL, NULL"
+        if "bool *rom_fallback" in setup:
+            call += ", &rom);"
+        else:
+            call += "); rom = ret == -ENOENT || ret == -EAGAIN;"
+        self.run_fixture(QCA_FW_STUBS, [
+            function(btqca, "qca_download_firmware"), setup,
+        ], QCA_FW_TEST.replace("CALL_SETUP", call))
 
 
 UFS_SUPPLY_STUBS = r'''
@@ -413,7 +426,8 @@ QCA_POWER_STUBS = r'''
 #include <stddef.h>
 #include <stdio.h>
 
-enum { QCA_IBS_DISABLED, QCA_BT_OFF, QCA_POWER_OFF_FAILED };
+enum { QCA_IBS_DISABLED, QCA_BT_OFF, QCA_POWER_OFF_FAILED, QCA_FW_INCOMPLETE };
+enum { HCI_QUIRK_NON_PERSISTENT_SETUP };
 enum { HCI_UART_PROTO_READY };
 enum { QCA_MEMDUMP_IDLE };
 enum qca_btsoc_type {
@@ -465,6 +479,7 @@ static int pwrseq_disable(struct pwrseq_desc *desc)
 static void set_bit(int n, unsigned long *v) { *v |= 1UL << n; }
 static void clear_bit(int n, unsigned long *v) { *v &= ~(1UL << n); }
 static bool test_bit(int n, unsigned long *v) { return *v & (1UL << n); }
+static bool hci_test_quirk(struct hci_dev *hdev, int quirk) { return true; }
 static struct hci_uart *hci_get_drvdata(struct hci_dev *hdev) { return hdev->hu; }
 static struct qca_serdev *serdev_device_get_drvdata(struct qca_serdev *s) { return s; }
 static enum qca_btsoc_type qca_soc_type(struct hci_uart *hu) { return QCA_QCA6390; }
@@ -504,6 +519,112 @@ int main(void)
     assert(!test_bit(QCA_POWER_OFF_FAILED, &qca.flags));
     assert(!desc.powered_on && !desc.bt_enable && desc.rails);
     assert(disable_calls == 2 && diagnostics == 1 && shutdowns == 1);
+    return 0;
+}
+'''
+
+
+QCA_FW_STUBS = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+enum qca_btsoc_type {
+    QCA_QCA2066, QCA_QCA6390, QCA_WCN3950, QCA_WCN3988, QCA_WCN3990,
+    QCA_WCN3991, QCA_WCN3998, QCA_WCN6750, QCA_WCN6855, QCA_WCN7850,
+};
+enum { TLV_TYPE_PATCH, ELF_TYPE_PATCH, TLV_TYPE_NVM };
+enum { QCA_SKIP_EVT_NONE, QCA_SKIP_EVT_VSE_CC, QCA_SKIP_EVT_VSE };
+enum { QCA_WCN3950_SOC_ID_T, QCA_WCN3950_SOC_ID_S, QCA_WCN3991_SOC_ID };
+#define MAX_SIZE_PER_TLV_SEGMENT 243
+#define bt_dev_info(...) do {} while (0)
+#define bt_dev_err(...) do {} while (0)
+#define bt_dev_dbg(hdev, ...) do { if (0) printf(__VA_ARGS__); } while (0)
+#define le32_to_cpu(v) (v)
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define vmalloc malloc
+#define vfree free
+
+struct hci_dev { int dev; };
+struct qca_btsoc_version { u32 soc_id; u16 rom_ver; };
+struct qca_fw_config { int type, dnld_type, dnld_mode, user_baud_rate; char fwname[64]; };
+struct firmware { size_t size; const u8 *data; };
+static int patch_error, nvm_error, transfer_error, resets, patch_sent, nvm_sent;
+static const u8 patch = 1, nvm = 2;
+static const struct firmware patch_fw = { 1, &patch }, nvm_fw = { 1, &nvm };
+
+static int request_firmware(const struct firmware **out, const char *name, int *dev)
+{
+    bool is_patch = strstr(name, "btfw");
+    *out = is_patch ? &patch_fw : &nvm_fw;
+    return is_patch ? patch_error : nvm_error;
+}
+static void release_firmware(const struct firmware *fw) {}
+static bool qca_get_alt_nvm_file(char *name, size_t size) { return false; }
+static bool qca_filename_has_extension(const char *name) { return true; }
+static int qca_tlv_check_data(struct hci_dev *h, struct qca_fw_config *c, u8 *data,
+                              size_t size, enum qca_btsoc_type type) { return 0; }
+static int qca_tlv_send_segment(struct hci_dev *h, int len, const u8 *segment,
+                                int mode, enum qca_btsoc_type type)
+{
+    if (*segment == patch) {
+        patch_sent++;
+        return transfer_error;
+    }
+    nvm_sent++;
+    return 0;
+}
+static int qca_inject_cmd_complete_event(struct hci_dev *h) { return 0; }
+static u32 get_soc_ver(u32 soc_id, u16 rom_ver) { return (soc_id << 16) | rom_ver; }
+static void qca_send_patch_config_cmd(struct hci_dev *h) {}
+static void qca_read_fw_board_id(struct hci_dev *h, u16 *boardid) {}
+static void qca_get_nvm_name_by_board(char *name, size_t len, const char *stem,
+                                     enum qca_btsoc_type type,
+                                     struct qca_btsoc_version ver, u8 rom, u16 id) {}
+static int qca_disable_soc_logging(struct hci_dev *h) { return 0; }
+static void hci_set_msft_opcode(struct hci_dev *h, int opcode) {}
+static int __hci_reset_sync(struct hci_dev *h) { resets++; return 0; }
+static int qca_read_fw_build_info(struct hci_dev *h) { return 0; }
+static int qca_check_bdaddr(struct hci_dev *h, struct qca_fw_config *c) { return 0; }
+static void msleep(int ms) {}
+'''
+
+QCA_FW_TEST = r'''
+int main(void)
+{
+    struct hci_dev hdev = {};
+    struct qca_btsoc_version ver = {};
+    bool rom;
+    int ret;
+
+    patch_error = -ENOENT;
+    CALL_SETUP
+    assert(ret == -ENOENT && rom && !patch_sent && !resets);
+
+    patch_error = 0;
+    nvm_error = -ENOENT;
+    CALL_SETUP
+    assert(ret == -ENOENT && !rom && patch_sent == 1 && !nvm_sent && !resets);
+
+    nvm_error = -EAGAIN;
+    CALL_SETUP
+    assert(ret == -EAGAIN && !rom && patch_sent == 2 && !nvm_sent && !resets);
+
+    nvm_error = 0;
+    transfer_error = -EAGAIN;
+    CALL_SETUP
+    assert(ret == -EAGAIN && !rom && patch_sent == 3 && !nvm_sent && !resets);
+
+    transfer_error = 0;
+    CALL_SETUP
+    assert(ret == 0 && !rom && patch_sent == 4 && nvm_sent == 1 && resets == 1);
     return 0;
 }
 '''

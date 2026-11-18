@@ -553,34 +553,29 @@ static int qca_inject_cmd_complete_event(struct hci_dev *hdev)
 static int qca_download_firmware(struct hci_dev *hdev,
 				 struct qca_fw_config *config,
 				 enum qca_btsoc_type soc_type,
-				 u8 rom_ver)
+				 bool *fw_missing)
 {
 	const struct firmware *fw;
 	u8 *data;
 	const u8 *segment;
 	int ret, size, remain, i = 0;
 
+	*fw_missing = false;
 	bt_dev_info(hdev, "QCA Downloading %s", config->fwname);
 
 	ret = request_firmware(&fw, config->fwname, &hdev->dev);
+	/* Try the default NVM when the board-specific file is unavailable. */
+	if ((ret == -ENOENT || ret == -EAGAIN) &&
+	    config->type == TLV_TYPE_NVM &&
+	    qca_get_alt_nvm_file(config->fwname, sizeof(config->fwname))) {
+		bt_dev_info(hdev, "QCA Downloading %s", config->fwname);
+		ret = request_firmware(&fw, config->fwname, &hdev->dev);
+	}
 	if (ret) {
-		/* If the board-specific file is missing, try loading the default
-		 * one, unless that was attempted already.
-		 */
-		if (config->type == TLV_TYPE_NVM &&
-		    qca_get_alt_nvm_file(config->fwname, sizeof(config->fwname))) {
-			bt_dev_info(hdev, "QCA Downloading %s", config->fwname);
-			ret = request_firmware(&fw, config->fwname, &hdev->dev);
-			if (ret) {
-				bt_dev_err(hdev, "QCA Failed to request file: %s (%d)",
-					   config->fwname, ret);
-				return ret;
-			}
-		} else {
-			bt_dev_err(hdev, "QCA Failed to request file: %s (%d)",
-				   config->fwname, ret);
-			return ret;
-		}
+		*fw_missing = ret == -ENOENT || ret == -EAGAIN;
+		bt_dev_err(hdev, "QCA Failed to request file: %s (%d)",
+			   config->fwname, ret);
+		return ret;
 	}
 
 	size = fw->size;
@@ -598,6 +593,9 @@ static int qca_download_firmware(struct hci_dev *hdev,
 	ret = qca_tlv_check_data(hdev, config, data, size, soc_type);
 	if (ret)
 		goto out;
+
+	if (soc_type == QCA_WCN6750 && config->type != TLV_TYPE_NVM)
+		qca_send_patch_config_cmd(hdev);
 
 	segment = data;
 	remain = size;
@@ -748,15 +746,18 @@ static void qca_get_nvm_name_by_board(char *fwname, size_t max_size,
 
 int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		   enum qca_btsoc_type soc_type, struct qca_btsoc_version ver,
-		   const char *firmware_name, const char *rampatch_name)
+		   const char *firmware_name, const char *rampatch_name,
+		   bool *rom_fallback)
 {
 	struct qca_fw_config config = {};
 	const char *variant = "";
+	bool fw_missing;
 	int err;
 	u8 rom_ver = 0;
 	u32 soc_ver;
 	u16 boardid = 0;
 
+	*rom_fallback = false;
 	bt_dev_dbg(hdev, "QCA setup on UART");
 
 	soc_ver = get_soc_ver(ver.soc_id, ver.rom_ver);
@@ -774,9 +775,6 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		rom_ver = ((soc_ver & 0x0000f000) >> 0x07) | (soc_ver & 0x0000000f);
 	else
 		rom_ver = ((soc_ver & 0x00000f00) >> 0x04) | (soc_ver & 0x0000000f);
-
-	if (soc_type == QCA_WCN6750)
-		qca_send_patch_config_cmd(hdev);
 
 	/* Download rampatch file */
 	config.type = TLV_TYPE_PATCH;
@@ -832,26 +830,27 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		}
 	}
 
-	err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
+	err = qca_download_firmware(hdev, &config, soc_type, &fw_missing);
 	/* For WCN6750, if mbn file is not present then check for
 	 * tlv file.
 	 */
-	if (err < 0 && soc_type == QCA_WCN6750) {
+	if (fw_missing && soc_type == QCA_WCN6750) {
 		bt_dev_dbg(hdev, "QCA Failed to request file: %s (%d)",
 			   config.fwname, err);
 		config.type = TLV_TYPE_PATCH;
 		snprintf(config.fwname, sizeof(config.fwname),
 			 "qca/msbtfw%02x.tlv", rom_ver);
 		bt_dev_info(hdev, "QCA Downloading %s", config.fwname);
-		err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
-	} else if (err < 0 && !rampatch_name && soc_type == QCA_WCN6855) {
+		err = qca_download_firmware(hdev, &config, soc_type, &fw_missing);
+	} else if (fw_missing && !rampatch_name && soc_type == QCA_WCN6855) {
 		snprintf(config.fwname, sizeof(config.fwname),
 			 "qca/hpbtfw%02x.tlv", rom_ver);
-		err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
+		err = qca_download_firmware(hdev, &config, soc_type, &fw_missing);
 	}
 
 	if (err < 0) {
-		bt_dev_err(hdev, "QCA Failed to request file: %s (%d)",
+		*rom_fallback = fw_missing;
+		bt_dev_err(hdev, "QCA Failed to load rampatch: %s (%d)",
 			   config.fwname, err);
 		return err;
 	}
@@ -926,15 +925,15 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		}
 	}
 
-	err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
-	if (err < 0 && !firmware_name && soc_type == QCA_WCN6855) {
+	err = qca_download_firmware(hdev, &config, soc_type, &fw_missing);
+	if (fw_missing && !firmware_name && soc_type == QCA_WCN6855) {
 		qca_get_nvm_name_by_board(config.fwname, sizeof(config.fwname),
 					  "hpnv", soc_type, ver, rom_ver, boardid);
-		err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
+		err = qca_download_firmware(hdev, &config, soc_type, &fw_missing);
 	}
 
 	if (err < 0) {
-		bt_dev_err(hdev, "QCA Failed to request file: %s (%d)",
+		bt_dev_err(hdev, "QCA Failed to load NVM: %s (%d)",
 			   config.fwname, err);
 		return err;
 	}
