@@ -35,6 +35,8 @@
 #define FG_READ_RETRIES					3
 
 /* RRADC */
+#define ADC_RR_INT_RT_STS				0x210
+#define ADC_RR_BT_MISS_BIT				BIT(0)
 #define ADC_RR_BATT_TEMP_LSB				0x288
 
 struct qcom_fg_chip {
@@ -188,6 +190,7 @@ static int qcom_fg_get_property(struct power_supply *psy,
 	struct qcom_fg_chip *chip = power_supply_get_drvdata(psy);
 	struct power_supply *charger = READ_ONCE(chip->chg_psy);
 	int temp, ret = 0;
+	u8 status;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -234,7 +237,9 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		ret = qcom_fg_get_voltage(chip, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
-		val->intval = 1;
+		ret = qcom_fg_read(chip, &status, ADC_RR_INT_RT_STS, sizeof(status));
+		if (!ret)
+			val->intval = !(status & ADC_RR_BT_MISS_BIT);
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		ret = qcom_fg_get_temperature(chip, &val->intval);
@@ -255,11 +260,10 @@ static const struct power_supply_desc qcom_fg_psy_desc = {
 	.get_property = qcom_fg_get_property,
 };
 
-static irqreturn_t qcom_fg_handle_soc_delta(int irq, void *data)
+static irqreturn_t qcom_fg_handle_battery_change(int irq, void *data)
 {
 	struct qcom_fg_chip *chip = data;
 
-	/* State of charge changed */
 	power_supply_changed(chip->batt_psy);
 
 	return IRQ_HANDLED;
@@ -364,11 +368,24 @@ static int qcom_fg_probe(struct platform_device *pdev)
 				     "failed to get soc-delta IRQ\n");
 
 	ret = devm_request_threaded_irq(chip->dev, irq, NULL,
-					qcom_fg_handle_soc_delta,
+					qcom_fg_handle_battery_change,
 					IRQF_ONESHOT, "soc-delta", chip);
 	if (ret < 0)
 		return dev_err_probe(chip->dev, ret,
 				     "failed to request soc-delta IRQ\n");
+
+	irq = platform_get_irq_byname_optional(pdev, "batt-missing");
+	if (irq > 0) {
+		ret = devm_request_threaded_irq(chip->dev, irq, NULL,
+						qcom_fg_handle_battery_change,
+						IRQF_ONESHOT, "batt-missing", chip);
+		if (ret)
+			return dev_err_probe(chip->dev, ret,
+					     "failed to request batt-missing IRQ\n");
+	} else if (irq != -ENXIO) {
+		return dev_err_probe(chip->dev, irq,
+				     "failed to get batt-missing IRQ\n");
+	}
 
 	if (!READ_ONCE(chip->chg_psy))
 		return 0;

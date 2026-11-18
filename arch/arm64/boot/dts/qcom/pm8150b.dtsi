@@ -182,8 +182,9 @@
 		pm8150b_fg: fuel-gauge@4000 {
 			compatible = "qcom,pm8150b-fg";
 			reg = <0x4000>;
-			interrupts = <0x2 0x40 0x3 IRQ_TYPE_EDGE_RISING>;
-			interrupt-names = "soc-delta";
+			interrupts = <0x2 0x40 0x3 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x42 0x0 IRQ_TYPE_EDGE_BOTH>;
+			interrupt-names = "soc-delta", "batt-missing";
 			status = "disabled";
 		};
 

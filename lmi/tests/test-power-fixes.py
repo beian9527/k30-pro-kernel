@@ -196,6 +196,10 @@ static int power_supply_get_property(struct power_supply *p,
     val->intval = charger_status; return charger_error;
 }
 struct qcom_fg_chip { struct device *dev; struct power_supply *chg_psy; };
+#define ADC_RR_INT_RT_STS 0x210
+#define ADC_RR_BT_MISS_BIT BIT(0)
+static int __attribute__((unused)) qcom_fg_read(struct qcom_fg_chip *chip, u8 *val, u16 addr, int len)
+{ return -EIO; }
 static int fg_soc, fg_ua, fg_current_error, fg_capacity_error;
 static int qcom_fg_get_capacity(struct qcom_fg_chip *c, int *val)
 { *val = fg_soc; return fg_capacity_error; }
@@ -972,7 +976,7 @@ int main(void)
         functions = '\n'.join(function(source, n) for n in (
             'qcom_fg_read', 'qcom_fg_read_snapshot', 'qcom_fg_get_capacity', 'qcom_fg_get_temperature',
             'qcom_fg_get_current', 'qcom_fg_get_voltage', 'qcom_fg_get_property',
-            'qcom_fg_handle_soc_delta', 'qcom_fg_status_changed_work',
+            'qcom_fg_handle_battery_change', 'qcom_fg_status_changed_work',
             'qcom_fg_notifier_call', 'qcom_fg_unregister_notifier'))
         probe = function(source, 'qcom_fg_probe')
         shim = r'''
@@ -987,6 +991,7 @@ int main(void)
 typedef uint8_t u8; typedef uint16_t u16; typedef int16_t s16;
 typedef uint64_t u64; typedef int64_t s64;
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define BIT(n) (1U << (n))
 #define DIV_ROUND_CLOSEST(n,d) (((n)+(d)/2)/(d))
 #define min(a,b) ((a)<(b)?(a):(b))
 #define div_s64(a,b) ((a)/(b))
@@ -1032,8 +1037,9 @@ static struct notifier_block *registered_nb;
 static struct delayed_work *queued;
 static void (*cleanup)(void *); static void *cleanup_data, *allocated;
 static int changes, reads, read_error, supplier_error, registrations;
+static int missing_irq_number=8;
 static unsigned last_reg; static u8 registers[0x1000];
-static irqreturn_t (*soc_irq)(int,void *); static void *irq_data;
+static irqreturn_t (*soc_irq)(int,void *), (*missing_irq)(int,void *); static void *irq_data;
 static void *system_percpu_wq;
 static void *devm_kzalloc(struct device *d,size_t size,int flags) { return allocated=calloc(1,size); }
 static struct regmap *dev_get_regmap(struct device *d,void *unused) { return (void *)1; }
@@ -1045,8 +1051,14 @@ static void *dev_fwnode(struct device *d) { return d; }
 static struct power_supply *devm_power_supply_register(struct device *d,const struct power_supply_desc *desc,const struct power_supply_config *cfg)
 { registrations++; battery.data=cfg->drv_data; return &battery; }
 static int platform_get_irq_byname(struct platform_device *d,const char *name) { return 7; }
+static int platform_get_irq_byname_optional(struct platform_device *d,const char *name)
+{ assert(!strcmp(name,"batt-missing")); return missing_irq_number; }
 static int devm_request_threaded_irq(struct device *d,int irq,void *top,irqreturn_t (*fn)(int,void *),int flags,const char *name,void *data)
-{ assert(irq==7); soc_irq=fn; irq_data=data; return 0; }
+{
+ if (irq==7) { assert(!strcmp(name,"soc-delta")); soc_irq=fn; }
+ else { assert(irq==8 && !strcmp(name,"batt-missing")); missing_irq=fn; }
+ irq_data=data; return 0;
+}
 #define INIT_DELAYED_WORK(w,f) do { (w)->work.fn=(f); } while(0)
 static int power_supply_reg_notifier(struct notifier_block *n) { assert(n->notifier_call); registered_nb=n; return 0; }
 static void power_supply_unreg_notifier(struct notifier_block *n) { assert(n==registered_nb); registered_nb=NULL; }
@@ -1096,7 +1108,24 @@ int main(void) {
  assert(changes==1 && queued && queued->pending);
  queued->work.fn(&queued->work); assert(changes==2);
  assert(soc_irq(7,irq_data)==IRQ_HANDLED && changes==3);
+ assert(!qcom_fg_psy_desc.get_property(&battery,POWER_SUPPLY_PROP_PRESENT,&value));
+ assert(value.intval==1 && last_reg==0x310);
+ registers[0x310]=1;
+ assert(missing_irq && missing_irq(8,irq_data)==IRQ_HANDLED && changes==4);
+ assert(!qcom_fg_psy_desc.get_property(&battery,POWER_SUPPLY_PROP_PRESENT,&value));
+ assert(value.intval==0);
+ read_error=-EIO;
+ assert(qcom_fg_psy_desc.get_property(&battery,POWER_SUPPLY_PROP_PRESENT,&value)==-EIO);
+ read_error=0; registers[0x310]=0;
+ assert(missing_irq(8,irq_data)==IRQ_HANDLED && changes==5);
+ assert(!qcom_fg_psy_desc.get_property(&battery,POWER_SUPPLY_PROP_PRESENT,&value) && value.intval==1);
  cleanup(cleanup_data); assert(!registered_nb && !queued->pending); free(allocated);
+ missing_irq=NULL; missing_irq_number=-ENXIO;
+ assert(!qcom_fg_probe(&pdev) && !missing_irq);
+ assert(!qcom_fg_psy_desc.get_property(&battery,POWER_SUPPLY_PROP_PRESENT,&value) && value.intval==1);
+ cleanup(cleanup_data); free(allocated);
+ missing_irq_number=-EPROBE_DEFER;
+ assert(qcom_fg_probe(&pdev)==-EPROBE_DEFER && !registered_nb); free(allocated);
  puts("FG full probe -> property table -> real samples/IRQ/notifier/work -> devres PASS");
 }
 '''

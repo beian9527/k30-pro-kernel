@@ -24,10 +24,16 @@ properties:
     maxItems: 1
 
   interrupts:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: State of charge changed
+      - description: Battery presence changed
 
   interrupt-names:
-    const: soc-delta
+    minItems: 1
+    items:
+      - const: soc-delta
+      - const: batt-missing
 
   monitored-battery: true
 
