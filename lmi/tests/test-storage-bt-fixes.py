@@ -25,7 +25,7 @@ def read_source(path):
 
 
 def function(source, name):
-    match = re.search(r"^[\w ]+\b" + name + r"\([^;]*?\)\n\{", source, re.M)
+    match = re.search(r"^[\w *]+\b" + name + r"\([^;]*?\)\n\{", source, re.M)
     opening = match.end() - 1
     depth = 1
     end = opening + 1
@@ -102,6 +102,25 @@ class DriverFaults(unittest.TestCase):
         self.run_fixture(QCA_IBS_STUBS, [
             function(qca, "send_hci_ibs_cmd"), function(qca, "device_woke_up"),
         ], QCA_IBS_TEST)
+
+    def test_d08_qca_baudrate_tx(self):
+        serdev = read_source("drivers/bluetooth/hci_serdev.c")
+        qca = read_source("drivers/bluetooth/hci_qca.c")
+        tx_done = function(qca, "qca_tx_done") if "static void qca_tx_done(" in qca else ""
+        self.run_fixture(QCA_TX_STUBS, [
+            function(serdev, "hci_uart_tx_complete"),
+            function(serdev, "hci_uart_dequeue"),
+            function(serdev, "hci_uart_write_work"),
+            function(serdev, "hci_uart_flush"),
+            tx_done, function(qca, "qca_set_baudrate"),
+        ], QCA_TX_TEST.replace("TX_DONE", "qca_tx_done" if tx_done else "NULL"))
+
+    def test_d08_geni_tx_empty(self):
+        geni = read_source("drivers/tty/serial/qcom_geni_serial.c")
+        self.run_fixture(GENI_TX_STUBS, [
+            function(geni, "qcom_geni_serial_main_active"),
+            function(geni, "qcom_geni_serial_tx_empty"),
+        ], GENI_TX_TEST)
 
 
 UFS_SUPPLY_STUBS = r'''
@@ -452,7 +471,7 @@ struct qca_data {
 };
 struct pwrseq_desc { bool powered_on, bt_enable, wlan_vote, rails; int error; };
 struct qca_power { struct pwrseq_desc *pwrseq; };
-struct qca_serdev { struct qca_power *bt_power; void *bt_en, *sw_ctrl; };
+struct qca_serdev { struct qca_power *bt_power; void *bt_en, *sw_ctrl; int dev; };
 struct hci_uart {
     struct qca_data *priv;
     struct hci_dev *hdev;
@@ -474,6 +493,7 @@ static int pwrseq_disable(struct pwrseq_desc *desc)
     return 0;
 }
 
+#define dev_err(...) (diagnostics++)
 #define bt_dev_err(...) (diagnostics++)
 #define BT_DBG(...) do { if (0) printf(__VA_ARGS__); } while (0)
 #define spin_lock_irqsave(lock, flags) ((flags) = 0)
@@ -722,6 +742,298 @@ int main(void)
     qca.tx_ibs_state = 42;
     device_woke_up(&hu);
     assert(qca.tx_ibs_state == 42 && errors == 3 && wakeups == 6);
+    return 0;
+}
+'''
+
+
+QCA_TX_STUBS = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+
+typedef uint8_t u8;
+enum { HCI_UART_PROTO_READY, HCI_UART_SENDING, HCI_UART_TX_WAKEUP };
+enum { HCI_COMMAND_PKT = 1, HCI_ACLDATA_PKT, HCI_SCODATA_PKT };
+enum qca_btsoc_type {
+    QCA_QCA6390, QCA_WCN3950, QCA_WCN3988, QCA_WCN3990, QCA_WCN3991,
+    QCA_WCN3998, QCA_WCN6750, QCA_WCN6855, QCA_WCN7850,
+};
+#define CMD_TRANS_TIMEOUT 100
+#define QCA_BAUDRATE_3200000 15
+#define GFP_KERNEL 0
+#define BT_DBG(...) do {} while (0)
+#define bt_dev_err(...) do {} while (0)
+#define READ_ONCE(value) (value)
+#define WRITE_ONCE(value, new) ((value) = (new))
+#define container_of(ptr, type, field) ((type *)((char *)(ptr) - offsetof(type, field)))
+
+struct completion { bool done; };
+struct sk_buff { struct sk_buff *next; int len, type; u8 data[8]; };
+struct queue { struct sk_buff *head, *tail; };
+struct work_struct { bool disabled, pending; };
+struct serdev_device { int unused; };
+struct hci_uart;
+struct hci_dev {
+    struct hci_uart *hu;
+    int (*flush)(struct hci_dev *);
+    struct { int cmd_tx, acl_tx, sco_tx, byte_tx, err_tx; } stat;
+};
+struct uart_proto {
+    struct sk_buff *(*dequeue)(struct hci_uart *);
+    int (*flush)(struct hci_uart *);
+    void (*tx_done)(struct hci_uart *, struct sk_buff *, int);
+};
+struct qca_data {
+    struct queue txq;
+    struct completion baudrate_tx_done;
+    struct sk_buff *baudrate_skb;
+    int baudrate_tx_status;
+};
+struct hci_uart {
+    struct work_struct write_work;
+    struct serdev_device *serdev;
+    struct hci_dev *hdev;
+    struct qca_data *priv;
+    void *tty;
+    const struct uart_proto *proto;
+    unsigned long flags, tx_state;
+    struct sk_buff *tx_skb;
+};
+
+static struct hci_uart *uart;
+static int live, calls, polls, flushes, drained, settle, drain_error, write_error;
+static bool wake, blocked;
+static u8 accepted[24];
+static size_t accepted_len;
+
+static void hci_uart_write_work(struct work_struct *work);
+static void set_bit(int bit, unsigned long *v) { *v |= 1UL << bit; }
+static void clear_bit(int bit, unsigned long *v) { *v &= ~(1UL << bit); }
+static bool test_bit(int bit, unsigned long *v) { return *v & (1UL << bit); }
+static struct hci_uart *hci_get_drvdata(struct hci_dev *hdev) { return hdev->hu; }
+static enum qca_btsoc_type qca_soc_type(struct hci_uart *hu) { return QCA_QCA6390; }
+static void reinit_completion(struct completion *c) { c->done = false; }
+static void complete(struct completion *c) { c->done = true; }
+
+static void hci_uart_tx_wakeup(struct hci_uart *hu)
+{
+    set_bit(HCI_UART_TX_WAKEUP, &hu->tx_state);
+    set_bit(HCI_UART_SENDING, &hu->tx_state);
+    if (!hu->write_work.disabled)
+        hu->write_work.pending = true;
+}
+
+static void run_worker(void)
+{
+    assert(uart->write_work.pending && !uart->write_work.disabled);
+    uart->write_work.pending = false;
+    hci_uart_write_work(&uart->write_work);
+}
+
+static unsigned long wait_for_completion_timeout(struct completion *c,
+                                                  unsigned long timeout)
+{
+    assert(timeout == CMD_TRANS_TIMEOUT);
+    run_worker();
+    if (!c->done && wake) {
+        blocked = false;
+        hci_uart_tx_wakeup(uart);
+        run_worker();
+    }
+    return c->done;
+}
+
+static void usleep_range(int min, int max)
+{
+    assert(++polls < CMD_TRANS_TIMEOUT);
+    if (uart->write_work.pending)
+        run_worker();
+}
+
+static void msleep(int delay)
+{
+    assert(delay == 300);
+    settle++;
+}
+
+static void disable_work_sync(struct work_struct *work)
+{
+    work->disabled = true;
+    work->pending = false;
+}
+static void enable_work(struct work_struct *work) { work->disabled = false; }
+
+static struct sk_buff *bt_skb_alloc(size_t len, int flags)
+{
+    struct sk_buff *s = calloc(1, sizeof(*s));
+    assert(s && len <= sizeof(s->data));
+    live++;
+    return s;
+}
+static void kfree_skb(struct sk_buff *s)
+{
+    if (!s)
+        return;
+    live--;
+    free(s);
+}
+static void skb_put_data(struct sk_buff *s, const u8 *data, size_t len)
+{
+    memcpy(s->data, data, len);
+    s->len = len;
+}
+static void skb_pull(struct sk_buff *s, int len)
+{
+    assert(len >= 0 && len <= s->len);
+    s->len -= len;
+    memmove(s->data, s->data + len, s->len);
+}
+#define hci_skb_pkt_type(skb) ((skb)->type)
+
+static void skb_queue_tail(struct queue *q, struct sk_buff *s)
+{
+    if (q->tail)
+        q->tail->next = s;
+    else
+        q->head = s;
+    q->tail = s;
+}
+static bool skb_queue_empty(struct queue *q) { return !q->head; }
+static struct sk_buff *dequeue(struct hci_uart *hu)
+{
+    struct queue *q = &hu->priv->txq;
+    struct sk_buff *s = q->head;
+
+    if (s && !(q->head = s->next))
+        q->tail = NULL;
+    return s;
+}
+static int flush_proto(struct hci_uart *hu)
+{
+    struct sk_buff *s;
+    while ((s = dequeue(hu)))
+        kfree_skb(s);
+    return 0;
+}
+
+static int serdev_device_write_buf(struct serdev_device *dev, const u8 *data, int len)
+{
+    assert(len > 0);
+    if (write_error)
+        return write_error;
+
+    if (++calls == 1 && blocked)
+        len = 1;
+    else if (blocked)
+        return 0;
+
+    assert(accepted_len + len <= sizeof(accepted));
+    memcpy(accepted + accepted_len, data, len);
+    accepted_len += len;
+    return len;
+}
+
+static void serdev_device_write_flush(struct serdev_device *dev)
+{
+    assert(uart->write_work.disabled);
+    flushes++;
+    accepted_len = 0;
+}
+
+static int serdev_device_wait_until_sent(struct serdev_device *dev, long timeout)
+{
+    assert(timeout == CMD_TRANS_TIMEOUT && !uart->tx_skb);
+    assert(accepted_len >= 5);
+    drained++;
+    return drain_error;
+}
+static int tty_wait_until_sent(void *tty, long timeout)
+{
+    return serdev_device_wait_until_sent(uart->serdev, timeout);
+}
+'''
+
+QCA_TX_TEST = r'''
+int main(void)
+{
+    struct qca_data qca = {};
+    struct hci_dev hdev = { .flush = hci_uart_flush };
+    struct serdev_device serdev;
+    const struct uart_proto proto = {
+        .dequeue = dequeue, .flush = flush_proto, .tx_done = TX_DONE,
+    };
+    struct hci_uart hu = { .hdev = &hdev, .priv = &qca, .serdev = &serdev,
+                           .proto = &proto };
+    struct sk_buff *previous = bt_skb_alloc(3, GFP_KERNEL);
+    const u8 prior[] = { 1, 2, 3 };
+    const u8 command[] = { 0x01, 0x48, 0xfc, 0x01, 0x0e };
+
+    uart = hdev.hu = &hu;
+    set_bit(HCI_UART_PROTO_READY, &hu.flags);
+    skb_put_data(previous, prior, sizeof(prior));
+    hu.tx_skb = previous;
+
+    blocked = true;
+    assert(qca_set_baudrate(&hdev, 14) == -ETIMEDOUT);
+    assert(!live && !hu.tx_skb && !qca.baudrate_skb && !qca.txq.head);
+    assert(!drained && !settle && flushes == 1);
+
+    /* A late write-wakeup must not retransmit any part of the old command. */
+    hci_uart_tx_wakeup(&hu);
+    run_worker();
+    assert(!accepted_len && !live);
+
+    /* A partial write of the baudrate command can finish on a wakeup. */
+    calls = 0;
+    wake = true;
+    assert(qca_set_baudrate(&hdev, 14) == 0);
+    assert(accepted_len == sizeof(command) && !memcmp(accepted, command, sizeof(command)));
+    assert(!live && !hu.tx_skb && drained == 1 && settle == 1 && flushes == 1);
+
+    drain_error = -ETIMEDOUT;
+    assert(qca_set_baudrate(&hdev, 14) == -ETIMEDOUT);
+    assert(!live && !accepted_len && drained == 2 && settle == 1 && flushes == 2);
+
+    write_error = -EIO;
+    assert(qca_set_baudrate(&hdev, 14) == -EIO);
+    assert(!live && !accepted_len && hdev.stat.err_tx == 1 && flushes == 3);
+    return 0;
+}
+'''
+
+
+GENI_TX_STUBS = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#define SE_GENI_STATUS 0
+#define SE_GENI_TX_FIFO_STATUS 1
+#define M_GENI_CMD_ACTIVE 1
+#define TIOCSER_TEMT 1
+
+struct uart_port { uint32_t *membase; };
+static uint32_t readl(const uint32_t *reg) { return *reg; }
+'''
+
+GENI_TX_TEST = r'''
+int main(void)
+{
+    uint32_t regs[] = { M_GENI_CMD_ACTIVE, 0 };
+    struct uart_port port = { .membase = regs };
+
+    /* The last byte may still be on the wire after the FIFO empties. */
+    assert(!qcom_geni_serial_tx_empty(&port));
+    regs[SE_GENI_STATUS] = 0;
+    regs[SE_GENI_TX_FIFO_STATUS] = 1;
+    assert(!qcom_geni_serial_tx_empty(&port));
+    regs[SE_GENI_TX_FIFO_STATUS] = 0;
+    assert(qcom_geni_serial_tx_empty(&port) == TIOCSER_TEMT);
     return 0;
 }
 '''

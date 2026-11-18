@@ -32,6 +32,7 @@
 #include <linux/serdev.h>
 #include <linux/string_choices.h>
 #include <linux/mutex.h>
+#include <linux/tty.h>
 #include <linux/unaligned.h>
 
 #include <net/bluetooth/bluetooth.h>
@@ -170,6 +171,9 @@ struct qca_data {
 	unsigned long flags;
 	struct completion drop_ev_comp;
 	struct completion baudrate_done;
+	struct completion baudrate_tx_done;
+	struct sk_buff *baudrate_skb;
+	int baudrate_tx_status;
 	int baudrate_status;
 	wait_queue_head_t suspend_wait_q;
 	enum qca_memdump_states memdump_state;
@@ -623,6 +627,7 @@ static int qca_open(struct hci_uart *hu)
 	qca->hu = hu;
 	init_completion(&qca->drop_ev_comp);
 	init_completion(&qca->baudrate_done);
+	init_completion(&qca->baudrate_tx_done);
 
 	/* Assume we start with both sides asleep -- extra wakes OK */
 	qca->tx_ibs_state = HCI_IBS_TX_ASLEEP;
@@ -1408,12 +1413,25 @@ static uint8_t qca_get_baudrate_value(int speed)
 	}
 }
 
+static void qca_tx_done(struct hci_uart *hu, struct sk_buff *skb, int err)
+{
+	struct qca_data *qca = hu->priv;
+
+	if (skb != READ_ONCE(qca->baudrate_skb))
+		return;
+
+	WRITE_ONCE(qca->baudrate_skb, NULL);
+	qca->baudrate_tx_status = err;
+	complete(&qca->baudrate_tx_done);
+}
+
 static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
 {
 	struct hci_uart *hu = hci_get_drvdata(hdev);
 	struct qca_data *qca = hu->priv;
 	struct sk_buff *skb;
 	u8 cmd[] = { 0x01, 0x48, 0xFC, 0x01, 0x00 };
+	int ret;
 
 	if (baudrate > QCA_BAUDRATE_3200000)
 		return -EINVAL;
@@ -1430,17 +1448,24 @@ static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
 	skb_put_data(skb, cmd, sizeof(cmd));
 	hci_skb_pkt_type(skb) = HCI_COMMAND_PKT;
 
+	reinit_completion(&qca->baudrate_tx_done);
+	WRITE_ONCE(qca->baudrate_skb, skb);
 	skb_queue_tail(&qca->txq, skb);
 	hci_uart_tx_wakeup(hu);
 
-	/* Wait for the baudrate change request to be sent */
-
-	while (!skb_queue_empty(&qca->txq))
-		usleep_range(100, 200);
+	/* Wait for the UART to accept the full command, then drain the wire. */
+	ret = -ETIMEDOUT;
+	if (wait_for_completion_timeout(&qca->baudrate_tx_done, CMD_TRANS_TIMEOUT))
+		ret = qca->baudrate_tx_status;
+	if (ret)
+		goto flush;
 
 	if (hu->serdev)
-		serdev_device_wait_until_sent(hu->serdev,
-		      CMD_TRANS_TIMEOUT);
+		ret = serdev_device_wait_until_sent(hu->serdev, CMD_TRANS_TIMEOUT);
+	else
+		ret = tty_wait_until_sent(hu->tty, CMD_TRANS_TIMEOUT);
+	if (ret)
+		goto flush;
 
 	/* Give the controller time to process the request */
 	switch (qca_soc_type(hu)) {
@@ -1460,6 +1485,12 @@ static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
 	}
 
 	return 0;
+
+flush:
+	WRITE_ONCE(qca->baudrate_skb, NULL);
+	hdev->flush(hdev);
+	bt_dev_err(hdev, "Failed to send baudrate command: %d", ret);
+	return ret;
 }
 
 static inline void host_set_baudrate(struct hci_uart *hu, unsigned int speed)
@@ -2229,6 +2260,7 @@ static const struct hci_uart_proto qca_proto = {
 	.recv		= qca_recv,
 	.enqueue	= qca_enqueue,
 	.dequeue	= qca_dequeue,
+	.tx_done	= qca_tx_done,
 };
 
 static const struct qca_device_data qca_soc_data_qca2066 __maybe_unused = {
@@ -2399,8 +2431,8 @@ static int qca_power_off(struct hci_uart *hu)
 		ret = pwrseq_disable(power->pwrseq);
 		if (ret) {
 			set_bit(QCA_POWER_OFF_FAILED, &qca->flags);
-			bt_dev_err(hu->hdev, "Failed to disable Bluetooth power target: %d",
-				   ret);
+			dev_err(&hu->serdev->dev, "Failed to disable Bluetooth power target: %d\n",
+				ret);
 			return ret;
 		}
 		goto powered_off;
@@ -2431,7 +2463,8 @@ static int qca_power_off(struct hci_uart *hu)
 
 powered_off:
 	clear_bit(QCA_POWER_OFF_FAILED, &qca->flags);
-	if (hci_test_quirk(hu->hdev, HCI_QUIRK_NON_PERSISTENT_SETUP))
+	if (test_bit(QCA_FW_INCOMPLETE, &qca->flags) &&
+	    hci_test_quirk(hu->hdev, HCI_QUIRK_NON_PERSISTENT_SETUP))
 		clear_bit(QCA_FW_INCOMPLETE, &qca->flags);
 	set_bit(QCA_BT_OFF, &qca->flags);
 	return 0;

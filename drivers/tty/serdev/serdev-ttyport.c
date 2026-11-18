@@ -207,12 +207,12 @@ static int ttyport_set_parity(struct serdev_controller *ctrl,
 	return 0;
 }
 
-static void ttyport_wait_until_sent(struct serdev_controller *ctrl, long timeout)
+static int ttyport_wait_until_sent(struct serdev_controller *ctrl, long timeout)
 {
 	struct serport *serport = serdev_controller_get_drvdata(ctrl);
 	struct tty_struct *tty = serport->tty;
 
-	tty_wait_until_sent(tty, timeout);
+	return tty_wait_until_sent(tty, timeout);
 }
 
 static int ttyport_get_tiocm(struct serdev_controller *ctrl)

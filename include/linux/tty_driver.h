@@ -337,11 +337,11 @@ enum tty_driver_subtype {
  *	device. Do not call this function directly, call
  *	tty_driver_flush_buffer().
  *
- * @wait_until_sent: ``void ()(struct tty_struct *tty, int timeout)``
+ * @wait_until_sent: ``int ()(struct tty_struct *tty, int timeout)``
  *
  *	This routine waits until the device has written out all of the
  *	characters in its transmitter FIFO. Or until @timeout (in jiffies) is
- *	reached.
+ *	reached. Returns zero if drained or a negative error code.
  *
  *	Optional: If not provided, the device is assumed to have no FIFO.
  *	Usually correct to invoke via tty_wait_until_sent(). May sleep.
@@ -478,7 +478,7 @@ struct tty_operations {
 	void (*flush_buffer)(struct tty_struct *tty);
 	int (*ldisc_ok)(struct tty_struct *tty, int ldisc);
 	void (*set_ldisc)(struct tty_struct *tty);
-	void (*wait_until_sent)(struct tty_struct *tty, int timeout);
+	int (*wait_until_sent)(struct tty_struct *tty, int timeout);
 	void (*send_xchar)(struct tty_struct *tty, u8 ch);
 	int (*tiocmget)(struct tty_struct *tty);
 	int (*tiocmset)(struct tty_struct *tty,

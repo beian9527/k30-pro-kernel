@@ -1345,16 +1345,16 @@ static bool mxser_tx_empty(struct mxser_port *info)
 /*
  * mxser_wait_until_sent() --- wait until the transmitter is empty
  */
-static void mxser_wait_until_sent(struct tty_struct *tty, int timeout)
+static int mxser_wait_until_sent(struct tty_struct *tty, int timeout)
 {
 	struct mxser_port *info = tty->driver_data;
 	unsigned long expire, char_time;
 
 	if (info->type == PORT_UNKNOWN)
-		return;
+		return -ENODEV;
 
 	if (info->xmit_fifo_size == 0)
-		return;		/* Just in case.... */
+		return -EOPNOTSUPP;
 
 	/*
 	 * Set the check interval to be 1/5 of the estimated time to
@@ -1390,10 +1390,11 @@ static void mxser_wait_until_sent(struct tty_struct *tty, int timeout)
 	while (mxser_tx_empty(info)) {
 		msleep_interruptible(char_time);
 		if (signal_pending(current))
-			break;
+			return -ERESTARTSYS;
 		if (time_after(jiffies, expire))
-			break;
+			return -ETIMEDOUT;
 	}
+	return 0;
 }
 
 /*

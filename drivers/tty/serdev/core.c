@@ -351,14 +351,21 @@ int serdev_device_set_parity(struct serdev_device *serdev,
 }
 EXPORT_SYMBOL_GPL(serdev_device_set_parity);
 
-void serdev_device_wait_until_sent(struct serdev_device *serdev, long timeout)
+/**
+ * serdev_device_wait_until_sent() - Wait for the transmitter to drain
+ * @serdev: serial device
+ * @timeout: timeout in jiffies, or 0 to wait indefinitely
+ *
+ * Return: 0 if drained or a negative error code.
+ */
+int serdev_device_wait_until_sent(struct serdev_device *serdev, long timeout)
 {
 	struct serdev_controller *ctrl = serdev->ctrl;
 
 	if (!ctrl || !ctrl->ops->wait_until_sent)
-		return;
+		return -EOPNOTSUPP;
 
-	ctrl->ops->wait_until_sent(ctrl, timeout);
+	return ctrl->ops->wait_until_sent(ctrl, timeout);
 }
 EXPORT_SYMBOL_GPL(serdev_device_wait_until_sent);
 

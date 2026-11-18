@@ -174,9 +174,10 @@ bool tty_unthrottle_safe(struct tty_struct *tty)
  * timeout to occur (eg due to flow control).
  *
  * Locking: none
+ * Return: 0 if drained or a negative error code.
  */
 
-void tty_wait_until_sent(struct tty_struct *tty, long timeout)
+int tty_wait_until_sent(struct tty_struct *tty, long timeout)
 {
 	if (!timeout)
 		timeout = MAX_SCHEDULE_TIMEOUT;
@@ -184,13 +185,18 @@ void tty_wait_until_sent(struct tty_struct *tty, long timeout)
 	timeout = wait_event_interruptible_timeout(tty->write_wait,
 			!tty_chars_in_buffer(tty), timeout);
 	if (timeout <= 0)
-		return;
+		return timeout ?: -ETIMEDOUT;
+
+	if (tty_io_error(tty))
+		return -EIO;
 
 	if (timeout == MAX_SCHEDULE_TIMEOUT)
 		timeout = 0;
 
 	if (tty->ops->wait_until_sent)
-		tty->ops->wait_until_sent(tty, timeout);
+		return tty->ops->wait_until_sent(tty, timeout);
+
+	return 0;
 }
 EXPORT_SYMBOL(tty_wait_until_sent);
 

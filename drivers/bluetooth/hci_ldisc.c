@@ -165,6 +165,8 @@ restart:
 		len = tty->ops->write(tty, skb->data, skb->len);
 		if (len < 0 || len > skb->len) {
 			hdev->stat.err_tx++;
+			if (hu->proto->tx_done)
+				hu->proto->tx_done(hu, skb, len < 0 ? len : -EIO);
 			kfree_skb(skb);
 			continue;
 		}
@@ -178,6 +180,8 @@ restart:
 		}
 
 		hci_uart_tx_complete(hu, hci_skb_pkt_type(skb));
+		if (hu->proto->tx_done)
+			hu->proto->tx_done(hu, skb, 0);
 		kfree_skb(skb);
 	}
 

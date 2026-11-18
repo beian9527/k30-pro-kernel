@@ -790,7 +790,11 @@ static void handle_rx_uart(struct uart_port *uport, u32 bytes)
 
 static unsigned int qcom_geni_serial_tx_empty(struct uart_port *uport)
 {
-	return !readl(uport->membase + SE_GENI_TX_FIFO_STATUS);
+	if (qcom_geni_serial_main_active(uport) ||
+	    readl(uport->membase + SE_GENI_TX_FIFO_STATUS))
+		return 0;
+
+	return TIOCSER_TEMT;
 }
 
 static void qcom_geni_serial_flush_buffer_dma(struct uart_port *uport)

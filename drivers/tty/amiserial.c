@@ -95,7 +95,7 @@ static unsigned char current_ctl_bits;
 
 static void change_speed(struct tty_struct *tty, struct serial_state *info,
 			 const struct ktermios *old);
-static void rs_wait_until_sent(struct tty_struct *tty, int timeout);
+static int rs_wait_until_sent(struct tty_struct *tty, int timeout);
 
 
 static struct serial_state serial_state;
@@ -1262,11 +1262,12 @@ static void rs_close(struct tty_struct *tty, struct file * filp)
 /*
  * rs_wait_until_sent() --- wait until the transmitter is empty
  */
-static void rs_wait_until_sent(struct tty_struct *tty, int timeout)
+static int rs_wait_until_sent(struct tty_struct *tty, int timeout)
 {
 	struct serial_state *info = tty->driver_data;
 	unsigned long orig_jiffies, char_time;
 	int lsr;
+	int ret = 0;
 
 	orig_jiffies = jiffies;
 
@@ -1304,16 +1305,21 @@ static void rs_wait_until_sent(struct tty_struct *tty, int timeout)
 		printk("serdatr = %d (jiff=%lu)...", lsr, jiffies);
 #endif
 		msleep_interruptible(jiffies_to_msecs(char_time));
-		if (signal_pending(current))
+		if (signal_pending(current)) {
+			ret = -ERESTARTSYS;
 			break;
-		if (timeout && time_after(jiffies, orig_jiffies + timeout))
+		}
+		if (timeout && time_after(jiffies, orig_jiffies + timeout)) {
+			ret = -ETIMEDOUT;
 			break;
+		}
 	}
 	__set_current_state(TASK_RUNNING);
 
 #ifdef SERIAL_DEBUG_RS_WAIT_UNTIL_SENT
 	printk("lsr = %d (jiff=%lu)...done\n", lsr, jiffies);
 #endif
+	return ret;
 }
 
 /*

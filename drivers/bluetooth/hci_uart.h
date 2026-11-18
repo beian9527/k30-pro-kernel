@@ -59,6 +59,8 @@ struct hci_uart_proto {
 	int (*recv)(struct hci_uart *hu, const void *data, int len);
 	int (*enqueue)(struct hci_uart *hu, struct sk_buff *skb);
 	struct sk_buff *(*dequeue)(struct hci_uart *hu);
+	/* Called before freeing an skb accepted by the UART or rejected with an error. */
+	void (*tx_done)(struct hci_uart *hu, struct sk_buff *skb, int err);
 };
 
 struct hci_uart {

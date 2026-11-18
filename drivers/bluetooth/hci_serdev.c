@@ -61,9 +61,6 @@ static void hci_uart_write_work(struct work_struct *work)
 	struct hci_dev *hdev = hu->hdev;
 	struct sk_buff *skb;
 
-	/* REVISIT:
-	 * should we cope with bad skbs or ->write() returning an error value?
-	 */
 	do {
 		clear_bit(HCI_UART_TX_WAKEUP, &hu->tx_state);
 
@@ -72,6 +69,13 @@ static void hci_uart_write_work(struct work_struct *work)
 
 			len = serdev_device_write_buf(serdev,
 						      skb->data, skb->len);
+			if (len < 0 || len > skb->len) {
+				hdev->stat.err_tx++;
+				if (hu->proto->tx_done)
+					hu->proto->tx_done(hu, skb, len < 0 ? len : -EIO);
+				kfree_skb(skb);
+				continue;
+			}
 			hdev->stat.byte_tx += len;
 
 			skb_pull(skb, len);
@@ -81,6 +85,8 @@ static void hci_uart_write_work(struct work_struct *work)
 			}
 
 			hci_uart_tx_complete(hu, hci_skb_pkt_type(skb));
+			if (hu->proto->tx_done)
+				hu->proto->tx_done(hu, skb, 0);
 			kfree_skb(skb);
 		}
 
@@ -97,15 +103,21 @@ static int hci_uart_flush(struct hci_dev *hdev)
 
 	BT_DBG("hdev %p serdev %p", hdev, hu->serdev);
 
-	if (hu->tx_skb) {
-		kfree_skb(hu->tx_skb); hu->tx_skb = NULL;
-	}
+	disable_work_sync(&hu->write_work);
+
+	kfree_skb(hu->tx_skb);
+	hu->tx_skb = NULL;
 
 	/* Flush any pending characters in the driver and discipline. */
 	serdev_device_write_flush(hu->serdev);
 
 	if (test_bit(HCI_UART_PROTO_READY, &hu->flags))
 		hu->proto->flush(hu);
+
+	enable_work(&hu->write_work);
+	clear_bit(HCI_UART_SENDING, &hu->tx_state);
+	if (test_bit(HCI_UART_TX_WAKEUP, &hu->tx_state))
+		hci_uart_tx_wakeup(hu);
 
 	return 0;
 }
@@ -330,7 +342,7 @@ int hci_uart_register_device_priv(struct hci_uart *hu,
 	if (!hdev) {
 		BT_ERR("Can't allocate HCI device");
 		err = -ENOMEM;
-		goto err_alloc;
+		goto err_close;
 	}
 
 	hu->hdev = hdev;
@@ -372,18 +384,18 @@ int hci_uart_register_device_priv(struct hci_uart *hu,
 	if (hci_register_dev(hdev) < 0) {
 		BT_ERR("Can't register HCI device");
 		err = -ENODEV;
-		goto err_register;
+		goto err_close;
 	}
 
 	set_bit(HCI_UART_REGISTERED, &hu->flags);
 
 	return 0;
 
-err_register:
-	hci_free_dev(hdev);
-err_alloc:
+err_close:
 	clear_bit(HCI_UART_PROTO_READY, &hu->flags);
 	p->close(hu);
+	if (hdev)
+		hci_free_dev(hdev);
 err_open:
 	serdev_device_close(hu->serdev);
 err_rwsem:
@@ -399,16 +411,16 @@ void hci_uart_unregister_device(struct hci_uart *hu)
 	cancel_work_sync(&hu->init_ready);
 	if (test_bit(HCI_UART_REGISTERED, &hu->flags))
 		hci_unregister_dev(hdev);
-	hci_free_dev(hdev);
 
-	cancel_work_sync(&hu->write_work);
+	disable_work_sync(&hu->write_work);
+	kfree_skb(hu->tx_skb);
+	hu->tx_skb = NULL;
 
 	hu->proto->close(hu);
 
-	if (test_bit(HCI_UART_PROTO_READY, &hu->flags)) {
-		clear_bit(HCI_UART_PROTO_READY, &hu->flags);
+	if (test_and_clear_bit(HCI_UART_PROTO_READY, &hu->flags))
 		serdev_device_close(hu->serdev);
-	}
+	hci_free_dev(hdev);
 	percpu_free_rwsem(&hu->proto_lock);
 }
 EXPORT_SYMBOL_GPL(hci_uart_unregister_device);

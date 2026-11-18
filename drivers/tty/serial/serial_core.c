@@ -1766,19 +1766,20 @@ static void uart_tty_port_shutdown(struct tty_port *port)
 	uart_change_pm(state, UART_PM_STATE_OFF);
 }
 
-static void uart_wait_until_sent(struct tty_struct *tty, int timeout)
+static int uart_wait_until_sent(struct tty_struct *tty, int timeout)
 {
 	struct uart_state *state = tty->driver_data;
 	struct uart_port *port;
 	unsigned long char_time, expire, fifo_timeout;
+	int ret;
 
 	port = uart_port_ref(state);
 	if (!port)
-		return;
+		return -ENODEV;
 
 	if (port->type == PORT_UNKNOWN || port->fifosize == 0) {
 		uart_port_deref(port);
-		return;
+		return -EOPNOTSUPP;
 	}
 
 	/*
@@ -1820,20 +1821,25 @@ static void uart_wait_until_sent(struct tty_struct *tty, int timeout)
 	 * we wait.
 	 */
 	for (;;) {
-		mutex_lock(&state->port.mutex);
-		if (tty_io_error(tty) || port->ops->tx_empty(port)) {
-			mutex_unlock(&state->port.mutex);
-			break;
+		scoped_guard(mutex, &state->port.mutex) {
+			if (tty_io_error(tty))
+				ret = -EIO;
+			else if (port->ops->tx_empty(port))
+				ret = 0;
+			else
+				ret = -ETIMEDOUT;
 		}
-		mutex_unlock(&state->port.mutex);
+		if (ret != -ETIMEDOUT || (timeout && time_after_eq(jiffies, expire)))
+			break;
 
 		msleep_interruptible(jiffies_to_msecs(char_time));
-		if (signal_pending(current))
+		if (signal_pending(current)) {
+			ret = -ERESTARTSYS;
 			break;
-		if (timeout && time_after(jiffies, expire))
-			break;
+		}
 	}
 	uart_port_deref(port);
+	return ret;
 }
 
 /*

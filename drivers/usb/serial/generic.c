@@ -263,13 +263,14 @@ unsigned int usb_serial_generic_chars_in_buffer(struct tty_struct *tty)
 }
 EXPORT_SYMBOL_GPL(usb_serial_generic_chars_in_buffer);
 
-void usb_serial_generic_wait_until_sent(struct tty_struct *tty, long timeout)
+int usb_serial_generic_wait_until_sent(struct tty_struct *tty, long timeout)
 {
 	struct usb_serial_port *port = tty->driver_data;
 	struct tty_port *tport = &port->port;
 	unsigned int bps;
 	unsigned long period;
 	unsigned long expire;
+	int ret;
 
 	bps = tty_get_baud_rate(tty);
 	if (!bps)
@@ -287,18 +288,20 @@ void usb_serial_generic_wait_until_sent(struct tty_struct *tty, long timeout)
 					jiffies_to_msecs(period));
 	expire = jiffies + timeout;
 	for (;;) {
-		mutex_lock(&tport->mutex);
-		if (tty_io_error(tty) || port->serial->type->tx_empty(port)) {
-			mutex_unlock(&tport->mutex);
-			break;
+		scoped_guard(mutex, &tport->mutex) {
+			if (tty_io_error(tty))
+				ret = -EIO;
+			else if (port->serial->type->tx_empty(port))
+				ret = 0;
+			else
+				ret = -ETIMEDOUT;
 		}
-		mutex_unlock(&tport->mutex);
+		if (ret != -ETIMEDOUT || (timeout && time_after_eq(jiffies, expire)))
+			return ret;
 
 		schedule_timeout_interruptible(period);
 		if (signal_pending(current))
-			break;
-		if (timeout && time_after(jiffies, expire))
-			break;
+			return -ERESTARTSYS;
 	}
 }
 EXPORT_SYMBOL_GPL(usb_serial_generic_wait_until_sent);

@@ -397,16 +397,16 @@ static unsigned int serial_chars_in_buffer(struct tty_struct *tty)
 	return serial->type->chars_in_buffer(tty);
 }
 
-static void serial_wait_until_sent(struct tty_struct *tty, int timeout)
+static int serial_wait_until_sent(struct tty_struct *tty, int timeout)
 {
 	struct usb_serial_port *port = tty->driver_data;
 
 	dev_dbg(&port->dev, "%s\n", __func__);
 
 	if (!port->serial->type->wait_until_sent)
-		return;
+		return 0;
 
-	port->serial->type->wait_until_sent(tty, timeout);
+	return port->serial->type->wait_until_sent(tty, timeout);
 }
 
 static void serial_throttle(struct tty_struct *tty)

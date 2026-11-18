@@ -1173,20 +1173,23 @@ int main(void) {
 
     def test_qca_real_power_off_rx_connection(self):
         path = 'drivers/bluetooth/hci_qca.c'
-        qca = QCA.replace('bool rx_enabled; unsigned long flags;', 'bool rx_enabled; int hci_ibs_lock; unsigned long flags;')
+        qca = QCA.replace('bool rx_enabled; unsigned long flags;', 'bool rx_enabled; int hci_ibs_lock, wake_ack_pending; unsigned long flags;')
         qca = qca.replace('struct hci_dev *hdev; u8 alignment, padding;',
-                          'struct hci_dev *hdev; void *serdev; u8 alignment, padding;')
+                          'struct hci_dev *hdev; struct qca_serdev *serdev; u8 alignment, padding;')
         suppliers = r'''
 enum qca_btsoc_type { QCA_WCN3988,QCA_WCN3990,QCA_WCN3991,QCA_WCN3998,QCA_WCN6750,QCA_WCN6855,QCA_OTHER };
 #define QCA_IBS_DISABLED 3
 #define QCA_BT_OFF 4
+#define QCA_POWER_OFF_FAILED 5
+#define QCA_FW_INCOMPLETE 6
+#define HCI_QUIRK_NON_PERSISTENT_SETUP 7
 #define HCI_UART_PROTO_READY 0
 #define BT_DBG(...) ((void)printf(__VA_ARGS__))
 #define spin_lock_irqsave(l,f) do { (f)=0; assert(!(*(l))++); } while(0)
 #define spin_unlock_irqrestore(l,f) do { (void)(f); assert((*(l))--==1); } while(0)
 static void set_bit(int b,unsigned long *p) { *p|=1UL<<b; }
 struct qca_power { void *pwrseq; };
-struct qca_serdev { struct qca_power *bt_power; void *bt_en,*sw_ctrl; };
+struct qca_serdev { struct qca_power *bt_power; void *bt_en,*sw_ctrl; int dev; };
 static enum qca_btsoc_type soc;
 static int flushes,powerdowns;
 static enum qca_btsoc_type qca_soc_type(struct hci_uart *hu) { return soc; }
@@ -1194,7 +1197,9 @@ static void *serdev_device_get_drvdata(void *s) { return s; }
 static void qca_flush(struct hci_uart *hu) { assert(!hu->priv->rx_enabled && !hu->priv->rx_skb && !live_skbs); flushes++; }
 static void host_set_baudrate(struct hci_uart *hu,int speed) { assert(!hu->priv->rx_enabled); }
 static int qca_send_power_pulse(struct hci_uart *hu,bool on) { assert(!on && !hu->priv->rx_enabled); return 0; }
-static void pwrseq_disable(void *p) { powerdowns++; }
+static int pwrseq_disable(void *p) { powerdowns++; return 0; }
+static void clear_bit(int b,unsigned long *p) { *p&=~(1UL<<b); }
+static bool hci_test_quirk(struct hci_dev *hdev,int quirk) { return true; }
 static void qca_regulator_disable(struct qca_serdev *q) { powerdowns++; }
 static void gpiod_set_value_cansleep(void *gpio,int value) { assert(!value); powerdowns++; }
 static int gpiod_get_value_cansleep(void *gpio) { return 0; }

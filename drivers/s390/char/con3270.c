@@ -1929,10 +1929,6 @@ static void tty3270_hangup(struct tty_struct *tty)
 	tty3270_set_timer(tp, 1);
 }
 
-static void tty3270_wait_until_sent(struct tty_struct *tty, int timeout)
-{
-}
-
 static int tty3270_ioctl(struct tty_struct *tty, unsigned int cmd,
 			 unsigned long arg)
 {
@@ -1958,7 +1954,6 @@ static const struct tty_operations tty3270_ops = {
 	.throttle = tty3270_throttle,
 	.unthrottle = tty3270_unthrottle,
 	.hangup = tty3270_hangup,
-	.wait_until_sent = tty3270_wait_until_sent,
 	.ioctl = tty3270_ioctl,
 	.set_termios = tty3270_set_termios
 };

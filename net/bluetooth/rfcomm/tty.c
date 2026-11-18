@@ -1033,11 +1033,6 @@ static void rfcomm_tty_send_xchar(struct tty_struct *tty, u8 ch)
 	BT_DBG("tty %p ch %c", tty, ch);
 }
 
-static void rfcomm_tty_wait_until_sent(struct tty_struct *tty, int timeout)
-{
-	BT_DBG("tty %p timeout %d", tty, timeout);
-}
-
 static void rfcomm_tty_hangup(struct tty_struct *tty)
 {
 	struct rfcomm_dev *dev = tty->driver_data;
@@ -1100,7 +1095,6 @@ static const struct tty_operations rfcomm_ops = {
 	.set_termios		= rfcomm_tty_set_termios,
 	.send_xchar		= rfcomm_tty_send_xchar,
 	.hangup			= rfcomm_tty_hangup,
-	.wait_until_sent	= rfcomm_tty_wait_until_sent,
 	.tiocmget		= rfcomm_tty_tiocmget,
 	.tiocmset		= rfcomm_tty_tiocmset,
 	.install                = rfcomm_tty_install,
