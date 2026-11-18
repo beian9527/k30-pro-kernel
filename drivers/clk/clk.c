@@ -2482,36 +2482,33 @@ static int clk_change_rate(struct clk_core *core)
 	unsigned long best_parent_rate = 0;
 	unsigned long flags;
 	bool skip_set_rate = false;
-	struct clk_core *old_parent;
-	struct clk_core *parent = NULL;
+	struct clk_core *old_parent = core->parent;
+	struct clk_core *parent = core->new_parent ?: old_parent;
+	bool reparent = parent != old_parent;
 	int ret;
 
 	old_rate = core->rate;
 
-	if (core->new_parent) {
-		parent = core->new_parent;
-		best_parent_rate = core->new_parent->rate;
-	} else if (core->parent) {
-		parent = core->parent;
-		best_parent_rate = core->parent->rate;
-	}
+	if (parent)
+		best_parent_rate = parent->rate;
 
 	ret = clk_pm_runtime_get(core);
 	if (ret)
 		return ret;
 
 	if (core->flags & CLK_SET_RATE_UNGATE) {
-		clk_core_prepare(core);
-		clk_core_enable_lock(core);
+		ret = clk_core_prepare_enable(core);
+		if (ret)
+			goto out_pm;
 	}
 
-	if (core->new_parent && core->new_parent != core->parent) {
-		old_parent = __clk_set_parent_before(core, core->new_parent);
+	if (reparent) {
+		old_parent = __clk_set_parent_before(core, parent);
 		if (IS_ERR(old_parent)) {
 			ret = PTR_ERR(old_parent);
 			goto out_ungate;
 		}
-		trace_clk_set_parent(core, core->new_parent);
+		trace_clk_set_parent(core, parent);
 
 		if (core->ops->set_rate_and_parent) {
 			skip_set_rate = true;
@@ -2522,7 +2519,7 @@ static int clk_change_rate(struct clk_core *core)
 			ret = core->ops->set_parent(core->hw, core->new_parent_index);
 		}
 
-		trace_clk_set_parent_complete(core, core->new_parent);
+		trace_clk_set_parent_complete(core, parent);
 		if (ret) {
 			flags = clk_enable_lock();
 			clk_reparent(core, old_parent);
@@ -2530,11 +2527,11 @@ static int clk_change_rate(struct clk_core *core)
 			__clk_set_parent_after(core, old_parent, parent);
 			goto out_ungate;
 		}
-		__clk_set_parent_after(core, core->new_parent, old_parent);
+	} else if (core->flags & CLK_OPS_PARENT_ENABLE) {
+		ret = clk_core_prepare_enable(parent);
+		if (ret)
+			goto out_ungate;
 	}
-
-	if (core->flags & CLK_OPS_PARENT_ENABLE)
-		clk_core_prepare_enable(parent);
 
 	trace_clk_set_rate(core, core->new_rate);
 
@@ -2546,7 +2543,10 @@ static int clk_change_rate(struct clk_core *core)
 	if (!ret)
 		core->rate = clk_recalc(core, best_parent_rate);
 
-	if (core->flags & CLK_OPS_PARENT_ENABLE)
+	/* The switch already holds the parent through any separate set_rate. */
+	if (reparent)
+		__clk_set_parent_after(core, parent, old_parent);
+	else if (core->flags & CLK_OPS_PARENT_ENABLE)
 		clk_core_disable_unprepare(parent);
 
 out_ungate:

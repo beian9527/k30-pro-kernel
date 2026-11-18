@@ -189,6 +189,44 @@ def rate_functions():
 
 
 class ClockFixes(unittest.TestCase):
+    def test_rate_temporary_references(self):
+        support.run_c(RATE_FIXTURE + rate_functions() + r'''
+static void run_case(unsigned long flag, bool fail_enable, bool prepared)
+{
+    struct clk_core parent, child, *temporary;
+    init_core(&parent, &pass_through, 100, 100);
+    init_core(&child, &ops, 100, 200);
+    parent.programmed=100;
+    child.parent=&parent;
+    parent.children.first=&child.child_node;
+    child.flags=flag;
+    top_clock=&child;
+    temporary=flag==CLK_SET_RATE_UNGATE ? &child : &parent;
+    temporary->prepare_count=prepared;
+    if (fail_enable)
+        temporary->enable_error=-EIO;
+    else
+        temporary->prepare_error=-EAGAIN;
+    assert(clk_core_set_rate_nolock(&child,200)==(fail_enable ? -EIO : -EAGAIN));
+    assert(!child.calls && child.rate==100 && child.req_rate==100);
+    assert(temporary->prepare_count==prepared && !temporary->enable_count);
+    assert(child.notifications==2 && child.notify[1]==ABORT_RATE_CHANGE);
+    temporary->prepare_error=temporary->enable_error=0;
+    assert(!clk_core_set_rate_nolock(&child,200));
+    assert(child.calls==1 && child.rate==200 && child.req_rate==200);
+    assert(temporary->prepare_count==prepared && !temporary->enable_count);
+    assert(child.notifications==4 && child.notify[3]==POST_RATE_CHANGE);
+}
+int main(void)
+{
+    for (int fail_enable=0; fail_enable<2; fail_enable++)
+        for (int prepared=0; prepared<2; prepared++) {
+            run_case(CLK_SET_RATE_UNGATE, fail_enable, prepared);
+            run_case(CLK_OPS_PARENT_ENABLE, fail_enable, prepared);
+        }
+}
+''')
+
     def test_rate_failure_with_partial_commit(self):
         support.run_c(RATE_FIXTURE + rate_functions() + r'''
 static void run_case(bool fail_prepare)
