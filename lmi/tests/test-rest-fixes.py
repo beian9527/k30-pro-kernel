@@ -409,6 +409,62 @@ class RestFixes(unittest.TestCase):
     def test_apr_rx_lifetime(self):
         check_apr_rx_lifetime()
 
+    def test_gpr_packet_lengths(self):
+        path = "drivers/soc/qcom/apr.c"
+        run_c(COMMON + r'''
+struct gpr_hdr {
+    unsigned int version : 4, hdr_size : 4, pkt_size : 24;
+    u32 domain, src_port, dest_port, token;
+};
+struct gpr_resp_pkt { struct gpr_hdr hdr; void *payload; int payload_size; };
+struct apr_rx_buf { int len; unsigned char buf[32]; };
+typedef int (*gpr_port_cb)(const struct gpr_resp_pkt *, void *, int);
+struct pkt_router_svc { gpr_port_cb callback; void *priv; };
+struct packet_router { struct pkt_router_svc *svcs_idr; int svcs_lock, svcs_srcu; };
+#define GPR_PKT_VER 0
+#define GPR_PKT_HEADER_WORD_SIZE 5
+#define GPR_PKT_HEADER_BYTE_SIZE 20
+#define spin_lock_irqsave(lock, flags) ((flags) = 0)
+#define spin_unlock_irqrestore(lock, flags) ((void)(flags))
+static int srcu_read_lock(int *srcu) { return 0; }
+static void srcu_read_unlock(int *srcu, int idx) {}
+static struct pkt_router_svc *idr_find(struct pkt_router_svc **idr, u32 id) {
+    return *idr;
+}
+''' + function(path, "gpr_do_rx_callback") + r'''
+static int delivered, expected_size;
+static void *expected_payload;
+static int receive(const struct gpr_resp_pkt *resp, void *priv, int op) {
+    assert(resp->payload_size == expected_size);
+    assert(resp->payload == expected_payload);
+    delivered++;
+    return 0;
+}
+int main(void) {
+    struct pkt_router_svc svc = { .callback = receive };
+    struct packet_router gpr = { .svcs_idr = &svc };
+    struct apr_rx_buf packet = { .len = 20 };
+    struct gpr_hdr *hdr = (void *)packet.buf;
+
+    hdr->pkt_size = 20;
+    hdr->hdr_size = 6;
+    assert(gpr_do_rx_callback(&gpr, &packet) == -EINVAL && !delivered);
+    hdr->hdr_size = 5;
+    assert(!gpr_do_rx_callback(&gpr, &packet) && delivered == 1);
+    packet.len = 24;
+    assert(gpr_do_rx_callback(&gpr, &packet) == -EINVAL && delivered == 1);
+    hdr->pkt_size = 24;
+    hdr->hdr_size = 6;
+    assert(!gpr_do_rx_callback(&gpr, &packet) && delivered == 2);
+    packet.len = hdr->pkt_size = 28;
+    expected_size = 4;
+    expected_payload = packet.buf + 24;
+    assert(!gpr_do_rx_callback(&gpr, &packet) && delivered == 3);
+    packet.len = 19;
+    assert(gpr_do_rx_callback(&gpr, &packet) == -EINVAL && delivered == 3);
+}
+''')
+
     def test_apr_route_registration(self):
         path = "drivers/soc/qcom/apr.c"
         run_c(COMMON + r'''

@@ -195,6 +195,8 @@ static int prm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 	switch (hdr->opcode) {
 	case PRM_CMD_RSP_REQUEST_HW_RSC:
 	case PRM_CMD_RSP_RELEASE_HW_RSC:
+		if (data->payload_size < (int)sizeof(*result))
+			return -EINVAL;
 		result = data->payload;
 		prm->result.opcode = hdr->opcode;
 		prm->result.status = result->status;

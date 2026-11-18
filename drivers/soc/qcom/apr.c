@@ -283,9 +283,9 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 
 static int gpr_do_rx_callback(struct packet_router *gpr, struct apr_rx_buf *abuf)
 {
-	uint16_t hdr_size, ver;
+	unsigned int hdr_size, ver;
 	struct pkt_router_svc *svc = NULL;
-	struct gpr_resp_pkt resp;
+	struct gpr_resp_pkt resp = {};
 	gpr_port_cb callback = NULL;
 	struct gpr_hdr *hdr;
 	unsigned long flags;
@@ -293,31 +293,36 @@ static int gpr_do_rx_callback(struct packet_router *gpr, struct apr_rx_buf *abuf
 	int len = abuf->len;
 	int idx;
 
+	if (len < (int)GPR_PKT_HEADER_BYTE_SIZE) {
+		dev_err(gpr->dev, "GPR: Short packet received:%d\n", len);
+		return -EINVAL;
+	}
+
 	hdr = buf;
 	ver = hdr->version;
 	if (ver > GPR_PKT_VER + 1)
 		return -EINVAL;
 
-	hdr_size = hdr->hdr_size;
-	if (hdr_size < GPR_PKT_HEADER_WORD_SIZE) {
-		dev_err(gpr->dev, "GPR: Wrong hdr size:%d\n", hdr_size);
+	hdr_size = hdr->hdr_size * sizeof(u32);
+	if (hdr_size < GPR_PKT_HEADER_BYTE_SIZE) {
+		dev_err(gpr->dev, "GPR: Wrong hdr size:%u\n", hdr_size);
 		return -EINVAL;
 	}
 
-	if (hdr->pkt_size < GPR_PKT_HEADER_BYTE_SIZE || hdr->pkt_size != len) {
+	if (hdr->pkt_size < hdr_size || hdr->pkt_size != len) {
 		dev_err(gpr->dev, "GPR: Wrong packet size\n");
 		return -EINVAL;
 	}
 
 	resp.hdr = *hdr;
-	resp.payload_size = hdr->pkt_size - (hdr_size * 4);
+	resp.payload_size = hdr->pkt_size - hdr_size;
 
 	/*
 	 * NOTE: hdr_size is not same as GPR_HDR_SIZE as remote can include
 	 * optional headers in to gpr_hdr which should be ignored
 	 */
 	if (resp.payload_size > 0)
-		resp.payload = buf + (hdr_size *  4);
+		resp.payload = buf + hdr_size;
 
 	idx = srcu_read_lock(&gpr->svcs_srcu);
 	spin_lock_irqsave(&gpr->svcs_lock, flags);

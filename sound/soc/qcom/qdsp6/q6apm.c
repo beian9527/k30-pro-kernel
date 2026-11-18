@@ -573,7 +573,11 @@ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 
 	switch (hdr->opcode) {
 	case APM_EVENT_MODULE_TO_CLIENT:
+		if (data->payload_size < (int)sizeof(*event))
+			return -EINVAL;
 		event = data->payload;
+		if (event->event_payload_size > data->payload_size - sizeof(*event))
+			return -EINVAL;
 		switch (event->event_id) {
 		case EVENT_ID_SH_MEM_PULL_PUSH_MODE_WATERMARK:
 			client_event = APM_CLIENT_EVENT_WATERMARK_EVENT;
@@ -583,6 +587,8 @@ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 
 		break;
 	case DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE_V2:
+		if (data->payload_size < (int)sizeof(*done))
+			return -EINVAL;
 		if (!graph->ar_graph)
 			break;
 		client_event = APM_CLIENT_EVENT_DATA_WRITE_DONE;
@@ -611,6 +617,8 @@ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 
 		break;
 	case DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_V2:
+		if (data->payload_size < (int)sizeof(*rd_done))
+			return -EINVAL;
 		if (!graph->ar_graph)
 			break;
 		client_event = APM_CLIENT_EVENT_DATA_READ_DONE;
@@ -642,6 +650,8 @@ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 			graph->cb(client_event, hdr->token, data->payload, graph->priv);
 		break;
 	case GPR_BASIC_RSP_RESULT:
+		if (data->payload_size < (int)sizeof(*result))
+			return -EINVAL;
 		switch (result->opcode) {
 		case APM_CMD_SHARED_MEM_MAP_REGIONS:
 		case DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT:
@@ -946,6 +956,8 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 
 	switch (hdr->opcode) {
 	case APM_CMD_RSP_GET_SPF_STATE:
+		if (data->payload_size < (int)sizeof(result->opcode))
+			return -EINVAL;
 		apm->result.opcode = hdr->opcode;
 		apm->result.status = 0;
 		/* First word of result it state */
@@ -953,6 +965,8 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 		wake_up(&apm->wait);
 		break;
 	case GPR_BASIC_RSP_RESULT:
+		if (data->payload_size < (int)sizeof(*result))
+			return -EINVAL;
 		switch (result->opcode) {
 		case APM_CMD_SHARED_MEM_MAP_REGIONS:
 		case APM_CMD_GRAPH_START:
@@ -994,6 +1008,8 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 		}
 		break;
 	case APM_CMD_RSP_SHARED_MEM_MAP_REGIONS:
+		if (data->payload_size < (int)sizeof(*rsp))
+			return -EINVAL;
 		apm->result.opcode = hdr->opcode;
 		apm->result.status = 0;
 		rsp = data->payload;
@@ -1007,8 +1023,7 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 			else
 				info->mem_map_handle = rsp->mem_map_handle;
 		} else {
-			dev_err(dev, "Error (%d) Processing 0x%08x cmd\n", result->status,
-				result->opcode);
+			dev_err(dev, "Missing graph %d for memory map response\n", graph_id);
 		}
 
 		wake_up(&apm->wait);
