@@ -53,12 +53,12 @@ def run_command(args, *, timeout=15, check=False, input=None,
         return result
 
 
-def run_fixture(exe, *, assertion=None, status=None, marker=None, timeout=15,
+def run_fixture(exe, *args, assertion=None, status=None, marker=None, timeout=15,
                 capture_output=False):
     if assertion is None and status is None:
-        return run_command([str(exe)], check=True, timeout=timeout,
+        return run_command([str(exe), *args], check=True, timeout=timeout,
                            capture_output=capture_output, text=capture_output)
-    result = run_command([str(exe)], timeout=timeout, capture_output=True, text=True,
+    result = run_command([str(exe), *args], timeout=timeout, capture_output=True, text=True,
                          env=dict(os.environ, LC_ALL="C"))
     if assertion is not None:
         expected = f"Assertion `{assertion}' failed."

@@ -14,7 +14,8 @@ import tempfile
 import unittest
 
 
-run_command = importlib.import_module("test-rest-fixes").run_command
+fixture = importlib.import_module("test-rest-fixes")
+run_command = fixture.run_command
 
 ROOT = Path(__file__).resolve().parents[2]
 SMB = ROOT / "drivers/power/supply/qcom_smbx.c"
@@ -90,9 +91,18 @@ static void dev_info(void *dev, const char *fmt, ...)
 static int dev_err_probe(void *dev, int rc, const char *fmt, ...) { return rc; }
 #define dev_err_ratelimited dev_err
 static void (*usb_input_release)(void *);
+static void (*probe_add_action)(void (*action)(void *), void *);
 static int __attribute__((unused)) devm_add_action_or_reset(void *dev, void (*action)(void *), void *data)
-{ assert(!usb_input_release); usb_input_release=action; return 0; }
-struct device { bool board, supplier; u32 board_ua; int property_error; };
+{
+    if (probe_add_action)
+        probe_add_action(action, data);
+    else {
+        assert(!usb_input_release);
+        usb_input_release = action;
+    }
+    return 0;
+}
+struct device { struct device *parent; bool board, supplier; u32 board_ua; int property_error; };
 struct mutex { bool held; };
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
@@ -114,6 +124,7 @@ struct regmap {
     int read_fault, write_fault, read_errno;
     unsigned int read_fault_nth, write_fault_nth;
 };
+static void (*observe_write)(unsigned int addr, unsigned int val);
 static int regmap_read(struct regmap *m, unsigned int addr, unsigned int *val)
 {
     assert(addr < ARRAY_SIZE(m->regs)); m->reads[addr]++;
@@ -128,7 +139,10 @@ static int regmap_write(struct regmap *m, unsigned int addr, unsigned int val)
     if ((int)addr == m->write_fault &&
         (!m->write_fault_nth || m->writes[addr] == m->write_fault_nth))
         return -EIO;
-    m->regs[addr] = val; return 0;
+    m->regs[addr] = val;
+    if (observe_write)
+        observe_write(addr, val);
+    return 0;
 }
 static int regmap_update_bits(struct regmap *m, unsigned int addr,
                               unsigned int mask, unsigned int val)
@@ -712,6 +726,7 @@ static void ov_cases(void)
         }
     }
 }
+static void probe_until_iio(const struct smb_variant *variant);
 static void recharge_cases(void)
 {
     const struct smb_variant *variants[] = { &pmi8998_variant, &pm8150b_variant };
@@ -720,7 +735,7 @@ static void recharge_cases(void)
         for (unsigned int initial = 0; initial <= 0xff; initial++) {
             reset(variants[i]);
             map.regs[0x51] = initial; map.regs[0x6b] = initial;
-            assert(probe_disable_charging(&chip) == 0);
+            probe_until_iio(variants[i]);
             if (chip.gen == SMB5) assert(map.regs[0x51] == initial);
             else assert(map.regs[0x51] == (initial & ~BIT(7)));
             assert(smb_init_hw(&chip, chip.variant->init_seq, chip.variant->init_seq_len) == 0);
@@ -861,6 +876,7 @@ static void rtc_cases(void)
     rtc.use_uefi = false;
     assert(pm8xxx_rtc_update_offset(&rtc, raw_seconds) == -ENODEV);
 }
+static void probe_safety_cases(void);
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -876,6 +892,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "pd-type")) pd_type_cases(usb_types);
     else if (!strcmp(argv[1], "usb-input-lifetime")) usb_input_lifetime_cases();
     else if (!strcmp(argv[1], "aicl-errors")) aicl_error_cases();
+    else if (!strcmp(argv[1], "probe")) probe_safety_cases();
     else if (!strcmp(argv[1], "health")) health_cases();
     else if (!strcmp(argv[1], "ov")) ov_cases();
     else if (!strcmp(argv[1], "recharge")) recharge_cases();
@@ -889,6 +906,201 @@ int main(int argc, char **argv)
 }
 '''
 
+
+PROBE_SUPPLIERS = r'''
+struct platform_device { struct device dev; const char *name; };
+struct power_supply_config { void *drv_data, *fwnode; };
+struct power_supply_desc { const char *name; };
+struct power_supply_battery_info {
+    int constant_charge_current_max_ua, constant_charge_voltage_max_uv, voltage_max_design_uv;
+};
+static const struct power_supply_desc smb_psy_desc;
+#define GFP_KERNEL 0
+#define IRQF_ONESHOT 1
+#define ERR_PTR(e) ((void *)(intptr_t)(e))
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define to_platform_device(d) container_of(d, struct platform_device, dev)
+#define INIT_DELAYED_WORK(w, fn) (probe_work_initialized = true)
+static const struct smb_variant *probe_variant;
+static struct { void (*action)(void *); void *data; } probe_actions[4];
+static int probe_depth, probe_iio, probe_irqs, probe_on;
+static bool probe_work_initialized, probe_published;
+static bool fail_iio, fail_register, fail_irq, fail_wake;
+static struct power_supply_desc probe_desc;
+
+static void record_action(void (*action)(void *), void *data)
+{
+    assert(probe_depth < ARRAY_SIZE(probe_actions));
+    probe_actions[probe_depth++] = (typeof(probe_actions[0])){ action, data };
+}
+
+static void record_charge_write(unsigned int addr, unsigned int val)
+{
+    if (addr != CHARGING_ENABLE_CMD || !(val & CHARGING_ENABLE_CMD_BIT))
+        return;
+    probe_on++;
+    assert(probe_published && probe_irqs >= 3 && !chip.ready);
+    assert(map.writes[FAST_CHARGE_CURRENT_CFG] && map.writes[FLOAT_VOLTAGE_CFG]);
+    assert(map.writes[AICL_RERUN_TIME_CFG] && map.writes[USBIN_CURRENT_LIMIT_CFG]);
+}
+
+static void *devm_kzalloc(struct device *d, size_t size, int flags)
+{
+    if (size == sizeof(chip)) {
+        memset(&chip, 0, sizeof(chip));
+        return &chip;
+    }
+    assert(size == sizeof(probe_desc));
+    return &probe_desc;
+}
+static struct regmap *dev_get_regmap(struct device *d, void *unused) { return &map; }
+static const void *device_get_match_data(struct device *d) { return probe_variant; }
+static void mutex_init(struct mutex *m) { m->held = false; }
+static void *dev_fwnode(struct device *d) { return d; }
+static const char *devm_kasprintf(struct device *d, int flags, const char *fmt, const char *name)
+{
+    return name;
+}
+static struct iio_channel *devm_iio_channel_get(struct device *d, const char *name)
+{
+    assert(!(map.regs[CHARGING_ENABLE_CMD] & CHARGING_ENABLE_CMD_BIT));
+    assert(!strcmp(name, probe_iio++ ? "usbin_i" : "usbin_v"));
+    return fail_iio ? ERR_PTR(-EIO) : (void *)d;
+}
+static void unpublish_supply(void *data)
+{
+    assert(chip.status_change_work.disabled);
+    probe_published = false;
+}
+static struct power_supply *devm_power_supply_register(struct device *d,
+                    struct power_supply_desc *desc, struct power_supply_config *cfg)
+{
+    assert(probe_iio == 2 && probe_work_initialized && !chip.ready);
+    assert(!(map.regs[CHARGING_ENABLE_CMD] & CHARGING_ENABLE_CMD_BIT));
+    assert(map.writes[WD_CFG] && !(map.regs[WD_CFG] & SMB_WATCHDOG_ENABLE_MASK));
+    if (fail_register)
+        return ERR_PTR(-EIO);
+    probe_published = true;
+    record_action(unpublish_supply, &psy);
+    psy.drv_data = cfg->drv_data;
+    return &psy;
+}
+static int power_supply_get_battery_info(struct power_supply *p,
+                                         struct power_supply_battery_info **info)
+{
+    static struct power_supply_battery_info pack = { 1800000, 4200000, 4200000 };
+    assert(probe_published);
+    *info = &pack;
+    return 0;
+}
+static void power_supply_put_battery_info(struct power_supply *p,
+                                         struct power_supply_battery_info *info) {}
+static int platform_get_irq_byname_optional(struct platform_device *p, const char *name)
+{
+    return fail_irq ? -EIO : probe_irqs + 1;
+}
+static int devm_request_threaded_irq(struct device *d, int irq, void *top,
+                        irqreturn_t (*handler)(int, void *), int flags, const char *name, void *data)
+{
+    assert(probe_published && !chip.ready);
+    assert(!(map.regs[CHARGING_ENABLE_CMD] & CHARGING_ENABLE_CMD_BIT));
+    assert(irq == ++probe_irqs && data == &chip && handler);
+    return 0;
+}
+static irqreturn_t smb_handle_usb_icl_change(int irq, void *data) { return IRQ_HANDLED; }
+static void devm_device_init_wakeup(struct device *d) {}
+static int devm_pm_set_wake_irq(struct device *d, int irq)
+{
+    assert(irq && irq == chip.cable_irq);
+    return fail_wake ? -EIO : 0;
+}
+'''
+
+PROBE_CASES = r'''
+static void probe_until_iio(const struct smb_variant *variant)
+{
+    struct device parent = {};
+    struct platform_device pdev = { .dev.parent = &parent, .name = "fixture" };
+
+    probe_variant = variant;
+    probe_depth = probe_iio = 0;
+    fail_iio = true;
+    probe_add_action = record_action;
+    assert(smb_probe(&pdev) == -EIO && probe_iio == 1 && probe_depth == 1);
+    probe_actions[0].action(probe_actions[0].data);
+    chip.dev = &dev;
+    probe_add_action = NULL;
+    fail_iio = false;
+}
+
+static void probe_safety_cases(void)
+{
+    const struct smb_variant *variants[] = { &pmi8998_variant, &pm8150b_variant };
+    enum {
+        OK, DISABLE_FAIL, IIO_FAIL, INIT_FAIL, PUBLISH_FAIL, FCC_FAIL,
+        PROTECTION_FAIL, IRQ_FAIL, WAKE_FAIL, AICL_FAIL, LIMIT_FAIL, ENABLE_FAIL,
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(variants); i++) {
+        for (int fault = OK; fault <= ENABLE_FAIL; fault++) {
+            struct device parent = {};
+            struct platform_device pdev = { .name = "fixture" };
+
+            reset(variants[i]);
+            pdev.dev = dev;
+            pdev.dev.parent = &parent;
+            probe_variant = variants[i];
+            probe_depth = probe_iio = probe_irqs = probe_on = 0;
+            probe_published = probe_work_initialized = false;
+            fail_iio = fault == IIO_FAIL;
+            fail_register = fault == PUBLISH_FAIL;
+            fail_irq = fault == IRQ_FAIL;
+            fail_wake = fault == WAKE_FAIL;
+            map.regs[CHARGING_ENABLE_CMD] = CHARGING_ENABLE_CMD_BIT;
+            map.regs[WD_CFG] = SMB_WATCHDOG_ENABLE_MASK;
+            observe_write = record_charge_write;
+            probe_add_action = record_action;
+
+            if (fault == DISABLE_FAIL || fault == ENABLE_FAIL) {
+                map.write_fault = CHARGING_ENABLE_CMD;
+                map.write_fault_nth = fault == DISABLE_FAIL ? 1 : 2;
+            } else if (fault == INIT_FAIL) {
+                map.write_fault = WD_CFG;
+            } else if (fault == FCC_FAIL) {
+                map.write_fault = FAST_CHARGE_CURRENT_CFG;
+            } else if (fault == PROTECTION_FAIL) {
+                map.read_fault = FLOAT_VOLTAGE_CFG;
+                map.read_fault_nth = 2;
+            } else if (fault == AICL_FAIL) {
+                map.write_fault = AICL_RERUN_TIME_CFG;
+                map.write_fault_nth = probe_variant->gen == SMB2 ? 2 : 1;
+            } else if (fault == LIMIT_FAIL) {
+                map.write_fault = USBIN_CURRENT_LIMIT_CFG;
+            }
+
+            int rc = smb_probe(&pdev);
+            if (fault == PROTECTION_FAIL)
+                assert(rc == -EIO && !probe_on);
+            assert(rc == (fault ? -EIO : 0));
+            assert(probe_on == (fault == OK));
+            assert(chip.ready == (fault == OK) && chip.probe_done == (fault == OK));
+            assert(queued == (fault == OK));
+            if (probe_published != (fault >= FCC_FAIL || fault == OK))
+                fprintf(stderr, "generation %d fault %d publication %d\n",
+                        chip.gen, fault, probe_published);
+            assert(probe_published == (fault >= FCC_FAIL || fault == OK));
+            while (probe_depth) {
+                probe_depth--;
+                probe_actions[probe_depth].action(probe_actions[probe_depth].data);
+            }
+            assert(!probe_published);
+            assert(!(map.regs[CHARGING_ENABLE_CMD] & CHARGING_ENABLE_CMD_BIT));
+        }
+    }
+    probe_add_action = NULL;
+    observe_write = NULL;
+}
+'''
 
 class PowerFixes(unittest.TestCase):
     @classmethod
@@ -932,11 +1144,6 @@ class PowerFixes(unittest.TestCase):
         if 'static void smb_retry_input_limit(' in source:
             pieces.append(function(source, 'smb_retry_input_limit'))
         probe = function(source, "smb_probe")
-        # Execute every CFG2 write in the probe, including the early disable.
-        start = probe.index("\trc = regmap_update_bits(")
-        end = probe.index("\n\t/*\n\t * Both IIO channels")
-        pieces.append("static int probe_disable_charging(struct smb_chip *chip)\n"
-                      "{\nint rc;\n" + probe[start:end] + "\nreturn 0;\n}")
         for name in ("smb2_init_seq", "smb5_init_seq"):
             pieces.append(declaration(source, "static const struct smb_init_register " + name))
         for name in ("pmi8998", "pm660", "pm8150b", "pm7250b"):
@@ -976,13 +1183,21 @@ class PowerFixes(unittest.TestCase):
                           function(source, 'smb_handle_usb_source_change'))
         for name in ("pm8xxx_rtc_write_offset", "pm8xxx_rtc_update_offset"):
             pieces.append(function((ROOT / "drivers/rtc/rtc-pm8xxx.c").read_text(), name))
-        pieces.append(CASES)
+        pieces.extend((CASES, PROBE_SUPPLIERS, function(source, "smb_init_irq"),
+                       probe, PROBE_CASES))
+        cls.probe = probe
         harness = Path(cls.workspace.name) / "power.c"
-        harness.write_text("\n\n".join(pieces))
-        cls.binary = harness.with_suffix("")
+        cls.harness = "\n\n".join(pieces)
+        cls.binary = cls.compile_harness(harness, cls.harness)
+
+    @staticmethod
+    def compile_harness(harness, source):
+        harness.write_text(source)
+        binary = harness.with_suffix("")
         run_command(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-parameter", "-Wno-sign-compare",
-                        str(harness), "-o", str(cls.binary)], check=True, timeout=60)
+                        str(harness), "-o", str(binary)], check=True, timeout=60)
+        return binary
 
     def run_case(self, case):
         run_command([str(self.binary), case], check=True)
@@ -1089,18 +1304,30 @@ printf 'pause -> %s -> shutdown requests=%s (stub)\n' "$bat_status" "$shutdown_c
         self.run_case("rtc")
 
     def test_probe_safety_order(self):
-        probe = function(SMB.read_text(), "smb_probe")
-        disable = probe.index("CHARGING_ENABLE_CMD_BIT, 0")
-        limits = probe.index("smb_set_fast_charge_current")
-        protection = probe.index("smb_check_charge_config")
-        enable = probe.index("CHARGING_ENABLE_CMD_BIT, CHARGING_ENABLE_CMD_BIT")
-        ready = probe.index("WRITE_ONCE(chip->ready, true)")
-        self.assertLess(disable, probe.index("devm_iio_channel_get"))
-        self.assertLess(disable, probe.index("devm_power_supply_register"))
-        self.assertLess(limits, protection)
-        self.assertLess(protection, enable)
-        self.assertLess(enable, ready)
-
+        self.run_case("probe")
+        early_disable = re.search(r'\trc = regmap_update_bits\([^;]+CHARGING_ENABLE_CMD_BIT, 0\);',
+                                  self.probe)[0]
+        check_protection = '\trc = smb_check_charge_config(chip);\n\tif (rc)'
+        init = re.search(r'\trc = smb_init_hw\([^;]+;\n\tif \(rc < 0\)\n\t\treturn rc;\n',
+                         self.probe)[0]
+        after_publish = '\t/* Only probe consumes battery metadata;'
+        for name, mutant, expected in (
+            ('initial disable',
+             self.probe.replace(early_disable, '\trc = 0;\n\tif (false)\n\t' + early_disable),
+             '!(map.regs[CHARGING_ENABLE_CMD] & CHARGING_ENABLE_CMD_BIT)'),
+            ('protection error',
+             self.probe.replace(check_protection, check_protection + '\n\t\trc = 0;\n\tif (rc)'),
+             'rc == -EIO && !probe_on'),
+            ('premature publication',
+             self.probe.replace(init, '').replace(after_publish, init + '\n' + after_publish),
+             'map.writes[WD_CFG] && !(map.regs[WD_CFG] & SMB_WATCHDOG_ENABLE_MASK)'),
+        ):
+            with self.subTest(name=name):
+                self.assertNotEqual(mutant, self.probe)
+                source = self.harness.replace(self.probe, mutant)
+                self.assertNotEqual(source, self.harness)
+                binary = self.compile_harness(Path(self.workspace.name) / "probe-mutant.c", source)
+                fixture.run_fixture(binary, "probe", assertion=expected)
 
 
 class EntryBackendTests(unittest.TestCase):
