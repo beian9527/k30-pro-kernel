@@ -106,17 +106,6 @@ out:
 	return ret;
 }
 
-static bool phandle_exists(const struct device_node *np,
-			   const char *phandle_name, int index)
-{
-	struct device_node *parse_np = of_parse_phandle(np, phandle_name, index);
-
-	if (parse_np)
-		of_node_put(parse_np);
-
-	return parse_np != NULL;
-}
-
 #define MAX_PROP_SIZE 32
 int ufshcd_populate_vreg(struct device *dev, const char *name,
 			 struct ufs_vreg **out_vreg, bool skip_current)
@@ -124,6 +113,8 @@ int ufshcd_populate_vreg(struct device *dev, const char *name,
 	char prop_name[MAX_PROP_SIZE];
 	struct ufs_vreg *vreg = NULL;
 	struct device_node *np = dev->of_node;
+	struct device_node *supply;
+	int len;
 
 	if (!np) {
 		dev_err(dev, "%s: non DT initialization\n", __func__);
@@ -131,17 +122,16 @@ int ufshcd_populate_vreg(struct device *dev, const char *name,
 	}
 
 	snprintf(prop_name, MAX_PROP_SIZE, "%s-supply", name);
-	if (!phandle_exists(np, prop_name, 0)) {
-		/*
-		 * Boards such as sm8250 keep the HBA rail always-on and leave
-		 * the supply out of the DT on purpose; that is a valid
-		 * configuration, not something worth an info-level message on
-		 * every boot.
-		 */
-		dev_dbg(dev, "%s: Unable to find %s regulator, assuming enabled\n",
-				__func__, prop_name);
+	/* An omitted supply is assumed to be always on. */
+	if (!of_find_property(np, prop_name, &len))
 		goto out;
+
+	supply = len == sizeof(__be32) ? of_parse_phandle(np, prop_name, 0) : NULL;
+	if (!supply) {
+		dev_err(dev, "Invalid %s phandle in %pOF\n", prop_name, np);
+		return -EINVAL;
 	}
+	of_node_put(supply);
 
 	vreg = devm_kzalloc(dev, sizeof(*vreg), GFP_KERNEL);
 	if (!vreg)
