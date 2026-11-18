@@ -132,6 +132,7 @@ struct packet_router {
     struct workqueue_struct *rxwq;
     int rx_lock;
     int svcs_idr;
+    int svcs_srcu;
     void *pdr;
     bool rx_enabled;
 };
@@ -162,6 +163,7 @@ static void queue_work(struct workqueue_struct *wq, struct work_struct *work) {
 }
 static void flush_work(struct work_struct *work) { work->pending = 0; }
 static void idr_destroy(int *idr) {}
+static void cleanup_srcu_struct(int *srcu) {}
 static void destroy_workqueue(struct workqueue_struct *wq) {
     assert(!wq->destroyed);
     wq->destroyed = true;
@@ -407,6 +409,91 @@ class RestFixes(unittest.TestCase):
     def test_apr_rx_lifetime(self):
         check_apr_rx_lifetime()
 
+    def test_apr_route_binding(self):
+        path = "drivers/soc/qcom/apr.c"
+        run_c(COMMON + r'''
+#include <stddef.h>
+struct apr_hdr { unsigned hdr_field, pkt_size, src_domain, dest_domain,
+                 src_svc, dest_svc; };
+struct apr_resp_pkt { struct apr_hdr hdr; int payload_size; void *payload; };
+struct apr_rx_buf { int len; struct apr_hdr buf[1]; };
+struct apr_device;
+struct apr_driver {
+    int (*probe)(struct apr_device *);
+    void (*remove)(struct apr_device *);
+    int (*callback)(struct apr_device *, const struct apr_resp_pkt *);
+    void *gpr_callback;
+};
+struct device { struct apr_driver *driver; struct device *parent; void *data; };
+struct packet_router;
+struct pkt_router_svc { int id; struct device *dev; void *callback; };
+struct apr_device { struct device dev; struct pkt_router_svc svc;
+                    const struct apr_driver *driver; };
+struct packet_router { struct device *dev; struct pkt_router_svc *svcs_idr;
+                       int svcs_lock, svcs_srcu; };
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define to_apr_device(p) container_of(p, struct apr_device, dev)
+#define svc_to_apr_device(p) container_of(p, struct apr_device, svc)
+#define to_apr_driver(p) (p)
+#define APR_HDR_SIZE sizeof(struct apr_hdr)
+#define APR_HDR_FIELD_SIZE_BYTES(f) APR_HDR_SIZE
+#define APR_HDR_FIELD_MT(f) 0
+#define APR_HDR_FIELD_VER(f) 0
+#define APR_PKT_VER 0
+#define APR_MSG_TYPE_MAX 4
+#define APR_DOMAIN_MAX 8
+#define APR_SVC_MAX 16
+#define spin_lock(x) ((void)(x))
+#define spin_unlock(x) ((void)(x))
+#define spin_lock_irqsave(lock, flags) ((flags) = 0)
+#define spin_unlock_irqrestore(lock, flags) ((void)(flags))
+#define dev_get_drvdata(dev) ((dev)->data)
+static struct pkt_router_svc *idr_find(struct pkt_router_svc **idr, int id) {
+    return *idr && (*idr)->id == id ? *idr : NULL;
+}
+static void idr_remove(struct pkt_router_svc **idr, int id) { *idr = NULL; }
+static int srcu_read_lock(int *srcu) { (*srcu)++; return 0; }
+static void srcu_read_unlock(int *srcu, int idx) { (*srcu)--; }
+static int drained;
+static void synchronize_srcu(int *srcu) { assert(!*srcu); drained++; }
+''' + function(path, "apr_do_rx_callback") + function(path, "apr_device_probe") +
+              function(path, "apr_device_remove") + r'''
+static struct packet_router apr;
+static struct apr_rx_buf packet = { .len = APR_HDR_SIZE, .buf = {{ .pkt_size = APR_HDR_SIZE }} };
+static int delivered, probe_status;
+static int callback(struct apr_device *adev, const struct apr_resp_pkt *resp) {
+    assert(apr.svcs_srcu == 1 && resp->payload == NULL);
+    delivered++;
+    return 0;
+}
+static int probe(struct apr_device *adev) {
+    assert(apr_do_rx_callback(&apr, &packet) == -EINVAL);
+    return probe_status;
+}
+static void remove_device(struct apr_device *adev) {
+    assert(drained && apr_do_rx_callback(&apr, &packet) == -EINVAL);
+}
+int main(void) {
+    struct apr_driver driver = { .probe = probe, .remove = remove_device,
+                                 .callback = callback };
+    struct device parent = { .driver = &driver, .data = &apr };
+    struct apr_device adev = { .dev = { .parent = &parent, .driver = &driver },
+                               .svc = { .dev = &parent } };
+    apr.dev = &parent;
+    apr.svcs_idr = &adev.svc;
+    probe_status = -EAGAIN;
+    assert(apr_device_probe(&adev.dev) == -EAGAIN);
+    assert(apr_do_rx_callback(&apr, &packet) == -EINVAL && !delivered);
+    probe_status = 0;
+    assert(!apr_device_probe(&adev.dev));
+    assert(!apr_do_rx_callback(&apr, &packet) && delivered == 1);
+    apr_device_remove(&adev.dev);
+    assert(apr.svcs_idr == &adev.svc);
+    assert(!apr_device_probe(&adev.dev));
+    assert(!apr_do_rx_callback(&apr, &packet) && delivered == 2);
+}
+''')
+
 
     def test_runner_preserves_input_and_failure_output(self):
         command = [sys.executable, "-c", "import sys; "
@@ -537,9 +624,10 @@ int main(void) {
 struct apr_device;
 struct apr_driver { void (*remove)(struct apr_device *); };
 struct device { struct apr_driver *driver; struct device *parent; void *data; };
-struct pkt_router_svc { int id; };
-struct apr_device { struct device dev; struct pkt_router_svc svc; const char *service_path; };
-struct packet_router { int svcs_lock; struct pkt_router_svc *svcs_idr; };
+struct pkt_router_svc { int id; void *callback; };
+struct apr_device { struct device dev; struct pkt_router_svc svc; const char *service_path;
+                    const struct apr_driver *driver; };
+struct packet_router { int svcs_lock, svcs_srcu; struct pkt_router_svc *svcs_idr; };
 #define to_apr_device(p) container_of(p,struct apr_device,dev)
 #define to_apr_driver(p) (p)
 #define dev_get_drvdata(p) ((p)->data)
@@ -550,6 +638,7 @@ static struct pkt_router_svc *idr_find(struct pkt_router_svc **idr, int id) {
     return *idr && (*idr)->id == id ? *idr : NULL;
 }
 static void idr_remove(struct pkt_router_svc **idr,int id) { *idr=NULL; }
+static void synchronize_srcu(int *srcu) { assert(!*srcu); }
 static void device_unregister(struct device *dev);
 '''
         route += function("drivers/soc/qcom/apr.c", "apr_device_remove") + r'''

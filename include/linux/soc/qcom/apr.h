@@ -125,7 +125,6 @@ struct gpr_ibasic_rsp_accepted_t {
 typedef int (*gpr_port_cb) (const struct gpr_resp_pkt *d, void *priv, int op);
 struct packet_router;
 struct pkt_router_svc {
-	struct device *dev;
 	gpr_port_cb callback;
 	struct packet_router *pr;
 	spinlock_t lock;
@@ -142,6 +141,7 @@ struct apr_device {
 	uint32_t	version;
 	char name[APR_NAME_SIZE];
 	const char *service_path;
+	const struct apr_driver *driver;
 	struct pkt_router_svc svc;
 	struct list_head node;
 };

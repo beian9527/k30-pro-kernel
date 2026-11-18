@@ -6,6 +6,7 @@
 #include <linux/module.h>
 #include <linux/device.h>
 #include <linux/spinlock.h>
+#include <linux/srcu.h>
 #include <linux/idr.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
@@ -28,6 +29,7 @@ struct packet_router {
 	struct rpmsg_endpoint *ch;
 	struct device *dev;
 	spinlock_t svcs_lock;
+	struct srcu_struct svcs_srcu;
 	struct idr svcs_idr;
 	int dest_domain_id;
 	int type;
@@ -86,6 +88,9 @@ void gpr_free_port(gpr_port_t *port)
 	idr_remove(&gpr->svcs_idr, port->id);
 	spin_unlock_irqrestore(&gpr->svcs_lock, flags);
 
+	/* Dispatch is ordered, so a callback can release its own port. */
+	if (current_work() != &gpr->rx_work)
+		synchronize_srcu(&gpr->svcs_srcu);
 	kfree(port);
 }
 EXPORT_SYMBOL_GPL(gpr_free_port);
@@ -106,7 +111,6 @@ gpr_port_t *gpr_alloc_port(struct apr_device *gdev, struct device *dev,
 	svc->callback = cb;
 	svc->pr = pr;
 	svc->priv = priv;
-	svc->dev = dev;
 	spin_lock_init(&svc->lock);
 
 	spin_lock(&pr->svcs_lock);
@@ -199,13 +203,14 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 {
 	uint16_t hdr_size, msg_type, ver, svc_id;
 	struct pkt_router_svc *svc;
-	struct apr_device *adev;
-	struct apr_driver *adrv = NULL;
+	struct apr_device *adev = NULL;
+	const struct apr_driver *adrv = NULL;
 	struct apr_resp_pkt resp = {};
 	struct apr_hdr *hdr;
 	unsigned long flags;
 	void *buf = abuf->buf;
 	int len = abuf->len;
+	int idx;
 
 	if (len < (int)APR_HDR_SIZE) {
 		dev_err(apr->dev, "APR: Short packet received:%d\n", len);
@@ -243,15 +248,17 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 	}
 
 	svc_id = hdr->dest_svc;
+	idx = srcu_read_lock(&apr->svcs_srcu);
 	spin_lock_irqsave(&apr->svcs_lock, flags);
 	svc = idr_find(&apr->svcs_idr, svc_id);
-	if (svc && svc->dev->driver) {
+	if (svc) {
 		adev = svc_to_apr_device(svc);
-		adrv = to_apr_driver(adev->dev.driver);
+		adrv = adev->driver;
 	}
 	spin_unlock_irqrestore(&apr->svcs_lock, flags);
 
-	if (!adrv || !adev) {
+	if (!adrv || !adrv->callback) {
+		srcu_read_unlock(&apr->svcs_srcu, idx);
 		dev_err(apr->dev, "APR: service is not registered (%d)\n",
 			svc_id);
 		return -EINVAL;
@@ -268,6 +275,7 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 		resp.payload = buf + hdr_size;
 
 	adrv->callback(adev, &resp);
+	srcu_read_unlock(&apr->svcs_srcu, idx);
 
 	return 0;
 }
@@ -277,10 +285,12 @@ static int gpr_do_rx_callback(struct packet_router *gpr, struct apr_rx_buf *abuf
 	uint16_t hdr_size, ver;
 	struct pkt_router_svc *svc = NULL;
 	struct gpr_resp_pkt resp;
+	gpr_port_cb callback = NULL;
 	struct gpr_hdr *hdr;
 	unsigned long flags;
 	void *buf = abuf->buf;
 	int len = abuf->len;
+	int idx;
 
 	hdr = buf;
 	ver = hdr->version;
@@ -308,19 +318,23 @@ static int gpr_do_rx_callback(struct packet_router *gpr, struct apr_rx_buf *abuf
 	if (resp.payload_size > 0)
 		resp.payload = buf + (hdr_size *  4);
 
-
+	idx = srcu_read_lock(&gpr->svcs_srcu);
 	spin_lock_irqsave(&gpr->svcs_lock, flags);
 	svc = idr_find(&gpr->svcs_idr, hdr->dest_port);
+	if (svc)
+		callback = svc->callback;
 	spin_unlock_irqrestore(&gpr->svcs_lock, flags);
 
 	if (!svc) {
+		srcu_read_unlock(&gpr->svcs_srcu, idx);
 		dev_err(gpr->dev, "GPR: Port(%x) is not registered\n",
 			hdr->dest_port);
 		return -EINVAL;
 	}
 
-	if (svc->callback)
-		svc->callback(&resp, svc->priv, 0);
+	if (callback)
+		callback(&resp, svc->priv, 0);
+	srcu_read_unlock(&gpr->svcs_srcu, idx);
 
 	return 0;
 }
@@ -377,12 +391,17 @@ static int apr_device_match(struct device *dev, const struct device_driver *drv)
 static int apr_device_probe(struct device *dev)
 {
 	struct apr_device *adev = to_apr_device(dev);
-	struct apr_driver *adrv = to_apr_driver(dev->driver);
+	const struct apr_driver *adrv = to_apr_driver(dev->driver);
+	struct packet_router *apr = dev_get_drvdata(dev->parent);
 	int ret;
 
 	ret = adrv->probe(adev);
-	if (!ret)
+	if (!ret) {
+		spin_lock(&apr->svcs_lock);
+		adev->driver = adrv;
 		adev->svc.callback = adrv->gpr_callback;
+		spin_unlock(&apr->svcs_lock);
+	}
 
 	return ret;
 }
@@ -390,14 +409,17 @@ static int apr_device_probe(struct device *dev)
 static void apr_device_remove(struct device *dev)
 {
 	struct apr_device *adev = to_apr_device(dev);
-	struct apr_driver *adrv = to_apr_driver(dev->driver);
-	struct packet_router *apr = dev_get_drvdata(adev->dev.parent);
+	const struct apr_driver *adrv = to_apr_driver(dev->driver);
+	struct packet_router *apr = dev_get_drvdata(dev->parent);
+
+	spin_lock(&apr->svcs_lock);
+	adev->driver = NULL;
+	adev->svc.callback = NULL;
+	spin_unlock(&apr->svcs_lock);
+	synchronize_srcu(&apr->svcs_srcu);
 
 	if (adrv->remove)
 		adrv->remove(adev);
-	spin_lock(&apr->svcs_lock);
-	idr_remove(&apr->svcs_idr, adev->svc.id);
-	spin_unlock(&apr->svcs_lock);
 }
 
 static int apr_uevent(const struct device *dev, struct kobj_uevent_env *env)
@@ -439,7 +461,6 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 	svc->id = svc_id;
 	svc->pr = apr;
 	svc->priv = adev;
-	svc->dev = dev;
 	spin_lock_init(&svc->lock);
 
 	adev->domain_id = domain_id;
@@ -578,19 +599,13 @@ static int apr_remove_device(struct device *dev, void *svc_path)
 	struct apr_device *adev = to_apr_device(dev);
 	struct packet_router *apr = dev_get_drvdata(dev->parent);
 
-	if (svc_path && adev->service_path && strcmp(adev->service_path, svc_path))
+	if (svc_path && (!adev->service_path || strcmp(adev->service_path, svc_path)))
 		return 0;
 
-	device_unregister(dev);
-
-	/*
-	 * The child iterator still holds a reference. Unbound devices do not
-	 * run apr_device_remove(), so their route can remain.
-	 */
 	spin_lock(&apr->svcs_lock);
-	if (idr_find(&apr->svcs_idr, adev->svc.id) == &adev->svc)
-		idr_remove(&apr->svcs_idr, adev->svc.id);
+	idr_remove(&apr->svcs_idr, adev->svc.id);
 	spin_unlock(&apr->svcs_lock);
+	device_unregister(dev);
 
 	return 0;
 }
@@ -628,6 +643,7 @@ static void apr_remove(struct rpmsg_device *rpdev)
 	spin_unlock_irqrestore(&apr_rx_lock, flags);
 	destroy_workqueue(apr->rxwq);
 	idr_destroy(&apr->svcs_idr);
+	cleanup_srcu_struct(&apr->svcs_srcu);
 }
 
 static int apr_probe(struct rpmsg_device *rpdev)
@@ -666,11 +682,15 @@ static int apr_probe(struct rpmsg_device *rpdev)
 	}
 	INIT_WORK(&apr->rx_work, apr_rxwq);
 
+	ret = init_srcu_struct(&apr->svcs_srcu);
+	if (ret)
+		goto destroy_wq;
+
 	apr->pdr = pdr_handle_alloc(apr_pd_status, apr);
 	if (IS_ERR(apr->pdr)) {
 		dev_err(dev, "Failed to init PDR handle\n");
 		ret = PTR_ERR(apr->pdr);
-		goto destroy_wq;
+		goto cleanup_srcu;
 	}
 
 	INIT_LIST_HEAD(&apr->rx_list);
@@ -692,6 +712,8 @@ static int apr_probe(struct rpmsg_device *rpdev)
 
 	return 0;
 
+cleanup_srcu:
+	cleanup_srcu_struct(&apr->svcs_srcu);
 destroy_wq:
 	destroy_workqueue(apr->rxwq);
 	return ret;
