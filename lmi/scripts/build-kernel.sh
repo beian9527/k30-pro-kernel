@@ -20,7 +20,8 @@
 #   --ledger <path>          override kernel-abi.ledger path
 #   --force-ledger-bypass    bypass git commit and .config sha256 assertion (debug only)
 #   --check-ledger           validate git commit & .config against ledger and exit
-#   --dry-run                prepare configs and run assertions without compiling
+#   --dry-run                validate in a temporary build directory;
+#                            write .config to -O only if no build is complete
 #   --ccache                 prefix the compiler with ccache
 #   -h, --help               display this help and exit
 #
@@ -374,7 +375,15 @@ if [ -f "$OUT_DIR/.build-arch" ]; then
 		exit 1
 	fi
 fi
-echo "$ARCH" > "$OUT_DIR/.build-arch"
+if [ "$DRY_RUN" -eq 1 ]; then
+	REQUESTED_OUT="$OUT_DIR"
+	OUT_DIR="$(mktemp -d "$REQUESTED_OUT/.lmi-dry-run.XXXXXX")"
+	trap 'rm -rf "$OUT_DIR"' EXIT
+else
+	# Invalidate the previous build before Kconfig can change its inputs.
+	rm -f "$OUT_DIR/.build-complete"
+	echo "$ARCH" > "$OUT_DIR/.build-arch"
+fi
 
 echo "== defconfig =="
 make O="$OUT_DIR" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" defconfig
@@ -543,16 +552,15 @@ PYFW
 
 if [ $DRY_RUN -eq 1 ]; then
 	lmi_check_source_state "$REPO_ROOT" "$BYPASS_LEDGER" "$INITIAL_SOURCE_COMMIT"
+	CONFIG_HASH="$("${LEDGER_CLI[@]}" hash-config "$OUT_DIR/.config" --abi "$CURRENT_ABI")"
+	if [ ! -e "$REQUESTED_OUT/.build-complete" ]; then
+		mv "$OUT_DIR/.config" "$REQUESTED_OUT/.config"
+	fi
 	echo "== Dry-run completed: all configs, ABI gates, and ledger assertions evaluated successfully =="
-	echo "   .config sha256 (normalized): $(python3 "$REPO_ROOT/lmi/scripts/kernel_ledger.py" hash-config "$OUT_DIR/.config" --abi "$CURRENT_ABI")"
+	echo "   .config sha256 (normalized): $CONFIG_HASH"
 	echo "   Register this value as CONFIG_SHA256 for the next ABI in configs/kernel-abi.ledger."
 	exit 0
 fi
-
-# A previous successful stamp must not survive into this attempt.  It is
-# removed only here, after the dry-run exit above, so --dry-run never destroys
-# the stamp of a good build (packaging would then reject the artifacts).
-rm -f "$OUT_DIR/.build-complete"
 
 echo "== building =="
 # LOCALVERSION= is not optional - see the comment at the top.

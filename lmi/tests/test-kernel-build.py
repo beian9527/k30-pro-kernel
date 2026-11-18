@@ -31,7 +31,12 @@ if 'kernelversion' in args:
 out = Path(next(a[2:] for a in args if a.startswith('O=')))
 if 'defconfig' in args:
     (out / '.config').write_text('CONFIG_LOCALVERSION=""\nCONFIG_EXTRA_FIRMWARE=""\n')
-elif 'olddefconfig' not in args:
+    if os.environ.get('LMI_TEST_CONFIG_FAIL') == 'defconfig':
+        sys.exit(74)
+elif 'olddefconfig' in args:
+    if os.environ.get('LMI_TEST_CONFIG_FAIL') == 'olddefconfig':
+        sys.exit(75)
+else:
     suffix = re.search(r'^CONFIG_LOCALVERSION="(.*)"$',
                        (out / '.config').read_text(), re.M)[1]
     release = '7.3.3' + suffix
@@ -246,6 +251,31 @@ class KernelBuildTests(unittest.TestCase):
         self.ok(self.build(env=env))
         self.assertIn(b'build_version=7', image.read_bytes())
 
+    def test_dry_run_preserves_completed_output(self):
+        self.ok(self.build())
+        protected = ('.config', '.build-complete', '.payload-manifest.json')
+        before = {name: (self.out / name).read_bytes() for name in protected}
+        fragment = self.base / 'dry-run.config'
+        fragment.write_text('CONFIG_FIXTURE=y\n')
+        for stage, status in (('', 0), ('defconfig', 74), ('olddefconfig', 75)):
+            with self.subTest(stage=stage):
+                result = self.build('--dry-run', '--force-ledger-bypass',
+                                    '-c', str(fragment),
+                                    env=dict(self.env, LMI_TEST_CONFIG_FAIL=stage))
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                for name, content in before.items():
+                    self.assertEqual((self.out / name).read_bytes(), content, name)
+                self.ok(self.package())
+
+    def test_real_build_invalidates_stamp_before_config_generation(self):
+        for stage, status in (('defconfig', 74), ('olddefconfig', 75)):
+            with self.subTest(stage=stage):
+                self.ok(self.build())
+                result = self.build(env=dict(self.env, LMI_TEST_CONFIG_FAIL=stage))
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertFalse((self.out / '.build-complete').exists())
+                self.assert_rejected(self.package(), '.build-complete')
+
     def test_debug_build_cannot_become_verified_by_restoring_source(self):
         self.ok(self.build('--force-ledger-bypass'))
         self.assertEqual(self.stamp()['verified'], '0')
@@ -432,6 +462,7 @@ class KernelBuildTests(unittest.TestCase):
             with self.subTest(initrd=initrd):
                 args = []
                 if initrd == 'No':
+                    self.out = self.base / 'build without initrd'
                     fragment = self.base / 'no-initrd.config'
                     fragment.write_text('# CONFIG_BLK_DEV_INITRD is not set\n')
                     args = ['-c', str(fragment)]
