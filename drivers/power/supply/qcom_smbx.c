@@ -239,6 +239,7 @@ enum smb_generation {
 #define DCP_CURRENT_UA					1500000
 
 #define SMB_APSD_MAX_RETRIES				3
+#define SMB_APSD_POLL_MS				30000
 
 /* AICL rerun interval encoding for AICL_RERUN_TIME_CFG */
 #define AICL_RERUN_TIME_3S				0x0
@@ -291,6 +292,7 @@ struct smb_init_register {
  * @status_retries:	Consecutive failures to reconcile the input current limit
  * @status_change_work: Worker to handle plug/unplug events
  * @cable_irq:		USB plugin IRQ
+ * @apsd_irq:		Optional USB source detection IRQ
  * @usb_in_i_chan:	USB_IN current measurement channel
  * @usb_in_v_chan:	USB_IN voltage measurement channel
  * @chg_psy:		Charger power supply instance
@@ -315,6 +317,7 @@ struct smb_chip {
 
 	struct delayed_work status_change_work;
 	int cable_irq;
+	int apsd_irq;
 
 	struct iio_channel *usb_in_i_chan;
 	struct iio_channel *usb_in_v_chan;
@@ -834,6 +837,14 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 	return rc;
 }
 
+static void smb_schedule_status_retry(struct smb_chip *chip)
+{
+	schedule_delayed_work(&chip->status_change_work,
+		msecs_to_jiffies(min(1000U << chip->status_retries, 60000U)));
+	if (chip->status_retries < 6)
+		chip->status_retries++;
+}
+
 static void smb_retry_input_limit(struct smb_chip *chip)
 {
 	int rc;
@@ -843,10 +854,7 @@ static void smb_retry_input_limit(struct smb_chip *chip)
 	if (rc < 0)
 		dev_err_ratelimited(chip->dev, "Couldn't suspend input: %d\n", rc);
 
-	schedule_delayed_work(&chip->status_change_work,
-		msecs_to_jiffies(min(1000U << chip->status_retries, 60000U)));
-	if (chip->status_retries < 6)
-		chip->status_retries++;
+	smb_schedule_status_retry(chip);
 }
 
 /*
@@ -934,25 +942,31 @@ static void smb_status_change_work(struct work_struct *work)
 		dev_err_ratelimited(chip->dev, "Couldn't set input current: %d\n", rc);
 		goto suspend_input;
 	}
-	chip->status_retries = 0;
 
 	if (!state.apsd_pending) {
 		chip->apsd_retries = 0;
-	} else if (chip->apsd_retries <= SMB_APSD_MAX_RETRIES) {
-		if (chip->apsd_retries++ == SMB_APSD_MAX_RETRIES) {
-			dev_warn(chip->dev, "APSD timed out; retaining safe input limit\n");
-			goto out_notify;
-		}
+	} else if (chip->apsd_retries < SMB_APSD_MAX_RETRIES) {
+		unsigned int attempt = chip->apsd_retries++;
+
 		rc = regmap_write_bits(chip->regmap, chip->base + CMD_APSD,
 				       APSD_RERUN_BIT, APSD_RERUN_BIT);
 		if (rc < 0) {
 			dev_err(chip->dev, "Couldn't rerun APSD: %d\n", rc);
-			chip->apsd_retries = SMB_APSD_MAX_RETRIES + 1;
+			smb_schedule_status_retry(chip);
 			goto out_notify;
 		}
 		schedule_delayed_work(&chip->status_change_work,
-			msecs_to_jiffies(1000 << (chip->apsd_retries - 1)));
+				      msecs_to_jiffies(1000U << attempt));
+	} else {
+		if (chip->apsd_retries == SMB_APSD_MAX_RETRIES) {
+			chip->apsd_retries++;
+			dev_warn(chip->dev, "APSD timed out; retaining safe input limit\n");
+		}
+		if (!chip->apsd_irq)
+			schedule_delayed_work(&chip->status_change_work,
+					      msecs_to_jiffies(SMB_APSD_POLL_MS));
 	}
+	chip->status_retries = 0;
 	goto out_notify;
 
 suspend_input:
@@ -1236,6 +1250,15 @@ static irqreturn_t smb_handle_usb_icl_change(int irq, void *data)
 	struct smb_chip *chip = data;
 
 	power_supply_changed(chip->chg_psy);
+
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t smb_handle_usb_source_change(int irq, void *data)
+{
+	struct smb_chip *chip = data;
+
+	mod_delayed_work(system_percpu_wq, &chip->status_change_work, 0);
 
 	return IRQ_HANDLED;
 }
@@ -1631,14 +1654,16 @@ static void smb5_release_usb_input(void *data)
 }
 
 static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
-			irqreturn_t (*handler)(int irq, void *data))
+			irqreturn_t (*handler)(int irq, void *data), bool optional)
 {
 	int irqnum;
 	int rc;
 
-	irqnum = platform_get_irq_byname(to_platform_device(chip->dev), name);
+	irqnum = platform_get_irq_byname_optional(to_platform_device(chip->dev), name);
+	if (irqnum == -ENXIO && optional)
+		return 0;
 	if (irqnum < 0)
-		return irqnum;
+		return dev_err_probe(chip->dev, irqnum, "Couldn't get irq %s\n", name);
 
 	rc = devm_request_threaded_irq(chip->dev, irqnum, NULL, handler,
 				       IRQF_ONESHOT, name, chip);
@@ -1802,17 +1827,22 @@ static int smb_probe(struct platform_device *pdev)
 	if (rc)
 		return dev_err_probe(chip->dev, rc, "Unsafe charger configuration\n");
 
-	rc = smb_init_irq(chip, &irq, "bat-ov", smb_handle_batt_overvoltage);
+	rc = smb_init_irq(chip, &irq, "bat-ov", smb_handle_batt_overvoltage, false);
 	if (rc < 0)
 		return rc;
 
 	rc = smb_init_irq(chip, &chip->cable_irq, "usb-plugin",
-			  smb_handle_usb_plugin);
+			  smb_handle_usb_plugin, false);
 	if (rc < 0)
 		return rc;
 
 	rc = smb_init_irq(chip, &irq, "usbin-icl-change",
-			  smb_handle_usb_icl_change);
+			  smb_handle_usb_icl_change, false);
+	if (rc < 0)
+		return rc;
+
+	rc = smb_init_irq(chip, &chip->apsd_irq, "usbin-src-change",
+			  smb_handle_usb_source_change, true);
 	if (rc < 0)
 		return rc;
 

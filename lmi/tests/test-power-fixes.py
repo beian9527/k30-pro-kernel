@@ -588,6 +588,9 @@ static void aicl_error_cases(void)
 static void apsd_cases(void)
 {
     reset(&pm8150b_variant); map.regs[APSD_STATUS] = 0;
+#ifdef HAS_APSD_SOURCE_IRQ
+    chip.apsd_irq = 7;
+#endif
     for (unsigned int i = 0; i < SMB_APSD_MAX_RETRIES; i++) {
         work(); assert(last_delay == (1000U << i)); assert(limit() == 500000);
     }
@@ -595,11 +598,37 @@ static void apsd_cases(void)
     assert(queued == SMB_APSD_MAX_RETRIES);
     assert(map.writes[CMD_APSD] == SMB_APSD_MAX_RETRIES && warnings == 1);
     smb_handle_usb_plugin(0, &chip); assert(chip.apsd_retries == 0);
-    map.write_fault = CMD_APSD; queued = 0; work();
-    assert(errors == 1 && queued == 0);
-    work(); assert(queued == 0);
-    map.write_fault = -1; map.regs[APSD_STATUS] = APSD_DTC_STATUS_DONE_BIT;
+    map.write_fault = CMD_APSD;
+    map.write_fault_nth = map.writes[CMD_APSD] + 1;
+    queued = 0; work();
+    assert(errors == 1 && queued == 1 && limit() == 500000);
+    queued--; work(); assert(queued == 1 && chip.status_retries == 0);
+    queued--; map.regs[APSD_STATUS] = APSD_DTC_STATUS_DONE_BIT;
     work(); assert(chip.apsd_retries == 0 && limit() == 1500000);
+}
+static void apsd_late_cases(void)
+{
+    reset(&pm8150b_variant); map.regs[APSD_STATUS] = 0;
+    for (unsigned int i = 0; i < SMB_APSD_MAX_RETRIES; i++) {
+        work(); assert(queued == 1); queued--;
+    }
+    work();
+    assert(queued == 1 && last_delay >= 10000 && limit() == 500000);
+    assert(map.writes[CMD_APSD] == SMB_APSD_MAX_RETRIES);
+    map.regs[APSD_STATUS] = APSD_DTC_STATUS_DONE_BIT;
+    queued--; work(); assert(!queued && limit() == 1500000);
+    assert(map.writes[CMD_APSD] == SMB_APSD_MAX_RETRIES);
+
+#ifdef HAS_APSD_SOURCE_IRQ
+    reset(&pm8150b_variant); map.regs[APSD_STATUS] = 0; chip.apsd_irq = 7;
+    for (unsigned int i = 0; i < SMB_APSD_MAX_RETRIES; i++) {
+        work(); assert(queued == 1); queued--;
+    }
+    work(); assert(!queued && limit() == 500000);
+    map.regs[APSD_STATUS] = APSD_DTC_STATUS_DONE_BIT;
+    assert(smb_handle_usb_source_change(7, &chip) == IRQ_HANDLED && queued == 1);
+    queued--; work(); assert(!queued && limit() == 1500000);
+#endif
 }
 static void health_cases(void)
 {
@@ -841,6 +870,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "protection")) protection_cases();
     else if (!strcmp(argv[1], "budget")) budget_cases();
     else if (!strcmp(argv[1], "apsd")) apsd_cases();
+    else if (!strcmp(argv[1], "apsd-late")) apsd_late_cases();
     else if (!strcmp(argv[1], "recovery")) recovery_cases();
     else if (!strcmp(argv[1], "default-rp")) default_rp_cases();
     else if (!strcmp(argv[1], "pd-type")) pd_type_cases(usb_types);
@@ -881,6 +911,8 @@ class PowerFixes(unittest.TestCase):
         pieces.append(function(source, "smbx_bat_ov_status"))
         pieces.append('struct smb_chip;\nstatic void smb_retry_input_limit(struct smb_chip *chip);'
                       if 'static void smb_retry_input_limit(' in source else '')
+        if 'static void smb_schedule_status_retry(' in source:
+            pieces.append(function(source, 'smb_schedule_status_retry'))
         for name in re.findall(r"^static int (smb[25]_decode_status)\(", source, re.M):
             pieces.append(function(source, name))
         for name in (
@@ -939,6 +971,9 @@ class PowerFixes(unittest.TestCase):
                       '{\n' + (wiring[0] if wiring else '') + '\n}')
         usb_types = re.search(r'\.usb_types\s*=\s*([^,]+),', source)[1]
         pieces.append(f'static const unsigned int usb_types = {usb_types};')
+        if 'static irqreturn_t smb_handle_usb_source_change(' in source:
+            pieces.append('#define HAS_APSD_SOURCE_IRQ\n' +
+                          function(source, 'smb_handle_usb_source_change'))
         for name in ("pm8xxx_rtc_write_offset", "pm8xxx_rtc_update_offset"):
             pieces.append(function((ROOT / "drivers/rtc/rtc-pm8xxx.c").read_text(), name))
         pieces.append(CASES)
@@ -975,6 +1010,9 @@ class PowerFixes(unittest.TestCase):
 
     def test_bounded_apsd_retries_and_write_failure(self):
         self.run_case("apsd")
+
+    def test_late_apsd_result_reaches_the_input_limit(self):
+        self.run_case("apsd-late")
 
     def test_transient_input_faults_recover_without_external_events(self):
         self.run_case("recovery")

@@ -74,13 +74,13 @@ allOf:
         qcom,fast-charge-current-max-microamp:
           minimum: 50000
           maximum: 8000000
-        interrupts:
-          maxItems: 3
         interrupt-names:
+          minItems: 3
           items:
             - const: usb-plugin
             - const: bat-ov
             - const: usbin-icl-change
+            - const: usbin-src-change
     else:
       properties:
         qcom,fast-charge-current-max-microamp:
