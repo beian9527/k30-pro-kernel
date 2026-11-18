@@ -517,6 +517,7 @@ struct gpii {
 	enum gpi_ev_state ev_state;
 	bool ev_allocated;
 	bool configured_irq;
+	bool irq_paused;
 	enum gpi_pm_state pm_state;
 	rwlock_t pm_lock;
 	struct gpi_ring ev_ring;
@@ -689,6 +690,12 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
 		return -EINVAL;
 	if (IS_CHAN_CMD(gpi_cmd))
 		chid = gchan->chid;
+
+	/* Commands need their completion IRQ even when DMA is paused. */
+	if (gpii->irq_paused) {
+		enable_irq(gpii->irq);
+		gpii->irq_paused = false;
+	}
 
 	dev_dbg(gpii->gpi_dev->dev,
 		"sending cmd: %s:%u\n", TO_GPI_CMD_STR(gpi_cmd), chid);
@@ -1571,6 +1578,7 @@ static int gpi_pause(struct dma_chan *chan)
 	}
 
 	disable_irq(gpii->irq);
+	gpii->irq_paused = true;
 
 	/* Wait for threads to complete out */
 	tasklet_kill(&gpii->ev_task);
@@ -1596,8 +1604,6 @@ static int gpi_resume(struct dma_chan *chan)
 		mutex_unlock(&gpii->ctrl_lock);
 		return 0;
 	}
-
-	enable_irq(gpii->irq);
 
 	/* send start command to start the channels */
 	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++) {
@@ -2451,9 +2457,6 @@ static void gpi_remove(struct platform_device *pdev)
 
 		gpii = &gpi_dev->gpiis[i];
 		mutex_lock(&gpii->ctrl_lock);
-		/* Paused instances still need command completion interrupts. */
-		if (gpii->pm_state == PAUSE_STATE)
-			enable_irq(gpii->irq);
 		ret = gpi_unprepare(gpii);
 		if (ret) {
 			dev_err(gpi_dev->dev, "failed to stop instance %d: %d\n", i, ret);

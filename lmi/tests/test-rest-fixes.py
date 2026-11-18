@@ -296,13 +296,16 @@ struct platform_device { struct device dev; struct gpi_dev *data; };
 #define BIT(i) (1U << (i))
 struct gpii { struct gpi_dev *gpi_dev; struct gchan gchan[2]; struct gpi_ring ev_ring;
  enum gpi_pm_state pm_state; int pm_lock, ctrl_lock, ev_task, irq, cmd_completion;
- enum gpi_cmd gpi_cmd; bool ev_allocated, configured_irq; u32 ev_state; void *ev_cmd_reg; };
+ enum gpi_cmd gpi_cmd; bool ev_allocated, configured_irq, irq_paused; u32 ev_state; void *ev_cmd_reg; };
 #define to_gchan(p) ((struct gchan *)((char *)(p) - __builtin_offsetof(struct gchan, chan)))
 static struct gpii *current;
 static int steps, fail_at, fail_cleanup_at, ring_allocs, fail_ring, fail_irq;
 static int trace_cmd[128], trace_ch[128], count[7][3];
 static u32 last_ch;
 static bool hw_ch[2], hw_ev, allow_live_irq_teardown;
+static int irq_depth, irq_enables;
+static void enable_irq(int irq) { assert(irq_depth == 1); irq_depth--; irq_enables++; }
+static void disable_irq(int irq) { assert(!irq_depth); irq_depth++; }
 static void reinit_completion(int *p) {}
 static void gpi_write_reg(struct gpii *g, void *addr, u32 cmd) {
  current = g; last_ch = cmd % 4; int c = g->gpi_cmd;
@@ -311,7 +314,7 @@ static void gpi_write_reg(struct gpii *g, void *addr, u32 cmd) {
  if (c == GPI_EV_CMD_ALLOCATE) hw_ev = true;
 }
 static int wait_for_completion_timeout(int *p, int timeout) {
- if (steps == fail_at || steps == fail_cleanup_at) return 0;
+ if (irq_depth || steps == fail_at || steps == fail_cleanup_at) return 0;
  int c = current->gpi_cmd;
  if (IS_CHAN_CMD(c)) current->gchan[last_ch].ch_state = gpi_cmd_info[c].state;
  else current->ev_state = gpi_cmd_info[c].state;
@@ -815,6 +818,57 @@ int main(void) {
 '''
         run_c(route)
 
+    def test_gpi_pause_release(self):
+        path = "drivers/dma/qcom/gpi.c"
+        run_c(COMMON + GPI + function(path, "gpi_send_cmd") +
+              function(path, "gpi_stop_chan") + function(path, "gpi_pause") +
+              r'''
+static int gpi_reset_chan(struct gchan *chan, enum gpi_cmd cmd) {
+    return gpi_send_cmd(chan->gpii, chan, cmd);
+}
+static void vchan_synchronize(struct virt_dma_chan *vc) { tasklet_kill(&vc->task); }
+static void vchan_free_chan_resources(struct virt_dma_chan *vc) { assert(vc->task); }
+#define kfree(p) ((void)(p))
+''' + function(path, "gpi_free_chan_memory") + function(path, "gpi_unprepare") +
+              function(path, "gpi_free_chan_resources") + r'''
+static void setup(struct gpii *g, struct gpi_dev *dev) {
+    memset(g, 0, sizeof(*g));
+    g->gpi_dev = dev;
+    g->ev_allocated = g->ev_ring.configured = g->configured_irq = hw_ev = true;
+    g->pm_state = ACTIVE_STATE;
+    for (int i = 0; i < 2; i++) {
+        struct gchan *c = &g->gchan[i];
+        c->gpii = g;
+        c->chid = i;
+        c->pm_state = ACTIVE_STATE;
+        c->started = c->allocated = c->resources_allocated = c->ch_ring.configured = true;
+        hw_ch[i] = true;
+    }
+    irq_depth = irq_enables = steps = fail_at = 0;
+}
+int main(void) {
+    struct gpi_dev dev = {};
+    struct gpii g;
+
+    for (int fail = 0; fail < 2; fail++) {
+        setup(&g, &dev);
+        assert(!gpi_pause(&g.gchan[0].chan) && irq_depth == 1);
+        assert(!gpi_pause(&g.gchan[1].chan) && irq_depth == 1);
+        if (fail)
+            fail_at = steps + 2;
+        gpi_free_chan_resources(&g.gchan[0].chan);
+        assert(!irq_depth && irq_enables == 1);
+        assert(g.gchan[0].allocated == fail && g.gchan[0].ch_ring.configured == fail);
+        if (fail)
+            assert(g.pm_state == PREPARE_TERMINATE);
+        gpi_free_chan_resources(&g.gchan[1].chan);
+        assert(!g.ev_allocated && !g.ev_ring.configured && !g.configured_irq);
+        assert(!g.gchan[0].ch_ring.configured && !g.gchan[1].ch_ring.configured);
+        assert(!irq_depth && irq_enables == 1);
+    }
+}
+''')
+
     def test_gpi_init_rollback(self):
         path = "drivers/dma/qcom/gpi.c"
         run_c(COMMON + GPI + function(path, "gpi_send_cmd") + r'''
@@ -1018,7 +1072,7 @@ int main(void) {
 #include <semaphore.h>
 static bool provider, dma_registered, hold_ref;
 static sem_t waiting_ref, released_ref;
-static int freed_configs, freed_channels, irq_enables;
+static int freed_configs, freed_channels;
 static void complete(struct completion *c) { c->done++; if (hold_ref) sem_post(&released_ref); }
 #define container_of(p,t,m) ((t *)((char *)(p) - __builtin_offsetof(t,m)))
 static void gpi_release(struct dma_device *d);
@@ -1030,7 +1084,6 @@ static void wait_for_completion(struct completion *c) {
  if (hold_ref) { sem_post(&waiting_ref); sem_wait(&released_ref); }
  assert(c->done);
 }
-static void enable_irq(int irq) { irq_enables++; }
 static void vchan_synchronize(struct virt_dma_chan *vc) { tasklet_kill(&vc->task); }
 static void vchan_free_chan_resources(struct virt_dma_chan *vc) {
  assert(!provider && !dma_registered && vc->task == 1);
@@ -1052,7 +1105,7 @@ static void setup(struct platform_device *pdev, struct gpi_dev *dev, struct gpii
    g->gchan[i].ch_ring.configured = true; g->gchan[i].config = (void *)1;
    hw_ch[i] = true;
  }
- steps = fail_at = fail_cleanup_at = freed_configs = freed_channels = irq_enables = 0;
+ steps = fail_at = fail_cleanup_at = freed_configs = freed_channels = irq_depth = irq_enables = 0;
  provider = dma_registered = true; allow_live_irq_teardown = false; hold_ref = false;
 }
 static void *remove_thread(void *p) { gpi_remove(p); return NULL; }
@@ -1060,7 +1113,11 @@ int main(void) {
  struct platform_device pdev = {}; struct gpi_dev dev = {}; struct gpii instances[3];
  for (int cycle = 0; cycle < 2; cycle++) {
    setup(&pdev, &dev, instances); struct gpii *g = &instances[2];
-   if (cycle) g->pm_state = PAUSE_STATE;
+   if (cycle) {
+     g->pm_state = PAUSE_STATE;
+     g->irq_paused = true;
+     disable_irq(g->irq);
+   }
    gpi_remove(&pdev);
    assert(!provider && !dma_registered && freed_channels == 2 && freed_configs == 2);
    assert(g->pm_state == DISABLE_STATE && !g->configured_irq && !g->ev_ring.configured);
