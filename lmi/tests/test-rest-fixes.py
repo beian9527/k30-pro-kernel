@@ -53,6 +53,25 @@ def run_command(args, *, timeout=15, check=False, input=None,
         return result
 
 
+def run_fixture(exe, *, assertion=None, status=None, marker=None, timeout=15,
+                capture_output=False):
+    if assertion is None and status is None:
+        return run_command([str(exe)], check=True, timeout=timeout,
+                           capture_output=capture_output, text=capture_output)
+    result = run_command([str(exe)], timeout=timeout, capture_output=True, text=True,
+                         env=dict(os.environ, LC_ALL="C"))
+    if assertion is not None:
+        expected = f"Assertion `{assertion}' failed."
+        matched = result.returncode == -signal.SIGABRT and expected in result.stderr
+    else:
+        expected = f"status {status} with marker {marker!r}"
+        matched = result.returncode == status and marker in result.stderr.splitlines()
+    if not matched:
+        raise AssertionError(f"{exe}: expected {expected}, got {result.returncode}\n"
+                             f"{result.stdout}{result.stderr}")
+    return result
+
+
 BOUNDED_PTHREAD = r'''
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -104,7 +123,7 @@ def function(path, name, static=True):
     return source[start:end]
 
 
-def run_c(source, *, pthread=False):
+def run_c(source, *, pthread=False, assertion=None):
     with tempfile.TemporaryDirectory(prefix="lmi-rest-") as tmp:
         src, exe = Path(tmp) / "test.c", Path(tmp) / "test"
         src.write_text((BOUNDED_PTHREAD if pthread else "") + source)
@@ -113,7 +132,7 @@ def run_c(source, *, pthread=False):
                         "-Wno-unused-variable", "-Wno-sign-compare",
                         *(["-pthread"] if pthread else []),
                         str(src), "-o", str(exe)], check=True, timeout=60)
-        run_command([str(exe)], check=True, timeout=15)
+        run_fixture(exe, assertion=assertion)
 
 
 def check_apr_rx_lifetime():
@@ -811,13 +830,14 @@ int main(void) {
         run_c(prefix + remove + callback + table + main, pthread=True)
         mutant = remove.replace('dev_set_drvdata(dev, NULL);', '')
         self.assertNotEqual(mutant, remove)
-        with self.assertRaises(subprocess.CalledProcessError):
-            run_c(prefix + mutant + callback + table + main, pthread=True)
+        run_c(prefix + mutant + callback + table + main, pthread=True,
+              assertion='atomic_load(&removed) && !adev.dev.data && '
+                        'cancellations==2 && children_removed==1')
         print('AFE remove without drvdata revocation: same lifecycle oracle rejected')
         mutant = callback.replace('spin_lock_irqsave(&q6afe_callback_lock, flags);', '(void)flags;')
         self.assertNotEqual(mutant, callback)
-        with self.assertRaises(subprocess.CalledProcessError):
-            run_c(prefix + remove + mutant + table + main, pthread=True)
+        run_c(prefix + remove + mutant + table + main, pthread=True,
+              assertion='callback_lock_held && !atomic_load(&removed)')
         print('AFE callback without lifetime lock: same barrier oracle rejected')
         # Keep the original unbound-service route-withdrawal oracle. AFE's
         # callback lock cannot substitute for APR's service-registry lifetime.
@@ -1233,8 +1253,8 @@ int main(void) {
         run_c(COMMON + qca + suppliers + functions + power_off + main)
         mutant = power_off.replace('qca_set_rx(hu, false);', '/* qca_set_rx(hu, false) removed */')
         self.assertNotEqual(mutant, power_off)
-        with self.assertRaises(subprocess.CalledProcessError):
-            run_c(COMMON + qca + suppliers + functions + mutant + main)
+        run_c(COMMON + qca + suppliers + functions + mutant + main,
+              assertion='!hu->priv->rx_enabled && !hu->priv->rx_skb && !live_skbs')
         print('QCA production power-off RX revocation deletion: rejected')
 
     def test_adapter_pdp_controls_serialized_sink_caps(self):

@@ -9,7 +9,8 @@ import importlib
 import tempfile
 import unittest
 
-run_command = importlib.import_module("test-rest-fixes").run_command
+fixture = importlib.import_module("test-rest-fixes")
+run_command = fixture.run_command
 
 ROOT = Path(__file__).resolve().parents[2]
 PANEL = "drivers/gpu/drm/panel/panel-samsung-ams667uu01.c"
@@ -32,15 +33,15 @@ def function(path, name, linkage="static "):
     return source[start:end]
 
 
-def run_c(source):
+def run_c(source, *, assertion=None):
     with tempfile.TemporaryDirectory(prefix="lmi-gpu-") as tmp:
         src, exe = Path(tmp) / "test.c", Path(tmp) / "test"
-        src.write_text(importlib.import_module("test-rest-fixes").BOUNDED_PTHREAD + source)
+        src.write_text(fixture.BOUNDED_PTHREAD + source)
         run_command(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-parameter", "-Wno-unused-function", "-pthread",
                         "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         str(src), "-o", str(exe)], check=True, timeout=60)
-        run_command([str(exe)], check=True, timeout=15)
+        fixture.run_fixture(exe, assertion=assertion)
 
 
 def regulator_fixture():
@@ -103,6 +104,19 @@ static int _regulator_disable(struct regulator *r);
 
 
 class GpuFixes(unittest.TestCase):
+    def test_negative_control_requires_target_assertion(self):
+        expected = '0 && "target behavior"'
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_c('int main(void) { missing_identifier; }', assertion=expected)
+        wait = 'int main(void) { sem_t s; sem_init(&s, 0, 0); sem_wait(&s); }'
+        with self.assertRaisesRegex(AssertionError, 'got 124'):
+            run_c(wait, assertion=expected)
+        prefix = '#include <assert.h>\nint main(void) { '
+        with self.assertRaisesRegex(AssertionError, 'unrelated fixture assertion'):
+            run_c(prefix + 'assert(0 && "unrelated fixture assertion"); }',
+                  assertion=expected)
+        run_c(prefix + f'assert({expected}); }}', assertion=expected)
+
     def test_panel_requires_regulator(self):
         panel = "DRM_PANEL_SAMSUNG_AMS667UU01"
         with tempfile.TemporaryDirectory(prefix="lmi-panel-config-") as tmp:
@@ -435,8 +449,9 @@ int main(void) {
         run_c(common + panel + shim + funcs + main)
         mutant = funcs.replace('ctx->monitoring = false;', 'ctx->monitoring = true;')
         self.assertNotEqual(mutant, funcs)
-        with self.assertRaises(subprocess.CalledProcessError):
-            run_c(common + panel + shim + mutant + main)
+        run_c(common + panel + shim + mutant + main,
+              assertion='!atomic_load(&detached) && c.connector == &connector && '
+                        '!c.monitoring && !c.esd_armed')
         print('detach missing monitor exclusion: negative control rejected')
 
     def test_fence_deadline_and_rollback(self):
@@ -475,8 +490,8 @@ int main(void) {
         mutant = core.PANEL.replace('if (m->held) return false;',
                                     'assert(!m->held && "blocking KMS acquire behind old commit");')
         self.assertNotEqual(mutant, core.PANEL)
-        with self.assertRaises(subprocess.CalledProcessError):
-            run_c(core.COMMON + mutant + funcs + main)
+        run_c(core.COMMON + mutant + funcs + main,
+            assertion='!m->held && "blocking KMS acquire behind old commit"')
         print('recovery blocking KMS acquire: negative control rejected')
         # Preserve the ordinary upstream commit and error-unwind vectors from
         # the former combined fixture; only the removed timeout API is obsolete.
@@ -577,8 +592,8 @@ int main(void) {
         run_c(shim + unprepare + commit + main)
         mutant = commit.replace("drm_atomic_helper_unprepare_planes(dev, state);", "")
         self.assertNotEqual(mutant, commit)
-        with self.assertRaises(subprocess.CalledProcessError):
-            run_c(shim + unprepare + mutant + main)
+        run_c(shim + unprepare + mutant + main,
+            assertion='f[i].refs==1 && s->states[i].pins==0')
         print("normal commit missing production unwind: original ownership oracle rejected")
 
     def test_regulator_warn_oracle(self):
@@ -599,8 +614,8 @@ int main(void) {
         run_c(shim + functions + main)
         # The same zero-WARN oracle must reject a deterministic real warning.
         mutant = main.replace('assert(warnings == 1);', 'assert(!warnings);')
-        with self.assertRaises(subprocess.CalledProcessError):
-            run_c(shim + functions + mutant)
+        run_c(shim + functions + mutant,
+            assertion='!warnings')
         print('WARN oracle: expected warning=1; zero-warning negative control rejected')
 
     def test_regulator_late_failure(self):
@@ -688,8 +703,8 @@ int main(void) {
         run_c(shim + functions + panel_shim + panel_functions + main)
         mutant = panel_functions.replace('ctx->supplies_unknown |= BIT(i);', '')
         self.assertNotEqual(mutant, panel_functions)
-        with self.assertRaises(subprocess.CalledProcessError):
-            run_c(shim + functions + panel_shim + mutant + main)
+        run_c(shim + functions + panel_shim + mutant + main,
+            assertion='panel.supplies_enabled==1 && panel.supplies_unknown==2')
         print('G15 missing uncertainty tracking: negative control rejected')
 
 
@@ -738,12 +753,14 @@ int main(void) {
 }
 '''
         run_c(core.COMMON + core.PANEL + funcs + main)
-        for old,new in (('ctx->connector = drm_atomic_get_new_connector_for_encoder(state, bridge->encoder);', ''),
-                        ('ctx->display_requested = false;', '')):
-            mutant=funcs.replace(old,new)
+        for old, expected in (
+            ('ctx->connector = drm_atomic_get_new_connector_for_encoder(state, bridge->encoder);',
+             'c.connector==&conn && prepare_result==-EIO && !c.panel.prepared && !c.powered && !c.enabled'),
+            ('ctx->display_requested = false;', '!c.recovery_requested && !c.display_requested'),
+        ):
+            mutant=funcs.replace(old, '')
             self.assertNotEqual(mutant,funcs)
-            with self.assertRaises(subprocess.CalledProcessError):
-                run_c(core.COMMON + core.PANEL + mutant + main)
+            run_c(core.COMMON + core.PANEL + mutant + main, assertion=expected)
         print('normal prepare missing connector/blank cancellation: negative controls rejected')
 
     def test_damage_duplicate(self):
@@ -791,11 +808,14 @@ int main(void) {
 }
 '''
         run_c(shim + duplicate + dpu + main)
-        for mutant in (dpu.replace('__drm_atomic_helper_plane_duplicate_state(plane, &pstate->base);', ''),
-                       dpu.replace('pstate->pending = false;', '')):
+        for old, expected in (
+            ('__drm_atomic_helper_plane_duplicate_state(plane, &pstate->base);',
+             'next && next->fb==&fb && fb.refs==2 && !next->fb_damage_clips && !next->fence && !next->commit'),
+            ('pstate->pending = false;', '!to_dpu_plane_state(next)->pending && old.pending'),
+        ):
+            mutant = dpu.replace(old, '')
             self.assertNotEqual(mutant,dpu)
-            with self.assertRaises(subprocess.CalledProcessError):
-                run_c(shim + duplicate + mutant + main)
+            run_c(shim + duplicate + mutant + main, assertion=expected)
         print('DPU missing real duplicate call/pending reset: same behavioral oracle rejected both')
 
 

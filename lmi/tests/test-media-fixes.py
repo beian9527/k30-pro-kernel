@@ -8,12 +8,13 @@ checks, proving each harness exercises its bug.
 from pathlib import Path
 import os
 import re
-import subprocess
+import signal
 import importlib
 import tempfile
 import unittest
 
-run_command = importlib.import_module("test-rest-fixes").run_command
+fixture = importlib.import_module("test-rest-fixes")
+run_command = fixture.run_command
 
 ROOT = Path(__file__).resolve().parents[2]
 CC = os.environ.get("HOSTCC", "cc")
@@ -34,7 +35,7 @@ def function(source, name):
     return source[match.start():end]
 
 
-def run_c(name, source, negative=False, cflags=()):
+def run_c(name, source, cflags=(), *, assertion=None, status=None, marker=None):
     with tempfile.TemporaryDirectory(prefix="lmi-media-test-") as path:
         src = Path(path) / "test.c"
         exe = Path(path) / "test"
@@ -43,14 +44,11 @@ def run_c(name, source, negative=False, cflags=()):
                         "-Wno-unused-parameter", "-Wno-sign-compare",
                         "-Wno-unused-function", "-pthread", *cflags,
                         str(src), "-o", str(exe)], check=True, timeout=60)
-        result = run_command([str(exe)], capture_output=True, text=True, timeout=15)
-        if (result.returncode == 0) == negative:
-            raise AssertionError(f"{name}: unexpected result {result.returncode}\n"
-                                 f"{result.stdout}{result.stderr}")
-        if negative:
-            print(f"negative returncode={result.returncode}\n{result.stdout}{result.stderr}", end="")
-        elif result.stdout:
+        result = fixture.run_fixture(exe, assertion=assertion, status=status, marker=marker,
+                                     capture_output=True)
+        if result.stdout:
             print(result.stdout, end="")
+        negative = assertion is not None or status is not None
         print(f"PASS {name}" + (" (negative control detected)" if negative else ""))
 
 
@@ -106,8 +104,7 @@ int main(void)
                           .worker = (void *)0x3000 };
     assert(init_failure(&gpu) == -ENOMEM);
     msm_gpu_cleanup(&gpu);
-    if (bo_puts != 1 || double_puts || ring_puts != 1 || worker_puts != 1)
-        return 1;
+    assert(bo_puts == 1 && !double_puts && ring_puts == 1 && worker_puts == 1);
     /* Failure before BO allocation is safe through both cleanup paths. */
     bo_puts = double_puts = ring_puts = worker_puts = 0;
     memset(&gpu, 0, sizeof(gpu));
@@ -118,7 +115,7 @@ int main(void)
 '''
     run_c("GPU failed init + caller cleanup releases BO once", shim + failure + cleanup + main)
     mutant = failure.replace("\tgpu->memptrs_bo = NULL;\n", "")
-    run_c("GPU original double-put regression", shim + mutant + cleanup + main, negative=True)
+    run_c("GPU original double-put regression", shim + mutant + cleanup + main, assertion='bo_puts == 1 && !double_puts && ring_puts == 1 && worker_puts == 1')
 
 
 def gpu_regulators():
@@ -156,7 +153,7 @@ int main(void)
             values[supply] = errors[i];
             int ret = acquire(&pdev, &gpu);
             int expected = errors[i] == -ENODEV ? 0 : errors[i];
-            if (ret != expected) return 1;
+            assert(ret == expected);
             if (!ret && ((supply == 0 && gpu.gpu_reg) ||
                          (supply == 1 && gpu.gpu_cx))) return 2;
             if (calls != (supply == 0 && expected ? 1 : 2)) return 3;
@@ -171,7 +168,7 @@ int main(void)
 """
     run_c("GPU optional supplies preserve defer/allocation/ownership errors", shim + block + tail)
     mutant = block.replace("ret != -ENODEV", "ret == -EPROBE_DEFER")
-    run_c("GPU swallowed regulator failures", shim + mutant + tail, negative=True)
+    run_c("GPU swallowed regulator failures", shim + mutant + tail, assertion='ret == expected')
 
 
 def panel_recovery():
@@ -236,13 +233,17 @@ int main(void) {
 '''
     prefix = importlib.import_module("test-rest-fixes").BOUNDED_PTHREAD + common + panel
     run_c("Panel real recovery/brightness/lifecycle", prefix + funcs + main)
-    for label, old, new in (
-        ("Panel lost concurrent brightness", "ctx->brightness = brightness;", ""),
-        ("Panel teardown allows requests", "ctx->stopping = true;", ""),
-        ("Panel missing BAD notification", "drm_sysfs_connector_hotplug_event(connector);", "")):
-        mutant = funcs.replace(old, new)
+    for label, old, expected in (
+        ('Panel lost concurrent brightness', 'ctx->brightness = brightness;',
+         'ams667uu01_bl_update(&bl)==-EIO && hardware_brightness==100 && c.brightness==200'),
+        ('Panel teardown allows requests', 'ctx->stopping = true;',
+         'c.stopping && !c.powered && !c.enabled && !c.connector'),
+        ('Panel missing BAD notification', 'drm_sysfs_connector_hotplug_event(connector);',
+         'notifications==1 && state.link_status==DRM_MODE_LINK_STATUS_BAD && !c.recovery_requested'),
+    ):
+        mutant = funcs.replace(old, '')
         assert mutant != funcs
-        run_c(label, prefix + mutant + main, negative=True)
+        run_c(label, prefix + mutant + main, assertion=expected)
     run_c("Panel retained supply-failure and uncertain-unwind vectors",
           prefix + core.panel_functions() + core.PANEL_TEST)
 
@@ -325,6 +326,7 @@ int main(void)
         struct apr_rx_buf *short_buf = (void *)(area + page - available - offsetof(struct apr_rx_buf, buf));
         short_buf->len = lengths[i];
         if (available) memset(short_buf->buf, 0, available);
+        fputs("APR truncated header guard\n", stderr);
         assert(apr_do_rx_callback(&apr, short_buf) == -EINVAL);
         assert(apr_callback(&rpdev, area + page, lengths[i], NULL, 0) == -EINVAL);
         assert(!deliveries && !allocations && !queued);
@@ -375,19 +377,19 @@ int main(void)
     mutant = receive.replace("len < (int)APR_HDR_SIZE", "len <= APR_HDR_SIZE")
     assert mutant != receive
     run_c("APR original unsigned ingress admits negative RX length",
-          prefix + mutant + dispatch + main, negative=True, cflags=flags)
+          prefix + mutant + dispatch + main, assertion='apr_callback(&rpdev, area + page, lengths[i], NULL, 0) == -EINVAL', cflags=flags)
     mutant = re.sub(r'\n\tif \(len < \(int\)APR_HDR_SIZE\) \{.*?\n\t\}\n', '', dispatch, flags=re.S)
     assert mutant != dispatch
     run_c("APR parser reads a truncated header before checking length",
-          prefix + receive + mutant + main, negative=True, cflags=flags)
+          prefix + receive + mutant + main, status=-signal.SIGSEGV, marker='APR truncated header guard', cflags=flags)
     mutant = dispatch.replace("hdr->pkt_size < hdr_size", "hdr->pkt_size < APR_HDR_SIZE")
     assert mutant != dispatch
     run_c("APR header longer than packet creates negative payload length",
-          prefix + receive + mutant + main, negative=True, cflags=flags)
+          prefix + receive + mutant + main, assertion='response->payload_size == expected_size', cflags=flags)
     mutant = dispatch.replace("struct apr_resp_pkt resp = {};", "struct apr_resp_pkt resp;")
     assert mutant != dispatch
     run_c("APR original uninitialized pointer on zero payload",
-          prefix + receive + mutant + main, negative=True, cflags=flags)
+          prefix + receive + mutant + main, assertion='response->payload == expected_payload', cflags=flags)
 
 
 def afe_clock_errors():
@@ -423,7 +425,7 @@ int main(void)
         for (unsigned int enable = 0; enable < 2; enable++) {
             unsigned int freq = enable ? 19200000 : 0;
             response = errors[i]; calls = 0;
-            if (q6afe_set_lpass_clock(&dev, 0x30c, 1, 2, freq) != response) return 1;
+            assert(q6afe_set_lpass_clock(&dev, 0x30c, 1, 2, freq) == response);
             if (calls != 1 || sent.enable != enable || sent.clk_freq_in_hz != freq ||
                 sent.clk_attri != 1 || sent.clk_root != 2 || sent.clk_id != 0x30c) return 2;
         }
@@ -433,7 +435,7 @@ int main(void)
 '''
     run_c("AFE clock enable/disable preserves DSP and transport errors", shim + real + main)
     mutant = real.replace("\treturn ret;", "\treturn ret == -EINVAL ? 0 : ret;")
-    run_c("AFE unsupported status success exemption", shim + mutant + main, negative=True)
+    run_c("AFE unsupported status success exemption", shim + mutant + main, assertion='q6afe_set_lpass_clock(&dev, 0x30c, 1, 2, freq) == response')
 
 
 def afe_mi2s_startup_errors():
@@ -538,7 +540,7 @@ int main(void) {
     run_c('G14 machine hw_params/hw_free error unwind',shim+defines+funcs+main)
     mutant=funcs.replace('\t\tif (ret)\n\t\t\tgoto err_disable_bclk;', '\t\t(void)ret;')
     assert mutant != funcs
-    run_c('G14 swallowed codec format error rejected',shim+defines+mutant+main,negative=True)
+    run_c('G14 swallowed codec format error rejected',shim+defines+mutant+main,assertion='ret==-EREMOTEIO && !clk_on && disables==1 && !data.mi2s_clk_id[cpu.id]')
     assert '.hw_params = sm8250_snd_hw_params' in source
     core=(ROOT/'sound/soc/soc-pcm.c').read_text()
     assert 'soc_pcm_hw_clean(rtd, substream, 1)' in function(core,'__soc_pcm_hw_params')
@@ -771,8 +773,7 @@ int main(void)
     assert(jiffies > 3000 && !retries[0]);
     mode = 0;
     run_ready_work(core);
-    if (retries[0] != 1 || retries[1] != 1 || retries[2] != 1)
-        return 6;
+    assert(retries[0] == 1 && retries[1] == 1 && retries[2] == 1);
     assert(!retries[3] && !retries[4] && !retries[5]);
     u32 old_token = core->token;
     assert(!core->ready_work.work.pending && core->ready);
@@ -824,7 +825,7 @@ int main(void)
     mutant = re.sub(r'\n\tif \(!q6core_is_adsp_ready\(\w*\)\).*?;\n', '', probe, flags=re.S)
     assert mutant != probe
     run_c("AFE old PDR-UP-only startup races the unregistered DSP service",
-          prefix + suffix + mutant + main, negative=True)
+          prefix + suffix + mutant + main, assertion='q6afe_probe(&afe_apr) == -EPROBE_DEFER')
     for name in ("q6asm", "q6adm"):
         peer_source = (ROOT / f"sound/soc/qcom/qdsp6/{name}.c").read_text()
         peer_probe = function(peer_source, name + "_probe")
@@ -838,20 +839,20 @@ int main(void)
                              '', peer_probe, flags=re.S)
         assert peer_mutant != peer_probe
         run_c(name + " missing readiness barrier queries an unregistered CORE",
-              peer_prefix + suffix + peer_mutant + peer_main, negative=True)
+              peer_prefix + suffix + peer_mutant + peer_main, assertion=f"{name}_probe(&afe_apr) == -EPROBE_DEFER")
     mutant = worker.replace('ret == -EOPNOTSUPP ||', 'ret == -ETIMEDOUT || ret == -EOPNOTSUPP ||')
     assert mutant != worker
     run_c("Q6CORE timeout is not evidence of unsupported readiness",
-          prefix + mutant + lifecycle + probe + main, negative=True)
+          prefix + mutant + lifecycle + probe + main, assertion='core->token != old_token && !core->ready && core->ready_work.work.pending')
     mutant = worker.replace("driver_deferred_probe_trigger_device(dev);", "(void)dev;")
     assert mutant != worker
     run_c("Q6CORE omitting the readiness event strands deferred consumers",
-          prefix + mutant + lifecycle + probe + main, negative=True)
+          prefix + mutant + lifecycle + probe + main, assertion='retries[0] == 1 && retries[1] == 1 && retries[2] == 1')
     mutant = callback.replace(' ||\n\t    hdr->token != core->token', '')
     assert mutant != callback
     run_c("Q6CORE rejects stale ready responses from an earlier transaction",
           prefix.replace(callback, mutant) + suffix + probe + main,
-          negative=True)
+          assertion='core->token != old_token && !core->ready && core->ready_work.work.pending')
     return shim, definitions, structs, refs, callback, query
 
 
@@ -1010,11 +1011,11 @@ int main(void)
                     '\n\t(void)status;\n', query, flags=re.S)
     assert mutant != query
     run_c("Q6CORE original silent version transaction failure",
-          prefix + mutant + get_info + main, negative=True)
+          prefix + mutant + get_info + main, assertion='warnings == (unsigned int)unexpected')
     mutant = callback.replace(' ||\n\t    hdr->token != core->token', '')
     assert mutant != callback
     run_c("Q6CORE stale version response must not complete the current query",
-          prefix.replace(callback, mutant) + query + get_info + main, negative=True)
+          prefix.replace(callback, mutant) + query + get_info + main, assertion='!core->completed')
 
 
 def afe_vote_protocol():
@@ -1283,7 +1284,7 @@ int main(void)
         u32 handle = 0xdeadbeef;
         wakes = sends = callback_ret = 0;
         int ret = q6afe_vote_lpass_core_hw(&child, 2, "client", &handle);
-        if (ret != errors[mode] || sends != 1 || afe.lock.held) return 1;
+        assert(ret == errors[mode] && sends == 1 && !afe.lock.held);
         if (handle != (ret ? 0U : 0x55aaU)) return 2;
         if ((mode == 4 || mode == 7) && callback_ret != -EPROTO) return 3;
     }
@@ -1349,10 +1350,10 @@ int main(void)
     mutant = callback.replace("vote_rsp->client_handle",
                               "((const struct aprv2_ibasic_rsp_result_t *)data->payload)->status")
     run_c("AFE original eight-byte read of four-byte response",
-          shim + structs + mutant + send + helper + vote + main, negative=True)
+          shim + structs + mutant + send + helper + vote + main, assertion='ret == errors[mode] && sends == 1 && !afe.lock.held')
     mutant = vote.replace("\treturn ret;", "\treturn ret == -EINVAL ? 0 : ret;")
     run_c("AFE blanket vote rejection suppression",
-          shim + structs + callback + send + helper + mutant + main, negative=True)
+          shim + structs + callback + send + helper + mutant + main, assertion='ret == errors[mode] && sends == 1 && !afe.lock.held')
     # Isolate the pointer field on an unreadable page, while opcode and signed
     # length remain readable. This detects even evaluating data->payload early.
     order_shim = original_shim.replace(
@@ -1381,6 +1382,7 @@ int main(void)
         data->hdr.opcode = opcodes[op];
         for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
             data->payload_size = sizes[i];
+            fputs("AFE payload access guard\n", stderr);
             assert(q6afe_callback(&apr, data) == -EPROTO);
         }
     }
@@ -1394,12 +1396,12 @@ int main(void)
     mutant = callback.replace("(int)sizeof", "sizeof")
     assert mutant != callback
     run_c("AFE unsigned size comparison admits negative lengths",
-          order_shim + structs + mutant + order_main, negative=True)
+          order_shim + structs + mutant + order_main, status=-signal.SIGSEGV, marker='AFE payload access guard')
     mutant = re.sub(r"data->payload_size < \(int\)sizeof\((\*\w+)\) \|\| !data->payload",
                     r"!data->payload || data->payload_size < (int)sizeof(\1)", callback)
     assert mutant != callback
     run_c("AFE payload pointer evaluated before length rejection",
-          order_shim + structs + mutant + order_main, negative=True)
+          order_shim + structs + mutant + order_main, status=-signal.SIGSEGV, marker='AFE payload access guard')
     worker = function(source, "q6afe_reclaim_votes")
     reclaim_main = r'''
 int main(void)
@@ -1599,7 +1601,7 @@ int main(void)
     port_body = shim + structs + callback + send + helper + port_funcs + port_main
     run_c("AFE START timeout pins port; late success STOP/rollback, late rejection, STOP lost ACK and retry", port_body)
     mutant = helper.replace("kref_get(&port->refcount);", "(void)0;")
-    run_c("AFE timeout without a retained port reference", shim + structs + callback + send + mutant + port_funcs + port_main, negative=True)
+    run_c("AFE timeout without a retained port reference", shim + structs + callback + send + mutant + port_funcs + port_main, assertion='remote_started && port.recovery_pending && !port.recovery_ready && port.refcount == 2')
     zero_main = r'''
 int main(void)
 {
@@ -1633,7 +1635,7 @@ int main(void)
     run_c("AFE malformed zero-handle success retains unknown ownership until reconciled", zero_body)
     mutant = helper.replace("/* A malformed success does not establish releasable ownership. */\n\t\t\tlist_add_tail(&vote->node, &afe->late_votes);\n\t\t\tvote = NULL;", "/* old zero-handle rejection discarded ownership */")
     assert mutant != helper
-    run_c("AFE zero-handle error without isolation loses the unknown vote", shim + structs + callback + send + mutant + vote + unvote + worker + zero_main, negative=True)
+    run_c("AFE zero-handle error without isolation loses the unknown vote", shim + structs + callback + send + mutant + vote + unvote + worker + zero_main, assertion='!handle && !list_empty(&afe.late_votes)')
     return original_shim, structs, callback, helper, vote, unvote
 
 
@@ -1759,10 +1761,10 @@ int main(void) {
     run_c('AFE full real remove and late callback after drvdata revocation', shim + remove + callback + table + main)
     mutant = table.replace('.remove = q6afe_remove,', '.remove = NULL, /* q6afe_remove omitted */')
     assert mutant != table
-    run_c('AFE deleting production remove registration', shim + remove + callback + mutant + main, negative=True)
+    run_c('AFE deleting production remove registration', shim + remove + callback + mutant + main, assertion='qcom_q6afe_driver.remove && qcom_q6afe_driver.callback')
     mutant = remove.replace('WRITE_ONCE(afe->stopping, true);', 'WRITE_ONCE(afe->stopping, false);')
     assert mutant != remove
-    run_c('AFE deleting production submission stop', shim + mutant + callback + table + main, negative=True)
+    run_c('AFE deleting production submission stop', shim + mutant + callback + table + main, assertion='active_afe->stopping && active_dev->data==active_afe')
 
 
 def va_clock_lifecycle():
@@ -1843,7 +1845,7 @@ int main(void)
             bool absent_failure = !optional && (prepare_error == 4 || enable_error == 4);
             bool failed = failure && !absent_failure;
             int ret = va_macro_runtime_resume(&dev);
-            if (ret != (failed ? -EIO : 0)) return 1;
+            assert(ret == (failed ? -EIO : 0));
             if (failed) {
                 if (!map.cache_only || !map.dirty || va.clks_enabled) return 2;
             } else {
@@ -1863,7 +1865,7 @@ int main(void)
     run_c("VA vote-before-MCLK lifecycle and all clock/cache failure rollback", shim + bulk + funcs + configure + main)
     mutant = configure.replace('va->clks[0].clk = va->macro;', 'va->clks[0].clk = va->mclk;')
     mutant = mutant.replace('va->clks[2].clk = va->mclk;', 'va->clks[2].clk = va->macro;')
-    run_c("VA former MCLK-before-vote dependency violation", shim + bulk + funcs + mutant + main, negative=True)
+    run_c("VA former MCLK-before-vote dependency violation", shim + bulk + funcs + mutant + main, assertion='ret == (failed ? -EIO : 0)')
 
 
 def va_teardown_order():
@@ -2012,11 +2014,11 @@ int main(void)
     registration = '\tret = devm_pm_runtime_enable(dev);'
     assert probe.count(registration) == 1
     mutant = probe.replace(registration, '\tret = 0; /* devm_pm_runtime_enable removed */')
-    run_c("VA deleting production PM registration", shim + funcs + mutant + main, negative=True)
+    run_c("VA deleting production PM registration", shim + funcs + mutant + main, assertion='runtime_enabled')
     block = '\tret = devm_pm_runtime_enable(dev);\n\tif (ret)\n\t\tgoto err;\n'
     assert probe.count(block) == 1
     mutant = probe.replace(block, '').replace('\tva->clks[0].id = "macro";', block + '\tva->clks[0].id = "macro";')
-    run_c("VA moving production PM registration before clock release action", shim + funcs + mutant + main, negative=True)
+    run_c("VA moving production PM registration before clock release action", shim + funcs + mutant + main, assertion='pds_attached && clocks_on && (!teardown || in_callback || !runtime_enabled)')
 
 
 def tfa_cache_contract():
@@ -2170,7 +2172,7 @@ static int one_resume(unsigned int revision, int failure)
     for (unsigned int reg = 0; reg < 256; reg++) {
         unsigned int value;
         (void)regmap_read(&map, reg, &value);
-        if (map.valid[reg] && !tfa9874_runtime_reg(reg)) return 1;
+        assert(!map.valid[reg] || tfa9874_runtime_reg(reg));
     }
     /* Commands/trims stay inaccessible once their bypassed transaction ends. */
     for (unsigned int reg = 0; reg < 256; reg++)
@@ -2187,7 +2189,7 @@ static int one_resume(unsigned int revision, int failure)
     if (failure) return 8; /* Every requested fault must have been reached. */
     if (map.cache_only || bad_sync_writes) return 4;
     for (unsigned int i = 0; i < ARRAY_SIZE(runtime_regs); i++)
-        if (map.hw[runtime_regs[i]] != runtime_values[i]) return 5;
+        assert(map.hw[runtime_regs[i]] == runtime_values[i]);
     if (map.valid[TFA9874_KEY2_READBACK] || map.valid[TFA9874_KEY1] || map.valid[TFA9874_KEY2]) return 6;
     if (map.hw[TFA9874_KEY2_PROTECTED_MSB] != ((map.hw[TFA9874_KEY2_READBACK] ^ TFA9874_KEY2_XOR) & 0xffff)) return 7;
     return 0;
@@ -2209,12 +2211,12 @@ int main(void)
     body = shim + defines + declarations + policy + config + core + bus + funcs + main
     run_c("TFA runtime-only cache and bypassed init across all revisions/bus failures", body)
     mutant = funcs.replace("\tregcache_cache_bypass(regmap, true);\n", "")
-    run_c("TFA init overwrites saved runtime controls", shim + defines + declarations + policy + config + core + bus + mutant + main, negative=True)
+    run_c("TFA init overwrites saved runtime controls", shim + defines + declarations + policy + config + core + bus + mutant + main, assertion='map.hw[runtime_regs[i]] == runtime_values[i]')
     mutant = config.replace(".readable_reg = tfa9874_readable_reg,", ".readable_reg = allow_all,")
     mutant = mutant.replace(".writeable_reg = tfa9874_writeable_reg,", ".writeable_reg = allow_all,")
     mutant = mutant.replace(".volatile_reg = tfa9874_volatile_reg,", ".volatile_reg = none_volatile,")
     permissive = '\nstatic bool allow_all(struct device *d, unsigned int r) { return true; }\nstatic bool none_volatile(struct device *d, unsigned int r) { return false; }\n'
-    run_c("TFA old unbounded cache seeds command/readback state", shim + defines + declarations + policy + permissive + mutant + core + bus + funcs + main, negative=True)
+    run_c("TFA old unbounded cache seeds command/readback state", shim + defines + declarations + policy + permissive + mutant + core + bus + funcs + main, assertion='!map.valid[reg] || tfa9874_runtime_reg(reg)')
 
 
 def tfa_teardown_order():
@@ -2338,7 +2340,7 @@ int main(void)
 '''
     run_c("TFA ASoC unregister precedes final bus powerdown on remove/probe failures", shim + declarations + funcs + main)
     mutant = main.replace("        unwind(&i2c.dev);", "        if (!ret) tfa9874_power_down(i2c.dev.data);\n        unwind(&i2c.dev);")
-    run_c("TFA old remove powers down a still-registered component", shim + declarations + funcs + mutant, negative=True)
+    run_c("TFA old remove powers down a still-registered component", shim + declarations + funcs + mutant, assertion='m->live && !component_bound && !m->cache_only && m->bypass')
 
 
 def afe_transaction_isolation(parts):
@@ -2572,12 +2574,12 @@ static void deliver_packet_responses(void)
     body = shim + structs + callback + transport + helper + vote + unvote + main
     run_c("AFE unique tokens reject stale/foreign/duplicate IRQ replies and serialize port/global callers", body)
     mutant = callback.replace(' || hdr->token != afe->token', '')
-    run_c("AFE late response from a previous transaction", shim + structs + mutant + transport + helper + vote + unvote + main, negative=True)
+    run_c("AFE late response from a previous transaction", shim + structs + mutant + transport + helper + vote + unvote + main, assertion='!READ_ONCE(afe->completed)')
     mutant = callback.replace('\tif (afe->completed)\n\t\tgoto out;\n', '')
     assert mutant != callback
-    run_c("AFE duplicate response overwrites first completion", shim + structs + mutant + transport + helper + vote + unvote + main, negative=True)
+    run_c("AFE duplicate response overwrites first completion", shim + structs + mutant + transport + helper + vote + unvote + main, assertion='!afe->active_port || !afe->active_port->result.status')
     mutant = helper.replace('\tafe->active_port = NULL;', '')
-    run_c("AFE stale port ownership after transaction close", shim + structs + callback + transport + mutant + vote + unvote + main, negative=True)
+    run_c("AFE stale port ownership after transaction close", shim + structs + callback + transport + mutant + vote + unvote + main, assertion='!afe->waiting && !afe->active_port')
 
 
 def afe_port_lifetime():
@@ -2726,7 +2728,7 @@ int main(void)
         /* find holds port_list_lock while last put hits zero and waits to unlink. */
         found = q6afe_find_port(&afe, 7);
         assert(!pthread_join(thread, NULL)); gate_lookup = false;
-        if (found != live) return 4;
+        assert(found == live);
         if (live) {
             if (atomic_load(&live->refcount.refcount) != 2) return 5;
             q6afe_port_put(found); q6afe_port_put(live);
@@ -2746,7 +2748,7 @@ int main(void)
     for (int i = 0; i < 2; i++) assert(!pthread_create(&threads[i], NULL, get_thread, &calls[i]));
     for (int i = 0; i < 2; i++) assert(!pthread_join(threads[i], NULL));
     creation_gate = false;
-    if (allocations != 1 || calls[0].port != calls[1].port) return 10;
+    assert(allocations == 1 && calls[0].port == calls[1].port);
     live = calls[0].port;
     if (live->token != 7 || live->id != AFE_PORT_ID_USB_RX ||
         live->cfg_type != AFE_PARAM_ID_USB_AUDIO_CONFIG ||
@@ -2759,9 +2761,9 @@ int main(void)
     run_c("AFE port lookup skips retiring objects and atomically reuses concurrent opens", body)
     mutant = funcs.replace("kref_get_unless_zero(&p->refcount)",
                            "(kref_get(&p->refcount), true)")
-    run_c("AFE old port lookup resurrects a retiring reference", shim + defines + maps + refs + mutant + get + main, negative=True)
+    run_c("AFE old port lookup resurrects a retiring reference", shim + defines + maps + refs + mutant + get + main, assertion='found == live')
     mutant = get.replace("\tguard(mutex)(&afe->lock);", "")
-    run_c("AFE concurrent opens publish duplicate ports", shim + defines + maps + refs + funcs + mutant + main, negative=True)
+    run_c("AFE concurrent opens publish duplicate ports", shim + defines + maps + refs + funcs + mutant + main, assertion='allocations == 1 && calls[0].port == calls[1].port')
 
 
 def tfa_params_retry():

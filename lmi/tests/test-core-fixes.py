@@ -7,12 +7,12 @@ These offline checks do not replace DRM/DSI/PLL hardware fault injection.
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import importlib
 import tempfile
 import unittest
 
-run_command = importlib.import_module("test-rest-fixes").run_command
+fixture = importlib.import_module("test-rest-fixes")
+run_command = fixture.run_command
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -524,7 +524,7 @@ int main(void) {
 
 
 class CoreFixes(unittest.TestCase):
-    def compile_run(self, source):
+    def compile_run(self, source, *, assertion=None):
         cc = shutil.which("cc")
         if not cc:
             self.skipTest("native C compiler is required")
@@ -534,7 +534,7 @@ class CoreFixes(unittest.TestCase):
             run_command([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                             "-Wno-unused-parameter", "-Wno-unused-function",
                             str(path), "-o", str(path.with_suffix(""))], check=True, timeout=60)
-            run_command([str(path.with_suffix(""))], check=True, timeout=10)
+            fixture.run_fixture(path.with_suffix(""), assertion=assertion, timeout=10)
 
     def test_recovery_transaction_planes(self):
         source = recovery_transaction()
@@ -542,10 +542,10 @@ class CoreFixes(unittest.TestCase):
         call = "ret = drm_atomic_add_affected_planes(state, crtc);"
         self.assertEqual(source.count(call), 1)
         mutant = source.replace(call, "ret = 0; /* drm_atomic_add_affected_planes omitted */")
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.compile_run(mutant)
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.compile_run(source.replace("plane_error, omit_plane, checks", "plane_error, omit_plane = 1, checks"))
+        self.compile_run(mutant,
+            assertion='s.plane_mask == 3 && s.next.mode_changed && checks == 1')
+        self.compile_run(source.replace("plane_error, omit_plane, checks", "plane_error, omit_plane = 1, checks"),
+            assertion='s.plane_mask == 3 && s.next.mode_changed && checks == 1')
         print("normal KMS modeset missing call/plane: same affected-plane oracle rejected both")
 
     def test_panel_real_irq_to_hotplug(self):
@@ -627,13 +627,13 @@ int main(void)
         self.compile_run(shim + funcs + irq + main)
         mutant = irq.replace("mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work, 0);", "")
         self.assertNotEqual(mutant, irq)
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.compile_run(shim + funcs + mutant + main)
+        self.compile_run(shim + funcs + mutant + main,
+            assertion='disarmed == 1 && !ctx.esd_armed && queued_count == 1')
         print("panel deleting real IRQ scheduling: negative control rejected")
         mutant = funcs.replace("drm_sysfs_connector_hotplug_event(connector);", "")
         self.assertNotEqual(mutant, funcs)
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.compile_run(shim + mutant + irq + main)
+        self.compile_run(shim + mutant + irq + main,
+            assertion='notifications == 1 && state.link_status == DRM_MODE_LINK_STATUS_BAD')
         print("panel deleting real hotplug delivery: negative control rejected")
 
     def test_panel_faults(self):
@@ -641,8 +641,8 @@ int main(void)
         self.compile_run(PANEL + funcs + PANEL_TEST)
         mutant = funcs.replace("ctx->supplies_enabled |= BIT(i);", "")
         self.assertNotEqual(mutant, funcs)
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.compile_run(PANEL + mutant + PANEL_TEST)
+        self.compile_run(PANEL + mutant + PANEL_TEST,
+            assertion='!rails[0].refs && !rails[1].refs && !ctx.display_requested')
         print("panel failure unwind missing acquired-rail tracking: negative control rejected")
         # Retain the brightness-restore failure vector with the actual on()
         # callback, rather than treating failed brightness as successful init.
@@ -673,8 +673,8 @@ int main(void) {
         self.compile_run(shim + on + funcs + main)
         mutant = on.replace("return ams667uu01_write_brightness(ctx, brightness);", "return 0;")
         self.assertNotEqual(mutant, on)
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.compile_run(shim + mutant + funcs + main)
+        self.compile_run(shim + mutant + funcs + main,
+            assertion='ams667uu01_prepare(&c.panel)==-EIO')
         print("swallowed real on() brightness error: same failure oracle rejected")
 
     def test_panel_lifecycle(self):
@@ -686,11 +686,12 @@ int main(void) {
                 self.compile_run(PANEL + funcs + tail)
                 if rail < 0:
                     mutant = funcs.replace("ctx->powered = true;", "ctx->powered = false;")
+                    expected = 'ctx.panel.prepared && ctx.panel.enabled && ctx.powered && ctx.enabled'
                 else:
                     mutant = funcs.replace("ctx->supplies_unknown |= BIT(i);", "")
+                    expected = 'ctx.supplies_enabled == held && ctx.supplies_unknown == BIT(rail)'
                 self.assertNotEqual(mutant, funcs)
-                with self.assertRaises(subprocess.CalledProcessError):
-                    self.compile_run(PANEL + mutant + tail)
+                self.compile_run(PANEL + mutant + tail, assertion=expected)
                 print(f"panel lifecycle rail={rail} persistent={persistent}: negative control rejected")
 
     def test_raw_baudrate_status_and_speed(self):
