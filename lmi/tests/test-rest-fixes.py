@@ -1237,6 +1237,161 @@ int main(void) {
             run_c(COMMON + qca + suppliers + functions + mutant + main)
         print('QCA production power-off RX revocation deletion: rejected')
 
+    def test_adapter_pdp_controls_serialized_sink_caps(self):
+        path = "drivers/usb/typec/tcpm/tcpm.c"
+        TYPES = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16, __le16;
+typedef uint32_t u32, __le32;
+#define __packed __attribute__((packed))
+        """
+
+        SUPPLIERS = r"""
+#define PDP "charging-adapter-pdp-milliwatt"
+#define SINK_MODE_VBUS 1
+#define SINK_MODE_BATT 2
+#define MAX_NUM_FIXED_BATT 2
+#define SKEDB_VER_1_0 1
+#define PD_EXT_SINK_CAP_EXT 15
+#define PD_HEADER(type, power, data, rev, id, count, ext) (count)
+#define PD_EXT_HDR_LE(...) 0
+#define TCPC_TX_SOP 0
+#define cpu_to_le16(v) (v)
+#define cpu_to_le32(v) (v)
+#define min(a, b) ((a) < (b) ? (a) : (b))
+
+struct pd_message {
+    u16 header;
+    struct { u16 header; u8 data[26]; } ext_msg;
+};
+struct pd_identifier { u16 vid, pid; u32 xid; };
+struct tcpm_port {
+    struct sink_caps_ext_data sink_caps_ext;
+    struct pd_identifier pd_ident;
+    bool self_powered;
+    int fixed_batt_cnt, operating_snk_mw;
+};
+struct fwnode_handle {
+    bool load_step, has_pdp;
+    int count, error;
+    u32 pdp;
+};
+
+static int sends;
+static struct sink_caps_ext_msg wire;
+static int bad_property_logs;
+static void tcpm_log(struct tcpm_port *port, const char *format, ...)
+{
+    if (!strcmp(format, "Invalid %s"))
+        bad_property_logs++;
+}
+
+static bool fwnode_property_present(struct fwnode_handle *node, const char *name)
+{
+    return !strcmp(name, PDP) && node->has_pdp;
+}
+static int fwnode_property_count_u32(struct fwnode_handle *node, const char *name)
+{
+    return node->has_pdp ? node->count : -EINVAL;
+}
+static int fwnode_property_read_u32(struct fwnode_handle *node, const char *name, u32 *val)
+{
+    if (!strcmp(name, "sink-load-step")) {
+        if (!node->load_step)
+            return -EINVAL;
+        *val = 500;
+        return 0;
+    }
+    if (!node->has_pdp || node->error)
+        return node->error ?: -EINVAL;
+    *val = node->pdp;
+    return 0;
+}
+static int fwnode_property_read_u16(struct fwnode_handle *node, const char *name, u16 *val)
+{
+    return -EINVAL;
+}
+static int fwnode_property_read_u8(struct fwnode_handle *node, const char *name, u8 *val)
+{
+    return -EINVAL;
+}
+static void tcpm_parse_snk_pdos(struct tcpm_port *port)
+{
+    port->sink_caps_ext.spr_max_pdp = 36;
+}
+static void tcpm_get_fixed_batt(struct tcpm_port *port) {}
+static int count_chunked_data_objs(int size) { return (size + 2 + 3) / 4; }
+static int tcpm_pd_transmit(struct tcpm_port *port, int type, const struct pd_message *msg)
+{
+    sends++;
+    memcpy(&wire, msg->ext_msg.data, sizeof(wire));
+    return 0;
+}
+        """
+
+        MAIN = r"""
+static void expect(struct fwnode_handle *node, bool self_powered, int mw,
+                   int expected_pdp, int expected_logs, const char *name)
+{
+    struct tcpm_port port = { .self_powered = self_powered, .operating_snk_mw = mw };
+    int ret;
+
+    sends = bad_property_logs = 0;
+    tcpm_fw_get_sink_caps_ext(&port, node);
+    ret = tcpm_pd_send_sink_cap_ext(&port);
+    if (expected_pdp < 0) {
+        if (ret != -EOPNOTSUPP || sends || bad_property_logs != expected_logs)
+            fprintf(stderr, "%s: ret=%d sends=%d logs=%d\n",
+                    name, ret, sends, bad_property_logs);
+        assert(ret == -EOPNOTSUPP && !sends && bad_property_logs == expected_logs);
+    } else {
+        assert(ret == 0 && sends == 1 && !bad_property_logs);
+        assert(wire.spr_op_pdp == expected_pdp && wire.spr_min_pdp == mw / 1000);
+        assert(wire.spr_max_pdp == 36 && wire.load_step == node->load_step);
+    }
+}
+
+int main(void)
+{
+    struct fwnode_handle node = { .load_step = true };
+    expect(&node, true, 0, -1, 0, "load step only");
+    node.load_step = false;
+    expect(&node, true, 0, -1, 0, "both properties missing");
+    expect(&node, false, 18000, 18, 0, "batteryless sink");
+    node.has_pdp = true;
+    node.count = 1;
+    node.pdp = 18000;
+    expect(&node, true, 15000, 18, 0, "explicit adapter");
+    expect(&node, true, 20000, -1, 0, "adapter below minimum");
+    node.count = 2;
+    expect(&node, true, 0, -1, 1, "malformed array");
+    node.count = 1;
+    node.error = -EPROTO;
+    expect(&node, true, 0, -1, 1, "malformed scalar");
+    node.error = 0;
+    node.pdp = 274000;
+    expect(&node, true, 0, -1, 1, "out of range before conversion");
+    return 0;
+}
+        """
+        declarations = []
+        for source_path, name in ((path, "sink_caps_ext_data"),
+                                  ("include/linux/usb/pd.h", "sink_caps_ext_msg")):
+            source = (ROOT / source_path).read_text()
+            declarations.append(re.search(rf"^struct {name} \{{[^}}]+\}}[^;]*;",
+                                          source, re.MULTILINE)[0])
+        run_c("\n".join([TYPES, *declarations, SUPPLIERS,
+                                 function(path, "tcpm_fw_get_sink_caps_ext"),
+                                 function(path, "tcpm_pd_send_sink_cap_ext"), MAIN]))
+
+
     def test_gpi_remove(self):
         path = "drivers/dma/qcom/gpi.c"
         run_c(COMMON + GPI + function(path, "gpi_send_cmd") +

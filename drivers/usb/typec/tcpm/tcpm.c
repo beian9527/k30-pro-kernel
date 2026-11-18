@@ -440,6 +440,7 @@ struct pd_identifier {
  * @spr_min_pdp: Sink Minimum PDP for SPR mode (in Watts)
  * @spr_op_pdp: Sink Operational PDP for SPR mode (in Watts)
  * @spr_max_pdp: Sink Maximum PDP for SPR mode (in Watts)
+ * @adapter_pdp_valid: Firmware supplied a usable adapter PDP
  */
 struct sink_caps_ext_data {
 	u8 load_step;
@@ -449,6 +450,7 @@ struct sink_caps_ext_data {
 	u8 spr_min_pdp;
 	u8 spr_op_pdp;
 	u8 spr_max_pdp;
+	bool adapter_pdp_valid;
 };
 
 enum aug_req_type {
@@ -1525,6 +1527,8 @@ static int tcpm_pd_send_sink_cap_ext(struct tcpm_port *port)
 	struct pd_message msg;
 	u8 data_obj_cnt;
 
+	if (port->self_powered && !data->adapter_pdp_valid)
+		return -EOPNOTSUPP;
 	if (!port->self_powered)
 		data->spr_op_pdp = operating_snk_watt;
 
@@ -8245,6 +8249,7 @@ static void tcpm_fw_get_sink_caps_ext(struct tcpm_port *port,
 				      struct fwnode_handle *fwnode)
 {
 	struct sink_caps_ext_data *caps = &port->sink_caps_ext;
+	const char *pdp = "charging-adapter-pdp-milliwatt";
 	int ret;
 	u32 val;
 
@@ -8275,10 +8280,18 @@ static void tcpm_fw_get_sink_caps_ext(struct tcpm_port *port,
 	 * is determined when populating Sink Caps Extended Data Block.
 	 */
 	if (port->self_powered) {
-		fwnode_property_read_u32(fwnode, "charging-adapter-pdp-milliwatt",
-					 &val);
-		caps->spr_op_pdp = (u8)(val / 1000);
 		caps->modes |= SINK_MODE_BATT;
+		caps->adapter_pdp_valid = false;
+		if (fwnode_property_present(fwnode, pdp)) {
+			if (fwnode_property_count_u32(fwnode, pdp) != 1 ||
+			    fwnode_property_read_u32(fwnode, pdp, &val) ||
+			    val > 100000) {
+				tcpm_log(port, "Invalid %s", pdp);
+			} else {
+				caps->spr_op_pdp = val / 1000;
+				caps->adapter_pdp_valid = true;
+			}
+		}
 	}
 
 	tcpm_parse_snk_pdos(port);

@@ -814,13 +814,6 @@
 		compatible = "usb-c-connector";
 		vbus-supply = <&pm8150b_vbus>;
 		op-sink-microwatt = <18000000>;
-		/*
-		 * 18000 mW = 18 W, matching op-sink-microwatt.  With
-		 * "self-powered" TCPM derives SPR Operational PDP from this
-		 * property (value / 1000, in watt); without it an uninitialised
-		 * stack value would be advertised in Sink Capabilities Ext.
-		 */
-		charging-adapter-pdp-milliwatt = <18000>;
 		power-role = "sink";
 		/*
 		 * The handset is OTG-capable in hardware, but mainline has no
