@@ -382,7 +382,8 @@ struct ufshcd_tx_eq_params {
  * @clk_scale_notify: notifies that clks are scaled up/down
  * @setup_clocks: called before touching any of the controller registers
  * @hce_enable_notify: called before and after HCE enable bit is set to allow
- *                     variant specific Uni-Pro initialization.
+ *                     variant specific Uni-Pro initialization. An error
+ *                     from either stage aborts controller enable.
  * @link_startup_notify: called before and after Link startup is carried out
  *                       to allow variant specific Uni-Pro initialization.
  * @negotiate_pwr_mode: called to negotiate power mode.

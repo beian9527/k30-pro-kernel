@@ -66,6 +66,18 @@ class DriverFaults(unittest.TestCase):
             function(ice, "qcom_ice_suspend"), function(ice, "qcom_ice_resume"),
         ], ICE_RESUME_TEST)
 
+    def test_d12_ufs_hce(self):
+        core = read_source("drivers/ufs/core/ufshcd.c")
+        qcom = read_source("drivers/ufs/host/ufs-qcom.c")
+        self.run_fixture(UFS_HCE_STUBS, [
+            function(qcom, "ufs_qcom_ice_enable"),
+            function(qcom, "ufs_qcom_hce_enable_notify"),
+            function(qcom, "ufs_qcom_fw_managed_hce_enable_notify"),
+            UFS_HCE_NOTIFY,
+            function(core, "ufshcd_hba_execute_hce"),
+            function(core, "ufshcd_hba_enable"),
+        ], UFS_HCE_TEST)
+
 
 UFS_SUPPLY_STUBS = r'''
 #include <assert.h>
@@ -263,6 +275,126 @@ int main(void)
     assert(core.count == 1 && iface.count == 1 && ice.hwkm_init_complete);
     assert(qcom_ice_suspend(&ice) == 0);
     assert(!core.count && !iface.count && !ice.hwkm_init_complete);
+    return 0;
+}
+'''
+
+
+UFS_HCE_STUBS = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <errno.h>
+
+#define UFSHCD_CAP_CRYPTO 1
+#define UFSHCI_QUIRK_BROKEN_HCE 1
+#define UFSHCD_UIC_MASK 1
+#define CONTROLLER_ENABLE 1
+#define REG_CONTROLLER_ENABLE 0
+#define dev_err(...) do {} while (0)
+
+enum ufs_notify_change_status { PRE_CHANGE, POST_CHANGE };
+struct ufs_hba;
+struct ufs_qcom_host { struct ufs_hba *hba; void *ice; };
+struct ufs_params { int hba_enable_delay_us; };
+struct ufs_hba {
+    int caps, quirks;
+    struct ufs_qcom_host *host;
+    struct ufs_params *vps;
+    bool active, irq, off, fw_managed;
+};
+static int pre_error, bist_error, hibern8_error, dme_error;
+static int starts, stops, resets, bist_calls, allocator_calls;
+
+static struct ufs_qcom_host *ufshcd_get_variant(struct ufs_hba *h)
+{
+    return h->host;
+}
+
+static int qcom_ice_enable(void *ice) { bist_calls++; return bist_error; }
+static int ufs_qcom_power_up_sequence(struct ufs_hba *h) { return pre_error; }
+static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host) { return 0; }
+static int ufs_qcom_check_hibern8(struct ufs_hba *h) { return hibern8_error; }
+static void ufs_qcom_enable_hw_clk_gating(struct ufs_hba *h) { assert(h->irq); }
+static void ufs_qcom_config_ice_allocator(struct ufs_qcom_host *host)
+{
+    allocator_calls++;
+}
+
+static void ufs_qcom_select_unipro_mode(struct ufs_qcom_host *host) {}
+static bool ufshcd_is_hba_active(struct ufs_hba *h) { return h->active; }
+static void ufshcd_set_link_off(struct ufs_hba *h) { h->off = true; }
+static void ufshcd_hba_stop(struct ufs_hba *h) { h->active = false; stops++; }
+static void ufshcd_hba_start(struct ufs_hba *h) { h->active = true; starts++; }
+static void ufshcd_delay_us(unsigned int delay, unsigned int max) {}
+static int ufshcd_wait_for_register(struct ufs_hba *h, int reg, int mask,
+                                    int val, int interval, int timeout)
+{
+    return h->active ? 0 : -ETIMEDOUT;
+}
+
+static void ufshcd_enable_intr(struct ufs_hba *h, int mask) { h->irq = true; }
+static void ufshcd_disable_intr(struct ufs_hba *h, int mask) { h->irq = false; }
+static int ufshcd_dme_reset(struct ufs_hba *h) { resets++; return dme_error; }
+static int ufshcd_dme_enable(struct ufs_hba *h) { return 0; }
+'''
+
+UFS_HCE_NOTIFY = r'''
+static int ufshcd_vops_hce_enable_notify(struct ufs_hba *h,
+                                        enum ufs_notify_change_status status)
+{
+    if (status == PRE_CHANGE && pre_error)
+        return pre_error;
+    if (h->fw_managed)
+        return ufs_qcom_fw_managed_hce_enable_notify(h, status);
+    return ufs_qcom_hce_enable_notify(h, status);
+}
+'''
+
+UFS_HCE_TEST = r'''
+int main(void)
+{
+    struct ufs_params params = {};
+    struct ufs_hba h = { .caps = UFSHCD_CAP_CRYPTO, .vps = &params };
+    struct ufs_qcom_host host = { .hba = &h };
+    h.host = &host;
+
+    pre_error = -EIO;
+    assert(ufshcd_hba_enable(&h) == -EIO);
+    assert(!starts && !bist_calls && !h.irq && h.off);
+
+    pre_error = 0;
+    bist_error = -ETIMEDOUT;
+    assert(ufshcd_hba_enable(&h) == -ETIMEDOUT);
+    assert(starts == 1 && stops == 1 && !h.active && !h.irq);
+    assert(bist_calls == 1 && !allocator_calls && h.caps == UFSHCD_CAP_CRYPTO);
+
+    bist_error = 0;
+    assert(ufshcd_hba_enable(&h) == 0);
+    assert(h.active && h.irq && bist_calls == 2 && allocator_calls == 1);
+
+    bist_error = -ETIMEDOUT;
+    assert(ufshcd_hba_enable(&h) == -ETIMEDOUT);
+    assert(starts == 3 && stops == 3 && !h.active && !h.irq);
+    assert(bist_calls == 3 && allocator_calls == 1);
+
+    h.quirks = UFSHCI_QUIRK_BROKEN_HCE;
+    h.fw_managed = true;
+    pre_error = -EIO;
+    assert(ufshcd_hba_enable(&h) == -EIO);
+    assert(!resets && !h.irq && bist_calls == 3);
+
+    pre_error = 0;
+    dme_error = -EIO;
+    assert(ufshcd_hba_enable(&h) == -EIO);
+    assert(resets == 1 && !h.irq && bist_calls == 3);
+
+    dme_error = 0;
+    assert(ufshcd_hba_enable(&h) == -ETIMEDOUT);
+    assert(resets == 2 && !h.irq && bist_calls == 4 && stops == 3);
+
+    bist_error = 0;
+    assert(ufshcd_hba_enable(&h) == 0);
+    assert(resets == 3 && h.irq && bist_calls == 5 && stops == 3);
     return 0;
 }
 '''
