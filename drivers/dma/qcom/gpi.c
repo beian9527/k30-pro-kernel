@@ -489,7 +489,7 @@ struct gchan {
 	u32 seid;
 	u32 protocol;
 	struct gpii *gpii;
-	enum gpi_ch_state ch_state;
+	/* Hardware may own the ring even if ALLOCATE or START timed out. */
 	bool allocated;
 	bool started;
 	bool resources_allocated;
@@ -514,7 +514,7 @@ struct gpii {
 	void __iomem *ev_cmd_reg;
 	void __iomem *ieob_clr_reg;
 	struct mutex ctrl_lock;
-	enum gpi_ev_state ev_state;
+	/* Set before ALLOCATE; cleared only on command completion. */
 	bool ev_allocated;
 	bool configured_irq;
 	bool irq_paused;
@@ -522,8 +522,11 @@ struct gpii {
 	rwlock_t pm_lock;
 	struct gpi_ring ev_ring;
 	struct tasklet_struct ev_task; /* event processing tasklet */
+	/* Serialized by ctrl_lock, with pm_lock excluding the command IRQ. */
 	struct completion cmd_completion;
 	enum gpi_cmd gpi_cmd;
+	u32 cmd_chid;
+	u32 cmd_state;
 	u32 cntxt_type_irq_msk;
 	bool ieob_set;
 };
@@ -684,7 +687,7 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
 	u32 chid = MAX_CHANNELS_PER_GPII;
 	unsigned long timeout;
 	void __iomem *cmd_reg;
-	u32 cmd;
+	u32 cmd, state;
 
 	if (gpi_cmd >= GPI_MAX_CMD)
 		return -EINVAL;
@@ -700,10 +703,6 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
 	dev_dbg(gpii->gpi_dev->dev,
 		"sending cmd: %s:%u\n", TO_GPI_CMD_STR(gpi_cmd), chid);
 
-	/* send opcode and wait for completion */
-	reinit_completion(&gpii->cmd_completion);
-	gpii->gpi_cmd = gpi_cmd;
-
 	cmd_reg = IS_CHAN_CMD(gpi_cmd) ? gchan->ch_cmd_reg : gpii->ev_cmd_reg;
 	cmd = IS_CHAN_CMD(gpi_cmd) ? GPII_n_CH_CMD(gpi_cmd_info[gpi_cmd].opcode, chid) :
 				     GPII_n_EV_CMD(gpi_cmd_info[gpi_cmd].opcode, 0);
@@ -714,9 +713,20 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
 		gchan->started = true;
 	else if (gpi_cmd == GPI_EV_CMD_ALLOCATE)
 		gpii->ev_allocated = true;
+
+	write_lock_irq(&gpii->pm_lock);
+	reinit_completion(&gpii->cmd_completion);
+	gpii->gpi_cmd = gpi_cmd;
+	gpii->cmd_chid = chid;
 	gpi_write_reg(gpii, cmd_reg, cmd);
+	write_unlock_irq(&gpii->pm_lock);
+
 	timeout = wait_for_completion_timeout(&gpii->cmd_completion,
 					      msecs_to_jiffies(CMD_TIMEOUT_MS));
+	write_lock_irq(&gpii->pm_lock);
+	gpii->gpi_cmd = GPI_MAX_CMD;
+	state = gpii->cmd_state;
+	write_unlock_irq(&gpii->pm_lock);
 	if (!timeout) {
 		dev_err(gpii->gpi_dev->dev, "cmd: %s completion timeout:%u\n",
 			TO_GPI_CMD_STR(gpi_cmd), chid);
@@ -726,20 +736,15 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
 	/* confirm new ch state is correct , if the cmd is a state change cmd */
 	if (gpi_cmd_info[gpi_cmd].state == STATE_IGNORE)
 		return 0;
+	if (state != gpi_cmd_info[gpi_cmd].state)
+		return -EIO;
 
-	if (IS_CHAN_CMD(gpi_cmd)) {
-		if (gchan->ch_state != gpi_cmd_info[gpi_cmd].state)
-			return -EIO;
-		if (gpi_cmd == GPI_CH_CMD_RESET)
-			gchan->started = false;
-		else if (gpi_cmd == GPI_CH_CMD_DE_ALLOC)
-			gchan->allocated = false;
-	} else {
-		if (gpii->ev_state != gpi_cmd_info[gpi_cmd].state)
-			return -EIO;
-		if (gpi_cmd == GPI_EV_CMD_DEALLOC)
-			gpii->ev_allocated = false;
-	}
+	if (gpi_cmd == GPI_CH_CMD_RESET)
+		gchan->started = false;
+	else if (gpi_cmd == GPI_CH_CMD_DE_ALLOC)
+		gchan->allocated = false;
+	else if (gpi_cmd == GPI_EV_CMD_DEALLOC)
+		gpii->ev_allocated = false;
 
 	return 0;
 }
@@ -774,6 +779,13 @@ static void gpi_process_ieob(struct gpii *gpii)
 	tasklet_hi_schedule(&gpii->ev_task);
 }
 
+static void gpi_complete_cmd(struct gpii *gpii, u32 state)
+{
+	gpii->cmd_state = state;
+	gpii->gpi_cmd = GPI_MAX_CMD;
+	complete(&gpii->cmd_completion);
+}
+
 /* process channel control interrupt */
 static void gpi_process_ch_ctrl_irq(struct gpii *gpii)
 {
@@ -781,38 +793,49 @@ static void gpi_process_ch_ctrl_irq(struct gpii *gpii)
 	u32 offset = GPII_n_CNTXT_SRC_GPII_CH_IRQ_OFFS(gpii_id);
 	u32 ch_irq = gpi_read_reg(gpii, gpii->regs + offset);
 	struct gchan *gchan;
-	u32 chid, state;
+	u32 state;
 
 	/* clear the status */
 	offset = GPII_n_CNTXT_SRC_CH_IRQ_CLR_OFFS(gpii_id);
 	gpi_write_reg(gpii, gpii->regs + offset, (u32)ch_irq);
 
-	for (chid = 0; chid < MAX_CHANNELS_PER_GPII; chid++) {
-		if (!(BIT(chid) & ch_irq))
-			continue;
+	if (!IS_CHAN_CMD(gpii->gpi_cmd) || !(ch_irq & BIT(gpii->cmd_chid)))
+		return;
 
-		gchan = &gpii->gchan[chid];
-		state = gpi_read_reg(gpii, gchan->ch_cntxt_base_reg +
-				     CNTXT_0_CONFIG);
-		state = FIELD_GET(GPII_n_CH_k_CNTXT_0_CHSTATE, state);
+	gchan = &gpii->gchan[gpii->cmd_chid];
+	state = gpi_read_reg(gpii, gchan->ch_cntxt_base_reg + CNTXT_0_CONFIG);
+	state = FIELD_GET(GPII_n_CH_k_CNTXT_0_CHSTATE, state);
 
-		/*
-		 * CH_CMD_DEALLOC cmd always successful. However cmd does
-		 * not change hardware status. So overwriting software state
-		 * to default state.
-		 */
-		if (gpii->gpi_cmd == GPI_CH_CMD_DE_ALLOC)
-			state = DEFAULT_CH_STATE;
-		gchan->ch_state = state;
+	if (state == CH_STATE_STOP_IN_PROC)
+		return;
 
-		/*
-		 * Triggering complete all if ch_state is not a stop in process.
-		 * Stop in process is a transition state and we will wait for
-		 * stop interrupt before notifying.
-		 */
-		if (gchan->ch_state != CH_STATE_STOP_IN_PROC)
-			complete_all(&gpii->cmd_completion);
-	}
+	/* The channel context may retain its state after DEALLOC. */
+	if (gpii->gpi_cmd == GPI_CH_CMD_DE_ALLOC && state != CH_STATE_ERROR)
+		state = CH_STATE_NOT_ALLOCATED;
+	gpi_complete_cmd(gpii, state);
+}
+
+static void gpi_process_ev_ctrl_irq(struct gpii *gpii)
+{
+	u32 id = gpii->gpii_id;
+	u32 sources, state;
+
+	sources = gpi_read_reg(gpii, gpii->regs + GPII_n_CNTXT_SRC_EV_CH_IRQ_OFFS(id));
+	gpi_write_reg(gpii, gpii->regs + GPII_n_CNTXT_SRC_EV_CH_IRQ_CLR_OFFS(id), sources);
+
+	/* Each instance uses event ring 0. */
+	if (gpii->gpi_cmd == GPI_MAX_CMD || IS_CHAN_CMD(gpii->gpi_cmd) ||
+	    !(sources & BIT(0)))
+		return;
+
+	state = gpi_read_reg(gpii, gpii->ev_cntxt_base_reg + CNTXT_0_CONFIG);
+	state = FIELD_GET(GPII_n_EV_k_CNTXT_0_CHSTATE, state);
+	/* Preserve the existing DEALLOC state convention. */
+	if (gpii->gpi_cmd == GPI_EV_CMD_DEALLOC)
+		state = EV_STATE_NOT_ALLOCATED;
+	dev_dbg(gpii->gpi_dev->dev, "setting EV state to %s\n",
+		TO_GPI_EV_STATE_STR(state));
+	gpi_complete_cmd(gpii, state);
 }
 
 /* processing gpi general error interrupts */
@@ -854,7 +877,6 @@ static void gpi_process_glob_err_irq(struct gpii *gpii)
 static irqreturn_t gpi_handle_irq(int irq, void *data)
 {
 	struct gpii *gpii = data;
-	u32 gpii_id = gpii->gpii_id;
 	u32 type, offset;
 	unsigned long flags;
 
@@ -888,33 +910,9 @@ static irqreturn_t gpi_handle_irq(int irq, void *data)
 
 		/* event control irq */
 		if (type & GPII_n_CNTXT_TYPE_IRQ_MSK_EV_CTRL) {
-			u32 ev_state;
-			u32 ev_ch_irq;
-
 			dev_dbg(gpii->gpi_dev->dev,
 				"processing EV CTRL interrupt\n");
-			offset = GPII_n_CNTXT_SRC_EV_CH_IRQ_OFFS(gpii_id);
-			ev_ch_irq = gpi_read_reg(gpii, gpii->regs + offset);
-
-			offset = GPII_n_CNTXT_SRC_EV_CH_IRQ_CLR_OFFS
-				(gpii_id);
-			gpi_write_reg(gpii, gpii->regs + offset, ev_ch_irq);
-			ev_state = gpi_read_reg(gpii, gpii->ev_cntxt_base_reg +
-						CNTXT_0_CONFIG);
-			ev_state = FIELD_GET(GPII_n_EV_k_CNTXT_0_CHSTATE, ev_state);
-
-			/*
-			 * CMD EV_CMD_DEALLOC is always successful. However
-			 * cmd does not change hardware status. So overwriting
-			 * software state to default state.
-			 */
-			if (gpii->gpi_cmd == GPI_EV_CMD_DEALLOC)
-				ev_state = DEFAULT_EV_CH_STATE;
-
-			gpii->ev_state = ev_state;
-			dev_dbg(gpii->gpi_dev->dev, "setting EV state to %s\n",
-				TO_GPI_EV_STATE_STR(gpii->ev_state));
-			complete_all(&gpii->cmd_completion);
+			gpi_process_ev_ctrl_irq(gpii);
 			type &= ~(GPII_n_CNTXT_TYPE_IRQ_MSK_EV_CTRL);
 		}
 
@@ -2388,6 +2386,7 @@ static int gpi_probe(struct platform_device *pdev)
 		tasklet_init(&gpii->ev_task, gpi_ev_tasklet,
 			     (unsigned long)gpii);
 		init_completion(&gpii->cmd_completion);
+		gpii->gpi_cmd = GPI_MAX_CMD;
 		gpii->gpii_id = i;
 		gpii->regs = gpi_dev->ee_base;
 		gpii->gpi_dev = gpi_dev;

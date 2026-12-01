@@ -1128,6 +1128,12 @@ static int smb_get_property(struct power_supply *psy,
 	int current_max;
 	int rc;
 
+	if ((psp == POWER_SUPPLY_PROP_CURRENT_MAX ||
+	     psp == POWER_SUPPLY_PROP_USB_TYPE) &&
+	    /* Pair with probe publication before using chg_psy. */
+	    !smp_load_acquire(&chip->ready))
+		return -EAGAIN;
+
 	switch (psp) {
 	case POWER_SUPPLY_PROP_MANUFACTURER:
 		val->strval = "Qualcomm";
@@ -1137,8 +1143,6 @@ static int smb_get_property(struct power_supply *psy,
 		return 0;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		/* Adapter capability, never the limit userspace programmed. */
-		if (!READ_ONCE(chip->ready))
-			return -EAGAIN;
 		rc = smb_get_current_max(chip, &current_max);
 		if (rc < 0)
 			return rc;
@@ -1715,6 +1719,20 @@ static int smb_probe(struct platform_device *pdev)
 	chip->variant = variant;
 	mutex_init(&chip->icl_user_lock);
 
+	/*
+	 * Acquire both mandatory channels before taking control of charging.
+	 * The IIO provider may defer probe while firmware still owns the charger.
+	 */
+	chip->usb_in_v_chan = devm_iio_channel_get(chip->dev, "usbin_v");
+	if (IS_ERR(chip->usb_in_v_chan))
+		return dev_err_probe(chip->dev, PTR_ERR(chip->usb_in_v_chan),
+				     "Couldn't get usbin_v IIO channel\n");
+
+	chip->usb_in_i_chan = devm_iio_channel_get(chip->dev, "usbin_i");
+	if (IS_ERR(chip->usb_in_i_chan))
+		return dev_err_probe(chip->dev, PTR_ERR(chip->usb_in_i_chan),
+				     "Couldn't get usbin_i IIO channel\n");
+
 	rc = devm_add_action_or_reset(chip->dev, smb_disable_charging, chip);
 	if (rc)
 		return rc;
@@ -1729,21 +1747,6 @@ static int smb_probe(struct platform_device *pdev)
 		if (rc)
 			return dev_err_probe(chip->dev, rc,
 					     "Couldn't select software charge control\n");
-	}
-
-	/*
-	 * Both IIO channels are mandatory and are validated here, once.  The
-	 * property paths therefore use them directly without IS_ERR() checks.
-	 */
-	chip->usb_in_v_chan = devm_iio_channel_get(chip->dev, "usbin_v");
-	if (IS_ERR(chip->usb_in_v_chan))
-		return dev_err_probe(chip->dev, PTR_ERR(chip->usb_in_v_chan),
-				     "Couldn't get usbin_v IIO channel\n");
-
-	chip->usb_in_i_chan = devm_iio_channel_get(chip->dev, "usbin_i");
-	if (IS_ERR(chip->usb_in_i_chan)) {
-		return dev_err_probe(chip->dev, PTR_ERR(chip->usb_in_i_chan),
-				     "Couldn't get usbin_i IIO channel\n");
 	}
 
 	if (chip->gen == SMB5) {
@@ -1874,8 +1877,10 @@ static int smb_probe(struct platform_device *pdev)
 		rc = regmap_update_bits(chip->regmap,
 					chip->base + CHARGING_ENABLE_CMD,
 					CHARGING_ENABLE_CMD_BIT, CHARGING_ENABLE_CMD_BIT);
-	if (!rc)
-		WRITE_ONCE(chip->ready, true);
+	if (!rc) {
+		/* Publish charger setup to the acquire in smb_get_property(). */
+		smp_store_release(&chip->ready, true);
+	}
 	mutex_unlock(&chip->icl_user_lock);
 	if (rc)
 		return dev_err_probe(chip->dev, rc, "Couldn't enable configured charger\n");

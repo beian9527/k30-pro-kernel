@@ -333,8 +333,8 @@ struct dma_chan {};
 struct gpii;
 struct virt_dma_chan { int task; bool resources; };
 struct gchan { struct virt_dma_chan vc; void *config; struct gpii *gpii; struct dma_chan chan; struct gpi_ring ch_ring;
- enum gpi_pm_state pm_state; u32 protocol, chid, ch_state;
- bool allocated, started, resources_allocated; void *ch_cmd_reg; };
+ enum gpi_pm_state pm_state; u32 protocol, chid;
+ bool allocated, started, resources_allocated; void *ch_cmd_reg, *ch_cntxt_base_reg; };
 struct device { void *of_node; };
 struct dma_device {};
 struct completion { int done; };
@@ -346,8 +346,10 @@ struct platform_device { struct device dev; struct gpi_dev *data; };
 #define platform_get_drvdata(p) ((p)->data)
 #define BIT(i) (1U << (i))
 struct gpii { struct gpi_dev *gpi_dev; struct gchan gchan[2]; struct gpi_ring ev_ring;
- enum gpi_pm_state pm_state; int pm_lock, ctrl_lock, ev_task, irq, cmd_completion;
- enum gpi_cmd gpi_cmd; bool ev_allocated, configured_irq, irq_paused; u32 ev_state; void *ev_cmd_reg; };
+ enum gpi_pm_state pm_state; int pm_lock, ctrl_lock, ev_task, irq;
+ struct completion cmd_completion;
+ enum gpi_cmd gpi_cmd; bool ev_allocated, configured_irq, irq_paused;
+ u32 cmd_chid, cmd_state, gpii_id; void *ev_cmd_reg, *regs, *ev_cntxt_base_reg; };
 #define to_gchan(p) ((struct gchan *)((char *)(p) - __builtin_offsetof(struct gchan, chan)))
 static struct gpii *current;
 static int steps, fail_at, fail_cleanup_at, ring_allocs, fail_ring, fail_irq;
@@ -355,20 +357,31 @@ static int trace_cmd[128], trace_ch[128], count[7][3];
 static u32 last_ch;
 static bool hw_ch[2], hw_ev, allow_live_irq_teardown;
 static int irq_depth, irq_enables;
+static void (*deliver_control_irq)(struct gpii *g);
+static void (*clear_control_irq)(struct gpii *g, void *addr, u32 sources);
 static void enable_irq(int irq) { assert(irq_depth == 1); irq_depth--; irq_enables++; }
 static void disable_irq(int irq) { assert(!irq_depth); irq_depth++; }
-static void reinit_completion(int *p) {}
+static void reinit_completion(struct completion *p) { p->done = 0; }
 static void gpi_write_reg(struct gpii *g, void *addr, u32 cmd) {
+ if (addr && clear_control_irq) {
+   clear_control_irq(g, addr, cmd);
+   return;
+ }
+ assert(g->pm_lock);
  current = g; last_ch = cmd % 4; int c = g->gpi_cmd;
  trace_cmd[steps] = c; trace_ch[steps] = last_ch; steps++; count[c][last_ch]++;
  if (c == GPI_CH_CMD_ALLOCATE) hw_ch[last_ch] = true;
  if (c == GPI_EV_CMD_ALLOCATE) hw_ev = true;
 }
-static int wait_for_completion_timeout(int *p, int timeout) {
+static int wait_for_completion_timeout(struct completion *p, int timeout) {
+ assert(!current->pm_lock);
  if (irq_depth || steps == fail_at || steps == fail_cleanup_at) return 0;
+ if (deliver_control_irq) {
+   deliver_control_irq(current);
+   return p->done;
+ }
  int c = current->gpi_cmd;
- if (IS_CHAN_CMD(c)) current->gchan[last_ch].ch_state = gpi_cmd_info[c].state;
- else current->ev_state = gpi_cmd_info[c].state;
+ current->cmd_state = gpi_cmd_info[c].state;
  if (c == GPI_CH_CMD_DE_ALLOC) hw_ch[last_ch] = false;
  if (c == GPI_EV_CMD_DEALLOC) hw_ev = false;
  return 1;
@@ -939,6 +952,89 @@ int main(void) {
 }
 ''')
 
+    def test_gpi_control_irq_ownership(self):
+        path = "drivers/dma/qcom/gpi.c"
+        run_c(COMMON + GPI + r'''
+#define GPII_n_CNTXT_SRC_GPII_CH_IRQ_OFFS(id) 0
+#define GPII_n_CNTXT_SRC_CH_IRQ_CLR_OFFS(id) 4
+#define GPII_n_CNTXT_SRC_EV_CH_IRQ_OFFS(id) 8
+#define GPII_n_CNTXT_SRC_EV_CH_IRQ_CLR_OFFS(id) 12
+#define GPII_n_CH_k_CNTXT_0_CHSTATE 0xf
+#define GPII_n_EV_k_CNTXT_0_CHSTATE 0xf
+#define FIELD_GET(mask, value) ((value) & (mask))
+#define CNTXT_0_CONFIG 0
+#define CH_STATE_STOP_IN_PROC 4
+#define CH_STATE_ERROR 15
+#define CH_STATE_NOT_ALLOCATED 0
+#define EV_STATE_NOT_ALLOCATED 0
+static u32 gpi_read_reg(struct gpii *g, void *addr) { return *(u32 *)addr; }
+static void ack_control_irq(struct gpii *g, void *addr, u32 sources) {
+    if (addr == g->regs + GPII_n_CNTXT_SRC_CH_IRQ_CLR_OFFS(0))
+        ((u32 *)g->regs)[0] &= ~sources;
+    else {
+        assert(addr == g->regs + GPII_n_CNTXT_SRC_EV_CH_IRQ_CLR_OFFS(0));
+        ((u32 *)g->regs)[2] &= ~sources;
+    }
+}
+static void complete(struct completion *c) { c->done++; }
+''' + '\n'.join(function(path, name) for name in (
+            "gpi_send_cmd", "gpi_complete_cmd", "gpi_process_ch_ctrl_irq",
+            "gpi_process_ev_ctrl_irq")) + r'''
+static bool deliver_match;
+static void handle_control_irqs(struct gpii *g) {
+    u32 *regs = g->regs;
+    bool channel = IS_CHAN_CMD(g->gpi_cmd);
+
+    regs[0] = BIT(0);
+    regs[2] = channel ? BIT(0) : BIT(1);
+    gpi_process_ch_ctrl_irq(g);
+    gpi_process_ev_ctrl_irq(g);
+    assert(!regs[0] && !regs[2] && !g->cmd_completion.done);
+    if (!deliver_match)
+        return;
+
+    if (channel) {
+        regs[0] = BIT(1);
+        gpi_process_ch_ctrl_irq(g);
+    } else {
+        regs[2] = BIT(0);
+        gpi_process_ev_ctrl_irq(g);
+    }
+    assert(g->cmd_completion.done == 1);
+}
+
+int main(void) {
+    struct gpii g = { .gpi_cmd = GPI_MAX_CMD, .ev_allocated = true };
+    struct gchan *ch = &g.gchan[1];
+    u32 regs[4] = {};
+    u32 ch_state = 1, ev_state = 1;
+
+    g.regs = regs;
+    g.ev_cntxt_base_reg = &ev_state;
+    ch->chid = 1;
+    ch->ch_cntxt_base_reg = &ch_state;
+    ch->allocated = true;
+    clear_control_irq = ack_control_irq;
+    deliver_control_irq = handle_control_irqs;
+
+    assert(gpi_send_cmd(&g, ch, GPI_CH_CMD_DE_ALLOC) == -EIO && ch->allocated);
+    assert(gpi_send_cmd(&g, NULL, GPI_EV_CMD_DEALLOC) == -EIO && g.ev_allocated);
+    regs[0] = BIT(1);
+    regs[2] = BIT(0);
+    gpi_process_ch_ctrl_irq(&g);
+    gpi_process_ev_ctrl_irq(&g);
+    assert(!regs[0] && !regs[2] && !g.cmd_completion.done);
+
+    deliver_match = true;
+    ch_state = CH_STATE_ERROR;
+    assert(gpi_send_cmd(&g, ch, GPI_CH_CMD_DE_ALLOC) == -EIO && ch->allocated);
+    ch_state = 1;
+    assert(!gpi_send_cmd(&g, ch, GPI_CH_CMD_DE_ALLOC) && !ch->allocated);
+    assert(!gpi_send_cmd(&g, NULL, GPI_EV_CMD_DEALLOC) && !g.ev_allocated);
+    return 0;
+}
+''')
+
     def test_dma_managed_consumer(self):
         path = "drivers/dma/dmaengine.c"
         run_c(COMMON + r'''
@@ -1486,7 +1582,8 @@ int main(void) {
  assert(!provider && !dma_registered && !instances[2].configured_irq);
  assert(instances[2].ev_ring.configured && instances[2].gchan[1].ch_ring.configured);
  assert(instances[2].ev_task && freed_channels == 2);
- puts("GPI remove: registry revocation, held-reference wait, active/paused teardown, repeat lifecycle and timeout retention PASS");
+ puts("GPI remove: registry revocation, simulated reference release, "
+      "active/paused teardown, repeat lifecycle and timeout retention PASS");
 }
 ''', pthread=True)
 
