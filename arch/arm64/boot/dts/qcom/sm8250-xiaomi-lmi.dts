@@ -3,8 +3,8 @@
  * Xiaomi Redmi K30 Pro / POCO F2 Pro (lmi), SM8250.
  *
  * Shared hardware description for the headless Linux (server) image.
- * Audio, DSPs, display, touch and Venus are enabled; camera and cellular
- * modem support remain outside the product scope.
+ * Display, touch, Venus, the ADSP and the CDSP are enabled; audio, camera
+ * and cellular modem support remain outside the product scope.
  *
  * /memory below describes the 12 GiB SKU only; U-Boot does not patch it.
  */
@@ -14,8 +14,6 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
-#include <dt-bindings/sound/qcom,q6afe.h>
-#include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/usb/pd.h>
 #include "sm8250.dtsi"
 #include "pm8150.dtsi"
@@ -35,6 +33,28 @@
 
 /* The SLPI SMP2P control edge has no users after removing the remoteproc. */
 /delete-node/ &{/smp2p-slpi};
+
+/*
+ * Audio is retired (DR-51, 2026-12-08).  A headless server has no consumer
+ * for the sound card, the WCD9380 codec, the SoundWire macros or the TFA9874
+ * amplifier.  Remove the sound card first so that no dai-link keeps a phandle
+ * to a node that is about to disappear, then the codec chain -- including the
+ * WSA macro and swr0, which the dtsi wires to `vamacro` as its fsgen clock.
+ *
+ * The ADSP itself stays: its glink edge carries the IPCRTR (QRTR), pcie_drv,
+ * mhi_sat and fastrpc channels, and the PCIe/MHI pair is what brings the
+ * QCA6390 WiFi up.  Only the audio services behind it go away.
+ */
+/delete-node/ &sound;
+/delete-node/ &swr0;
+/delete-node/ &wsamacro;
+/delete-node/ &q6afedai;
+/delete-node/ &q6asmdai;
+/delete-node/ &swr1;
+/delete-node/ &swr2;
+/delete-node/ &rxmacro;
+/delete-node/ &txmacro;
+/delete-node/ &vamacro;
 
 / {
 	model = "Xiaomi Redmi K30 Pro / POCO F2 Pro";
@@ -117,32 +137,6 @@
 		voltage-max-design-microvolt = <4460000>;
 		constant-charge-current-max-microamp = <3000000>;
 		constant-charge-voltage-max-microvolt = <4460000>;
-	};
-
-	wcd938x: audio-codec {
-		compatible = "qcom,wcd9380-codec";
-		pinctrl-names = "default";
-		pinctrl-0 = <&wcd938x_reset_default>;
-
-		reset-gpios = <&tlmm 32 GPIO_ACTIVE_LOW>;
-
-		vdd-buck-supply = <&vreg_s4a_1p8>;
-		vdd-rxtx-supply = <&vreg_s4a_1p8>;
-		vdd-io-supply = <&vreg_s4a_1p8>;
-		vdd-mic-bias-supply = <&vreg_bob>;
-
-		qcom,micbias1-microvolt = <2750000>;
-		qcom,micbias2-microvolt = <2750000>;
-		qcom,micbias3-microvolt = <2750000>;
-		qcom,micbias4-microvolt = <2750000>;
-		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000
-							  500000 500000 500000 500000>;
-		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
-		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
-		qcom,rx-device = <&wcd_rx>;
-		qcom,tx-device = <&wcd_tx>;
-
-		#sound-dai-cells = <1>;
 	};
 
 	vph_pwr: vph-pwr-regulator {
@@ -455,47 +449,6 @@
 	};
 };
 
-&adsp {
-	status = "okay";
-	firmware-name = "qcom/sm8250/xiaomi/lmi/adsp.mdt";
-};
-
-&vamacro {
-	/* lmi's factory kona-va-bolero.dtsi: S4A, 600 kHz DMIC clock. */
-	vdd-micb-supply = <&vreg_s4a_1p8>;
-	qcom,dmic-sample-rate = <600000>;
-	status = "okay";
-};
-
-&rxmacro {
-	status = "okay";
-};
-
-&txmacro {
-	status = "okay";
-};
-
-&swr1 {
-	status = "okay";
-
-	wcd_rx: wcd9380-rx@0,4 {
-		compatible = "sdw20217010d00";
-		reg = <0 4>;
-		qcom,rx-port-mapping = <1 2 3 4 5>;
-	};
-};
-
-&swr2 {
-	status = "okay";
-
-	wcd_tx: wcd9380-tx@0,3 {
-		compatible = "sdw20217010d00";
-		reg = <0 3>;
-		qcom,tx-port-mapping = <2 3 4 5>;
-	};
-};
-
-/* lpass_tlmm is enabled by default in sm8250.dtsi; no board override needed. */
 &venus {
 	firmware-name = "qcom/sm8250/xiaomi/lmi/venus.mdt";
 	status = "okay";
@@ -628,6 +581,11 @@
 	status = "okay";
 };
 
+&adsp {
+	status = "okay";
+	firmware-name = "qcom/sm8250/xiaomi/lmi/adsp.mdt";
+};
+
 &cdsp {
 	firmware-name = "qcom/sm8250/xiaomi/lmi/cdsp.mdt";
 	/*
@@ -640,139 +598,6 @@
 	 * interconnect hardware, not from DT.
 	 */
 	status = "okay";
-};
-
-&i2c3 {
-	clock-frequency = <100000>;
-	status = "okay";
-
-	tfa9874: codec@34 {
-		compatible = "nxp,tfa9874";
-		reg = <0x34>;
-
-		reset-gpios = <&tlmm 114 GPIO_ACTIVE_HIGH>;
-
-		pinctrl-0 = <&smartpa_enable_active>;
-		pinctrl-names = "default";
-
-		sound-name-prefix = "Speaker";
-		#sound-dai-cells = <0>;
-	};
-};
-
-&q6afedai {
-	dai@16 {
-		reg = <PRIMARY_MI2S_RX>;
-		qcom,sd-lines = <0>;
-	};
-};
-
-&q6asmdai {
-	dai@0 {
-		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
-	};
-
-	dai@1 {
-		reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
-	};
-
-	dai@2 {
-		reg = <MSM_FRONTEND_DAI_MULTIMEDIA3>;
-	};
-};
-
-&sound {
-	compatible = "qcom,sm8250-sndcard";
-	/* TX3 is forced to mono in the driver; no channel-map property needed. */
-	pinctrl-0 = <&pri_mi2s_active>;
-	pinctrl-names = "default";
-	model = "Xiaomi lmi";
-	widgets = "Speaker", "Speaker";
-	/* Factory lmi audio routing: internal AMIC1 through WCD ADC1. */
-	audio-routing = "AMIC1", "MIC BIAS1",
-			"TX SWR_ADC0", "ADC1_OUTPUT",
-			"Speaker", "Speaker OUT";
-
-	mm1-dai-link {
-		link-name = "MultiMedia1";
-		cpu {
-			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
-		};
-	};
-
-	mm2-dai-link {
-		link-name = "MultiMedia2";
-		cpu {
-			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
-		};
-	};
-
-	mm3-dai-link {
-		link-name = "MultiMedia3";
-		cpu {
-			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
-		};
-	};
-
-	speaker-dai-link {
-		link-name = "TFA9874 Playback";
-		cpu {
-			sound-dai = <&q6afedai PRIMARY_MI2S_RX>;
-		};
-
-		platform {
-			sound-dai = <&q6routing>;
-		};
-
-		codec {
-			sound-dai = <&tfa9874>;
-		};
-	};
-
-	wcd-playback-dai-link {
-		link-name = "WCD Playback";
-		cpu {
-			sound-dai = <&q6afedai RX_CODEC_DMA_RX_0>;
-		};
-
-		codec {
-			sound-dai = <&wcd938x 0>, <&swr1 0>, <&rxmacro 0>;
-		};
-
-		platform {
-			sound-dai = <&q6routing>;
-		};
-	};
-
-	wcd-capture-dai-link {
-		link-name = "WCD Capture";
-		cpu {
-			sound-dai = <&q6afedai TX_CODEC_DMA_TX_3>;
-		};
-
-		codec {
-			sound-dai = <&wcd938x 1>, <&swr2 0>, <&txmacro 0>;
-		};
-
-		platform {
-			sound-dai = <&q6routing>;
-		};
-	};
-
-	va-dai-link {
-		link-name = "VA Capture";
-		cpu {
-			sound-dai = <&q6afedai VA_CODEC_DMA_TX_0>;
-		};
-
-		platform {
-			sound-dai = <&q6routing>;
-		};
-
-		codec {
-			sound-dai = <&vamacro 0>;
-		};
-	};
 };
 
 &i2c13 {
@@ -1029,19 +854,7 @@
 		bias-pull-up;
 	};
 
-	smartpa_enable_active: smartpa-enable-active-state {
-		pins = "gpio114";
-		function = "gpio";
-		drive-strength = <2>;
-		output-low;
-	};
 
-	wcd938x_reset_default: wcd938x-reset-default-state {
-		pins = "gpio32";
-		function = "gpio";
-		drive-strength = <16>;
-		output-high;
-	};
 
 };
 
