@@ -796,7 +796,7 @@ int main(void) {
         hdr = (ROOT / header).read_text()
         config = hdr[hdr.index("struct gpi_i2c_dma_buf {"):hdr.index("#endif")]
         real = '\n'.join(function(i2c, name) for name in (
-            "i2c_gpi_cb_result", "i2c_gpi_read_cmd_result", "geni_i2c_gpi_map_buf",
+            "i2c_gpi_cb_result", "geni_i2c_gpi_map_buf",
             "geni_i2c_gpi_submit", "geni_i2c_gpi_stop", "geni_i2c_gpi_xfer",
         ))
         shim = r'''
@@ -846,7 +846,7 @@ struct geni_i2c_dev {
     bool gpi_stop_failed;
 };
 static struct dma_async_tx_descriptor descriptors[2];
-static bool fail_stop, fail_rx_prep, timeout, io_error;
+static bool fail_stop, fail_rx_prep, timeout, io_error, tx_only;
 static int mapped, synced, issued, stops, dev_refs;
 static unsigned char caller[4];
 static struct device wrapper, i2c_dev = { &wrapper };
@@ -913,11 +913,12 @@ static void dma_async_issue_pending(struct dma_chan *chan)
     if (timeout || chan->rx)
         return;
 
-    tx->callback_result(tx->callback_param, io_error ? &failure : &success);
     if (rx->held && !io_error) {
         memset(rx->held->data, 0x42, rx->held->len);
-        rx->callback_result(rx->callback_param, &success);
+        if (!tx_only)
+            rx->callback_result(rx->callback_param, &success);
     }
+    tx->callback_result(tx->callback_param, io_error ? &failure : &success);
     drop_descriptor(rx);
     drop_descriptor(tx);
 }
@@ -942,6 +943,7 @@ int main(void)
     struct i2c_msg msg = {.addr = 0x38, .len = sizeof(caller),
                           .flags = I2C_M_RD | I2C_M_DMA_SAFE, .buf = caller};
 
+    tx_only = true;
     assert(geni_i2c_gpi_xfer(&gi2c, &msg, 1) == 1);
     assert(synced == 1 && !mapped && !dev_refs && caller[0] == 0x42);
 
@@ -951,6 +953,7 @@ int main(void)
     assert(descriptors[0].held && descriptors[0].held->refs == 1);
     assert(geni_i2c_gpi_xfer(&gi2c, &msg, 1) == -EIO);
     assert(issued == 2 && stops == 2 && synced == 1 && mapped == 1);
+    tx_only = false;
     fail_rx_prep = fail_stop = false;
     assert(geni_i2c_gpi_xfer(&gi2c, &msg, 1) == 1);
     assert(!gi2c.gpi_stop_failed && synced == 2 && !mapped && !dev_refs);
