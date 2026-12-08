@@ -89,8 +89,7 @@ struct ams667uu01 {
 
 	/*
 	 * ESD fault monitoring on the panel's fault line (TLMM GPIO51 on
-	 * lmi, active-low: healthy panel drives it high, a fault latches
-	 * it low until power is cycled).
+	 * lmi, active-low: healthy panel drives it high).
 	 */
 	struct gpio_desc *esd_gpio;
 	int esd_irq;
@@ -296,7 +295,8 @@ static int ams667uu01_power_off(struct ams667uu01 *ctx)
 {
 	int ret;
 
-	if (ctx->powered) {
+	/* A faulted panel may no longer answer DCS sleep commands. */
+	if (ctx->powered && !ctx->last_error) {
 		ret = ams667uu01_off(ctx);
 		if (ret)
 			dev_err(&ctx->dsi->dev, "failed to power down panel: %d\n", ret);
@@ -389,7 +389,7 @@ static void ams667uu01_esd_schedule_arm(struct ams667uu01 *ctx)
 }
 
 /*
- * Request a normal userspace modeset instead of committing from this work item.
+ * Queue a KMS modeset instead of committing from this work item.
  * Even a nonblocking atomic commit may wait for an old commit's hw_done. That
  * would also prevent monitor_stop() from draining this work during detach.
  */
@@ -826,6 +826,8 @@ static int ams667uu01_test_recovery(void *data, u64 value)
 		/* Simulate lost panel output while keeping the requested brightness. */
 		ret = ams667uu01_write_brightness(ctx, 0);
 		if (!ret) {
+			/* Exercise the same reset recovery as a latched ESD fault. */
+			ctx->last_error = -EIO;
 			ctx->recovery_requested = true;
 			mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work, 0);
 		}

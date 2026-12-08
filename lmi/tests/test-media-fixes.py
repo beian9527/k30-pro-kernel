@@ -179,12 +179,13 @@ def panel_recovery():
     common = common.replace('assert(m->held); m->held = false;',
                             'assert(m->held); m->held = false; assert(!pthread_mutex_unlock(&m->native));')
     panel = core.PANEL.replace('static int init_error,',
-        'static int hardware_brightness; static bool pause_recovery = true;\n'
+        'static int hardware_brightness, off_calls; static bool pause_recovery = true;\n'
         'static sem_t acquiring, resume;\nstatic int init_error,')
     panel = panel.replace('on_calls++; return init_error;',
                           'on_calls++; if (!init_error) hardware_brightness = b; return init_error;')
     panel = panel.replace('return brightness_error;',
                           'if (!brightness_error) { hardware_brightness = b; } return brightness_error;')
+    panel = panel.replace('return off_error;', 'off_calls++; return off_error;')
     panel = panel.replace('assert(!current->lock.held); trylocks++;',
         'if (pause_recovery) { pause_recovery=false; sem_post(&acquiring); sem_wait(&resume); } trylocks++;')
     funcs = core.panel_functions() + core.panel_core()
@@ -216,6 +217,7 @@ int main(void) {
     assert(notifications==1 && state.link_status==DRM_MODE_LINK_STATUS_BAD && !c.recovery_requested);
     assert(c.powered && c.enabled && c.last_error==-EIO && on_calls==1);
     drm_panel_disable(&c.panel); drm_panel_unprepare(&c.panel);
+    assert(!off_calls && reset.value && !rails[0].refs && !rails[1].refs);
     bl.brightness=400;
     assert(ams667uu01_bl_update(&bl)==-EIO && c.brightness==400 && hardware_brightness==100);
     drm_panel_prepare(&c.panel); drm_panel_enable(&c.panel);
@@ -239,8 +241,10 @@ int main(void) {
          'c.stopping && !c.powered && !c.enabled && !c.connector'),
         ('Panel missing BAD notification', 'drm_sysfs_connector_hotplug_event(connector);',
          'notifications==1 && state.link_status==DRM_MODE_LINK_STATUS_BAD && !c.recovery_requested'),
+        ('Faulted panel sends DCS sleep', ' && !ctx->last_error',
+         '!off_calls && reset.value && !rails[0].refs && !rails[1].refs'),
     ):
-        mutant = funcs.replace(old, '')
+        mutant = funcs.replace(old, '', 1)
         assert mutant != funcs
         run_c(label, prefix + mutant + main, assertion=expected)
     run_c("Panel retained supply-failure and uncertain-unwind vectors",

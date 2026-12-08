@@ -473,6 +473,7 @@ struct gpi_dev {
 	struct dma_device dma_device;
 	struct completion released;
 	bool removing;
+	bool retain_region;
 	struct device *dev;
 	struct resource *res;
 	void __iomem *regs;
@@ -493,7 +494,6 @@ struct gchan {
 	bool allocated;
 	bool started;
 	bool stopped;
-	enum gpi_cmd pending_stop_cmd;
 	bool resources_allocated;
 	enum gpi_pm_state pm_state;
 	void __iomem *ch_cntxt_base_reg;
@@ -520,6 +520,7 @@ struct gpii {
 	bool ev_allocated;
 	bool configured_irq;
 	bool irq_paused;
+	bool cmd_timed_out;
 	enum gpi_pm_state pm_state;
 	rwlock_t pm_lock;
 	struct gpi_ring ev_ring;
@@ -581,6 +582,22 @@ static inline void *to_virtual(const struct gpi_ring *const ring, phys_addr_t ad
 static inline u32 gpi_read_reg(struct gpii *gpii, void __iomem *addr)
 {
 	return readl_relaxed(addr);
+}
+
+static int gpi_config_interrupts(struct gpii *gpii,
+				 enum gpii_irq_settings settings, bool mask);
+
+/* A control IRQ has no command sequence number, so a timeout is terminal. */
+static void gpi_quarantine(struct gpii *gpii)
+{
+	int i;
+
+	WRITE_ONCE(gpii->cmd_timed_out, true);
+	gpii->pm_state = PREPARE_TERMINATE;
+	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++)
+		gpii->gchan[i].pm_state = PREPARE_TERMINATE;
+	if (gpii->configured_irq)
+		gpi_config_interrupts(gpii, MASK_IEOB_SETTINGS, 0);
 }
 
 static inline void gpi_write_reg(struct gpii *gpii, void __iomem *addr, u32 val)
@@ -700,21 +717,9 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
 	if (IS_CHAN_CMD(gpi_cmd))
 		chid = gchan->chid;
 
-	/*
-	 * A command that timed out can complete later. Observe its final
-	 * channel state before sending another command to that channel.
-	 */
-	if (gchan && gchan->pending_stop_cmd) {
-		if (gchan->pending_stop_cmd != gpi_cmd)
-			return -EBUSY;
-
-		state = gpi_read_reg(gpii, gchan->ch_cntxt_base_reg + CNTXT_0_CONFIG);
-		state = FIELD_GET(GPII_n_CH_k_CNTXT_0_CHSTATE, state);
-		if (state != gpi_cmd_info[gpi_cmd].state)
-			return -EAGAIN;
-
-		goto complete_stop;
-	}
+	/* Control IRQs carry no command sequence number. */
+	if (gpii->cmd_timed_out)
+		return -EIO;
 
 	/* Commands need their completion IRQ even when DMA is paused. */
 	if (gpii->irq_paused) {
@@ -748,13 +753,13 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
 	timeout = wait_for_completion_timeout(&gpii->cmd_completion,
 					      msecs_to_jiffies(CMD_TIMEOUT_MS));
 	write_lock_irq(&gpii->pm_lock);
+	if (!timeout && gpii->gpi_cmd != GPI_MAX_CMD)
+		gpi_quarantine(gpii);
 	gpii->gpi_cmd = GPI_MAX_CMD;
 	state = gpii->cmd_state;
 	write_unlock_irq(&gpii->pm_lock);
-	if (!timeout) {
-		if (gpi_cmd == GPI_CH_CMD_STOP || gpi_cmd == GPI_CH_CMD_RESET)
-			gchan->pending_stop_cmd = gpi_cmd;
-		dev_err(gpii->gpi_dev->dev, "cmd: %s completion timeout:%u\n",
+	if (gpii->cmd_timed_out) {
+		dev_err(gpii->gpi_dev->dev, "cmd: %s completion timeout:%u; instance disabled until reboot\n",
 			TO_GPI_CMD_STR(gpi_cmd), chid);
 		return -EIO;
 	}
@@ -762,17 +767,21 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
 	/* confirm new ch state is correct , if the cmd is a state change cmd */
 	if (gpi_cmd_info[gpi_cmd].state == STATE_IGNORE)
 		return 0;
-	if (state != gpi_cmd_info[gpi_cmd].state)
+	if (state != gpi_cmd_info[gpi_cmd].state) {
+		write_lock_irq(&gpii->pm_lock);
+		gpi_quarantine(gpii);
+		write_unlock_irq(&gpii->pm_lock);
+		dev_err(gpii->gpi_dev->dev,
+			"cmd: %s completion state %u, expected %u; instance quarantined\n",
+			TO_GPI_CMD_STR(gpi_cmd), state,
+			gpi_cmd_info[gpi_cmd].state);
 		return -EIO;
+	}
 
 	if (gpi_cmd == GPI_CH_CMD_DE_ALLOC)
 		gchan->allocated = false;
 	else if (gpi_cmd == GPI_EV_CMD_DEALLOC)
 		gpii->ev_allocated = false;
-
-complete_stop:
-	if (gpi_cmd == GPI_CH_CMD_STOP || gpi_cmd == GPI_CH_CMD_RESET)
-		gchan->pending_stop_cmd = 0;
 
 	if (gpi_cmd == GPI_CH_CMD_STOP)
 		gchan->stopped = true;
@@ -1300,7 +1309,8 @@ static void gpi_reset_chan(struct gchan *gchan)
 
 	/* check event ring for any stale events */
 	write_lock_irq(&gpii->pm_lock);
-	gpi_mark_stale_events(gchan);
+	if (gpii->ev_allocated)
+		gpi_mark_stale_events(gchan);
 
 	/* remove all async descriptors */
 	spin_lock(&gchan->vc.lock);
@@ -1591,6 +1601,11 @@ static int gpi_stop_channels(struct gpii *gpii, int first, int end)
 	for (i = first; i < end; i++)
 		gpii->gchan[i].pm_state = PREPARE_TERMINATE;
 	write_unlock_irq(&gpii->pm_lock);
+
+	if (gpii->cmd_timed_out) {
+		ret = -EIO;
+		goto drain;
+	}
 
 	for (i = first; i < end; i++) {
 		gchan = &gpii->gchan[i];
@@ -2122,10 +2137,6 @@ static int gpi_unprepare(struct gpii *gpii)
 		if (!gchan->allocated)
 			continue;
 
-		/* The peer can still have a client and retain its ring. */
-		if (gpii->ev_allocated)
-			gpi_reset_chan(gchan);
-
 		ret = gpi_send_cmd(gpii, gchan, GPI_CH_CMD_DE_ALLOC);
 		if (ret)
 			return ret;
@@ -2152,6 +2163,8 @@ static int gpi_unprepare(struct gpii *gpii)
 		gpi_free_ring(&gpii->ev_ring, gpii);
 	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++) {
 		gchan = &gpii->gchan[i];
+		if (gchan->ch_ring.configured)
+			gpi_reset_chan(gchan);
 		if (!gchan->resources_allocated)
 			gpi_free_chan_memory(gchan);
 	}
@@ -2271,7 +2284,7 @@ static int gpi_alloc_chan_resources(struct dma_chan *chan)
 		goto xfer_alloc_err;
 
 	ret = gpi_ch_init(gchan);
-	if (ret && !gchan->allocated) {
+	if (ret && !gchan->allocated && !gpii->cmd_timed_out) {
 		if (gchan->ch_ring.configured)
 			gpi_free_ring(&gchan->ch_ring, gpii);
 		write_lock_irq(&gpii->pm_lock);
@@ -2303,6 +2316,11 @@ static int gpi_find_avail_gpii(struct gpi_dev *gpi_dev, u32 seid)
 		tx_chan = &gpi_dev->gpiis[gpii].gchan[GPI_TX_CHAN];
 		rx_chan = &gpi_dev->gpiis[gpii].gchan[GPI_RX_CHAN];
 
+		/* A new instance must not take over a possibly active engine. */
+		if (READ_ONCE(gpi_dev->gpiis[gpii].cmd_timed_out) &&
+		    (tx_chan->seid == seid || rx_chan->seid == seid))
+			return -EIO;
+
 		if (rx_chan->vc.chan.client_count && rx_chan->seid == seid)
 			return gpii;
 		if (tx_chan->vc.chan.client_count && tx_chan->seid == seid)
@@ -2312,6 +2330,8 @@ static int gpi_find_avail_gpii(struct gpi_dev *gpi_dev, u32 seid)
 	/* no channels configured with same seid, return next avail gpii */
 	for (gpii = 0; gpii < gpi_dev->max_gpii; gpii++) {
 		if (!((1 << gpii) & gpi_dev->gpii_mask))
+			continue;
+		if (READ_ONCE(gpi_dev->gpiis[gpii].cmd_timed_out))
 			continue;
 
 		tx_chan = &gpi_dev->gpiis[gpii].gchan[GPI_TX_CHAN];
@@ -2401,9 +2421,26 @@ static void gpi_release(struct dma_device *dma_dev)
 	complete(&gpi_dev->released);
 }
 
+static void gpi_release_region(void *data)
+{
+	struct gpi_dev *gpi_dev = data;
+	struct resource *res = gpi_dev->res;
+
+	if (!gpi_dev->retain_region)
+		release_mem_region(res->start, resource_size(res));
+}
+
+static void gpi_unmap_registers(void *data)
+{
+	struct gpi_dev *gpi_dev = data;
+
+	iounmap(gpi_dev->regs);
+}
+
 static int gpi_probe(struct platform_device *pdev)
 {
 	struct gpi_dev *gpi_dev;
+	struct resource *res;
 	unsigned int i;
 	u32 ee_offset;
 	int ret;
@@ -2413,9 +2450,24 @@ static int gpi_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	gpi_dev->dev = &pdev->dev;
-	gpi_dev->regs = devm_platform_get_and_ioremap_resource(pdev, 0, &gpi_dev->res);
-	if (IS_ERR(gpi_dev->regs))
-		return PTR_ERR(gpi_dev->regs);
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!res)
+		return -EINVAL;
+	gpi_dev->res = res;
+	if (!request_mem_region(res->start, resource_size(res), dev_name(&pdev->dev)))
+		return dev_err_probe(&pdev->dev, -EBUSY, "GPI register region unavailable\n");
+	ret = devm_add_action_or_reset(&pdev->dev, gpi_release_region, gpi_dev);
+	if (ret)
+		return ret;
+	if (res->flags & IORESOURCE_MEM_NONPOSTED)
+		gpi_dev->regs = ioremap_np(res->start, resource_size(res));
+	else
+		gpi_dev->regs = ioremap(res->start, resource_size(res));
+	if (!gpi_dev->regs)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(&pdev->dev, gpi_unmap_registers, gpi_dev);
+	if (ret)
+		return ret;
 	gpi_dev->ee_base = gpi_dev->regs;
 
 	ret = of_property_read_u32(gpi_dev->dev->of_node, "dma-channels",
@@ -2586,6 +2638,11 @@ static void gpi_remove(struct platform_device *pdev)
 		ret = gpi_unprepare(gpii);
 		if (ret) {
 			dev_err(gpi_dev->dev, "failed to stop instance %d: %d\n", i, ret);
+			/* Prevent reprobe of live hardware, and keep the region name valid. */
+			if (!gpi_dev->retain_region) {
+				get_device(gpi_dev->dev);
+				gpi_dev->retain_region = true;
+			}
 			/* Keep DMA memory owned by unresponsive hardware allocated. */
 			write_lock_irq(&gpii->pm_lock);
 			gpii->pm_state = DISABLE_STATE;
