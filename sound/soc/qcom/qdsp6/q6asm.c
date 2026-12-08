@@ -205,12 +205,6 @@ struct asm_data_cmd_read_v2_done {
 	u32	buf_addr_msw;
 };
 
-/* Address fields at the start of ASM_DATA_EVENT_WRITE_DONE_V2. */
-struct asm_data_cmd_write_v2_done {
-	u32	buf_addr_lsw;
-	u32	buf_addr_msw;
-};
-
 struct asm_stream_cmd_open_read_v3 {
 	u32                    mode_flags;
 	u32                    src_endpointype;
@@ -622,11 +616,6 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 
 	switch (hdr->opcode) {
 	case APR_BASIC_RSP_RESULT:
-		if (!result || data->payload_size < sizeof(*result)) {
-			ret = -EPROTO;
-			goto done;
-		}
-
 		switch (result->opcode) {
 		case ASM_SESSION_CMD_PAUSE:
 			client_event = ASM_CLIENT_EVENT_CMD_PAUSE_DONE;
@@ -684,14 +673,7 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 		ret = 0;
 		goto done;
 
-	case ASM_DATA_EVENT_WRITE_DONE_V2: {
-		const struct asm_data_cmd_write_v2_done *done = data->payload;
-
-		if (!done || data->payload_size < sizeof(*done)) {
-			ret = -EPROTO;
-			goto done;
-		}
-
+	case ASM_DATA_EVENT_WRITE_DONE_V2:
 		client_event = ASM_CLIENT_EVENT_DATA_WRITE_DONE;
 		if (ac->io_mode & ASM_SYNC_IO_MODE) {
 			phys_addr_t phys;
@@ -705,15 +687,11 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 				ret = 0;
 				goto done;
 			}
-			if (token >= port->num_periods) {
-				ret = -EINVAL;
-				goto done;
-			}
 
 			phys = port->buf[token].phys;
 
-			if (lower_32_bits(phys) != done->buf_addr_lsw ||
-			    upper_32_bits(phys) != done->buf_addr_msw) {
+			if (lower_32_bits(phys) != result->opcode ||
+			    upper_32_bits(phys) != result->status) {
 				dev_err(ac->dev, "Expected addr %pa\n",
 					&port->buf[token].phys);
 				ret = -EINVAL;
@@ -722,17 +700,10 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 			atomic_set(&port->hw_ptr, token + 1);
 		}
 		break;
-	}
-	case ASM_DATA_EVENT_READ_DONE_V2: {
-		const struct asm_data_cmd_read_v2_done *done = data->payload;
-
-		if (!done || data->payload_size < sizeof(*done)) {
-			ret = -EPROTO;
-			goto done;
-		}
-
+	case ASM_DATA_EVENT_READ_DONE_V2:
 		client_event = ASM_CLIENT_EVENT_DATA_READ_DONE;
 		if (ac->io_mode & ASM_SYNC_IO_MODE) {
+			struct asm_data_cmd_read_v2_done *done = data->payload;
 			phys_addr_t phys;
 
 			guard(spinlock_irqsave)(&ac->lock);
@@ -741,12 +712,9 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 				ret = 0;
 				goto done;
 			}
-			if (hdr->token >= port->num_periods) {
-				ret = -EINVAL;
-				goto done;
-			}
 
 			phys = port->buf[hdr->token].phys;
+			atomic_set(&port->hw_ptr, hdr->token + 1);
 
 			if (upper_32_bits(phys) != done->buf_addr_msw ||
 			    lower_32_bits(phys) != done->buf_addr_lsw) {
@@ -757,11 +725,9 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 				ret = -EINVAL;
 				goto done;
 			}
-			atomic_set(&port->hw_ptr, hdr->token + 1);
 		}
 
 		break;
-	}
 	case ASM_DATA_EVENT_RENDERED_EOS:
 		client_event = ASM_CLIENT_EVENT_CMD_EOS_DONE;
 		break;
@@ -779,8 +745,7 @@ static int q6asm_srvc_callback(struct apr_device *adev,
 			       const struct apr_resp_pkt *data)
 {
 	struct q6asm *q6asm = dev_get_drvdata(&adev->dev);
-	const struct aprv2_ibasic_rsp_result_t *result = data->payload;
-	const u32 *map_handle = data->payload;
+	struct aprv2_ibasic_rsp_result_t *result;
 	struct audio_port_data *port;
 	struct audio_client *ac = NULL;
 	const struct apr_hdr *hdr = &data->hdr;
@@ -788,7 +753,6 @@ static int q6asm_srvc_callback(struct apr_device *adev,
 	uint32_t sid = 0;
 	uint32_t dir = 0;
 	int session_id;
-	int ret = 0;
 
 	session_id = (hdr->dest_port >> 8) & 0xFF;
 	if (session_id)
@@ -803,19 +767,11 @@ static int q6asm_srvc_callback(struct apr_device *adev,
 
 	a = dev_get_drvdata(ac->dev->parent);
 	dir = (hdr->token & 0x0F);
-	if (dir >= ARRAY_SIZE(ac->port)) {
-		ret = -EINVAL;
-		goto done;
-	}
 	port = &ac->port[dir];
+	result = data->payload;
 
 	switch (hdr->opcode) {
 	case APR_BASIC_RSP_RESULT:
-		if (!result || data->payload_size < sizeof(*result)) {
-			ret = -EPROTO;
-			goto done;
-		}
-
 		switch (result->opcode) {
 		case ASM_CMD_SHARED_MEM_MAP_REGIONS:
 		case ASM_CMD_SHARED_MEM_UNMAP_REGIONS:
@@ -829,13 +785,9 @@ static int q6asm_srvc_callback(struct apr_device *adev,
 		}
 		goto done;
 	case ASM_CMDRSP_SHARED_MEM_MAP_REGIONS:
-		if (!map_handle || data->payload_size < sizeof(*map_handle)) {
-			ret = -EPROTO;
-			goto done;
-		}
 		ac->result.status = 0;
 		ac->result.opcode = hdr->opcode;
-		port->mem_map_handle = *map_handle;
+		port->mem_map_handle = result->opcode;
 		wake_up(&a->mem_wait);
 		break;
 	case ASM_CMD_SHARED_MEM_UNMAP_REGIONS:
@@ -845,7 +797,8 @@ static int q6asm_srvc_callback(struct apr_device *adev,
 		wake_up(&a->mem_wait);
 		break;
 	default:
-		dev_dbg(&adev->dev, "unexpected response 0x%x\n", hdr->opcode);
+		dev_dbg(&adev->dev, "command[0x%x]success [0x%x]\n",
+			result->opcode, result->status);
 		break;
 	}
 
@@ -855,7 +808,7 @@ static int q6asm_srvc_callback(struct apr_device *adev,
 done:
 	kref_put(&ac->refcount, q6asm_audio_client_release);
 
-	return ret;
+	return 0;
 }
 
 /**
@@ -1696,11 +1649,6 @@ static int q6asm_probe(struct apr_device *adev)
 {
 	struct device *dev = &adev->dev;
 	struct q6asm *q6asm;
-
-	/* APR_ENOSERVICE (0x16) race on lmi; see lmi/q6core-startup.md. */
-	if (!q6core_is_adsp_ready(adev))
-		return dev_err_probe(dev, -EPROBE_DEFER,
-				     "ADSP static services are not ready\n");
 
 	q6asm = devm_kzalloc(dev, sizeof(*q6asm), GFP_KERNEL);
 	if (!q6asm)

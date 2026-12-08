@@ -9,9 +9,7 @@ struct q6core_svc_api_info {
 	uint32_t api_branch_version;
 };
 
-struct apr_device;
-
-bool q6core_is_adsp_ready(struct apr_device *adev);
+bool q6core_is_adsp_ready(void);
 int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo);
 
 #endif /* __Q6CORE_H__ */

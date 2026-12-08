@@ -43,18 +43,19 @@
  *
  * The ADSP itself stays: its glink edge carries the IPCRTR (QRTR), pcie_drv,
  * mhi_sat and fastrpc channels, and the PCIe/MHI pair is what brings the
- * QCA6390 WiFi up.  Only the audio services behind it go away.
+ * QCA6390 WiFi up. Remove the apr_audio_svc subtree once its audio clock
+ * and DAI consumers have been removed.
  */
 /delete-node/ &sound;
 /delete-node/ &swr0;
 /delete-node/ &wsamacro;
-/delete-node/ &q6afedai;
-/delete-node/ &q6asmdai;
 /delete-node/ &swr1;
 /delete-node/ &swr2;
 /delete-node/ &rxmacro;
 /delete-node/ &txmacro;
 /delete-node/ &vamacro;
+/delete-node/ &lpass_tlmm;
+/delete-node/ &{/soc@0/remoteproc@17300000/glink-edge/apr};
 
 / {
 	model = "Xiaomi Redmi K30 Pro / POCO F2 Pro";

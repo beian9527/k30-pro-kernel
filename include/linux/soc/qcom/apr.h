@@ -125,6 +125,7 @@ struct gpr_ibasic_rsp_accepted_t {
 typedef int (*gpr_port_cb) (const struct gpr_resp_pkt *d, void *priv, int op);
 struct packet_router;
 struct pkt_router_svc {
+	struct device *dev;
 	gpr_port_cb callback;
 	struct packet_router *pr;
 	spinlock_t lock;
@@ -141,8 +142,6 @@ struct apr_device {
 	uint32_t	version;
 	char name[APR_NAME_SIZE];
 	const char *service_path;
-	const struct apr_driver *driver;
-	bool service_down;
 	struct pkt_router_svc svc;
 	struct list_head node;
 };
@@ -154,8 +153,6 @@ typedef struct apr_device gpr_device_t;
 
 struct apr_driver {
 	int	(*probe)(struct apr_device *sl);
-	/* Online unbind, while the bound driver's RX route is still published. */
-	void	(*quiesce)(struct apr_device *sl);
 	void	(*remove)(struct apr_device *sl);
 	int	(*callback)(struct apr_device *a,
 			    const struct apr_resp_pkt *d);

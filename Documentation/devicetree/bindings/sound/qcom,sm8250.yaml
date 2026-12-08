@@ -73,12 +73,6 @@ properties:
     $ref: /schemas/types.yaml#/definitions/string
     description: User visible long sound card name
 
-  widgets:
-    $ref: /schemas/types.yaml#/definitions/non-unique-string-array
-    description:
-      Off-codec DAPM widgets as pairs of template names (Microphone, Line,
-      Headphone or Speaker) and board-specific widget names.
-
 patternProperties:
   ".*-dai-link$":
     description:

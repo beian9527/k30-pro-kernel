@@ -281,7 +281,6 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_TAS6424
 	imply SND_SOC_TAS675X
 	imply SND_SOC_TDA7419
-	imply SND_SOC_TFA9874
 	imply SND_SOC_TFA9879
 	imply SND_SOC_TFA989X
 	imply SND_SOC_TLV320ADC3XXX
@@ -2293,16 +2292,6 @@ config SND_SOC_TDA7419
 	tristate "ST TDA7419 audio processor"
 	depends on I2C
 	select REGMAP_I2C
-
-config SND_SOC_TFA9874
-	tristate "NXP TFA9874 amplifier"
-	depends on I2C
-	select REGMAP_I2C
-	help
-	  Enable support for the NXP TFA9874 mono speaker amplifier.
-	  The driver exposes an I2S/TDM DAI and an I2C control interface,
-	  supports a reset GPIO, and restores the register cache over
-	  suspend/resume.  Speaker fault reporting is not implemented.
 
 config SND_SOC_TFA9879
 	tristate "NXP Semiconductors TFA9879 amplifier"

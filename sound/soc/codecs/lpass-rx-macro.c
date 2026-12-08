@@ -3852,13 +3852,6 @@ static int rx_macro_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	/*
-	 * The defaults are the concatenation of two register blocks, so the
-	 * combined array is not ordered by address. regmap binary-searches it,
-	 * so hand over a sorted copy instead of letting it warn and sort its own.
-	 */
-	regcache_sort_defaults(reg_defaults, def_count);
-
 	struct regmap_config *reg_config __free(kfree) = kmemdup(&rx_regmap_config,
 								 sizeof(*reg_config),
 								 GFP_KERNEL);

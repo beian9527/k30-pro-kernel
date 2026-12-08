@@ -194,14 +194,17 @@ static int q6adm_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 	struct q6copp *copp;
 	struct q6adm *adm = dev_get_drvdata(&adev->dev);
 
-	copp_idx = hdr->token & 0xffff;
-	port_idx = hdr->token >> 16;
-	if (port_idx >= AFE_MAX_PORTS) {
+	if (!data->payload_size)
+		return 0;
+
+	copp_idx = (hdr->token) & 0XFF;
+	port_idx = ((hdr->token) >> 16) & 0xFF;
+	if (port_idx < 0 || port_idx >= AFE_MAX_PORTS) {
 		dev_err(&adev->dev, "Invalid port idx %d token %d\n",
 		       port_idx, hdr->token);
 		return 0;
 	}
-	if (copp_idx >= MAX_COPPS_PER_PORT) {
+	if (copp_idx < 0 || copp_idx >= MAX_COPPS_PER_PORT) {
 		dev_err(&adev->dev, "Invalid copp idx %d token %d\n",
 			copp_idx, hdr->token);
 		return 0;
@@ -209,9 +212,6 @@ static int q6adm_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 
 	switch (hdr->opcode) {
 	case APR_BASIC_RSP_RESULT: {
-		if (!result || data->payload_size < sizeof(*result))
-			return -EPROTO;
-
 		if (result->status != 0) {
 			dev_err(&adev->dev, "cmd = 0x%x return error = 0x%x\n",
 				result->opcode, result->status);
@@ -245,9 +245,6 @@ static int q6adm_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 			u16 copp_id;
 			u16 reserved;
 		} __packed *open = data->payload;
-
-		if (!open || data->payload_size < sizeof(*open))
-			return -EPROTO;
 
 		copp = q6adm_find_copp(adm, port_idx, copp_idx);
 		if (!copp)
@@ -572,11 +569,6 @@ static int q6adm_probe(struct apr_device *adev)
 {
 	struct device *dev = &adev->dev;
 	struct q6adm *adm;
-
-	/* Match AFE/ASM: PDR UP does not guarantee CORE registration. */
-	if (!q6core_is_adsp_ready(adev))
-		return dev_err_probe(dev, -EPROBE_DEFER,
-				     "ADSP static services are not ready\n");
 
 	adm = devm_kzalloc(dev, sizeof(*adm), GFP_KERNEL);
 	if (!adm)
