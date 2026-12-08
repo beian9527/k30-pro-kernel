@@ -336,7 +336,10 @@ int main(void)
         self.assertLess(bind.index("dev_pm_opp_of_find_icc_paths"),
                         bind.index("msm_gpu_irq_init"))
         unbind = function(adreno, "adreno_unbind")
-        self.assertLess(unbind.index("msm_gpu_irq_fini"), unbind.index("->destroy"))
+        self.assertLess(unbind.index("adreno_gpu_quiesce"), unbind.index("->destroy"))
+        quiesce = function(adreno, "adreno_gpu_quiesce", "void ")
+        self.assertLess(quiesce.index("msm_gpu_irq_fini"), quiesce.index("msm_gpu_drain"))
+        self.assertLess(quiesce.index("msm_gpu_drain"), quiesce.index("msm_devfreq_cleanup"))
         fini = function(msm, "msm_gpu_irq_fini", "void ")
         self.assertLess(fini.index("devm_free_irq"), fini.index("kthread_flush_worker"))
 

@@ -114,6 +114,7 @@ struct a6xx_gmu {
 	struct a6xx_hfi_queue queues[HFI_MAX_QUEUES];
 
 	bool initialized;
+	bool running;
 	bool hung;
 	bool legacy; /* a618 or a630 */
 

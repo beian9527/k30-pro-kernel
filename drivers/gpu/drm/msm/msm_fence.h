@@ -74,10 +74,12 @@ struct msm_fence_context {
 	 * @deadline_work: work to do after deadline_timer expires
 	 */
 	struct kthread_work deadline_work;
+	bool stopped;
 };
 
 struct msm_fence_context * msm_fence_context_alloc(struct drm_device *dev,
 		volatile uint32_t *fenceptr, const char *name);
+void msm_fence_context_stop(struct msm_fence_context *fctx);
 void msm_fence_context_free(struct msm_fence_context *fctx);
 
 bool msm_fence_completed(struct msm_fence_context *fctx, uint32_t fence);

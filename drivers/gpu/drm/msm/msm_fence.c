@@ -74,6 +74,18 @@ msm_fence_context_alloc(struct drm_device *dev, volatile uint32_t *fenceptr,
 	return fctx;
 }
 
+void msm_fence_context_stop(struct msm_fence_context *fctx)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&fctx->spinlock, flags);
+	fctx->stopped = true;
+	spin_unlock_irqrestore(&fctx->spinlock, flags);
+
+	hrtimer_cancel(&fctx->deadline_timer);
+	kthread_cancel_work_sync(&fctx->deadline_work);
+}
+
 void msm_fence_context_free(struct msm_fence_context *fctx)
 {
 	kfree(fctx);
@@ -139,8 +151,8 @@ static void msm_fence_set_deadline(struct dma_fence *fence, ktime_t deadline)
 	spin_lock_irqsave(&fctx->spinlock, flags);
 	now = ktime_get();
 
-	if (ktime_after(now, fctx->next_deadline) ||
-			ktime_before(deadline, fctx->next_deadline)) {
+	if (!fctx->stopped && (ktime_after(now, fctx->next_deadline) ||
+			       ktime_before(deadline, fctx->next_deadline))) {
 		fctx->next_deadline = deadline;
 		fctx->next_deadline_fence =
 			max(fctx->next_deadline_fence, (uint32_t)fence->seqno);

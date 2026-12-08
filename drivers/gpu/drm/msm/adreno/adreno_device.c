@@ -222,7 +222,6 @@ static int adreno_bind(struct device *dev, struct device *master, void *data)
 		return ret;
 
 	dev->platform_data = &config;
-	priv->gpu_pdev = to_platform_device(dev);
 
 	info = adreno_info(config.chip_id);
 	/* We shouldn't have gotten this far if we don't recognize the GPU: */
@@ -230,6 +229,7 @@ static int adreno_bind(struct device *dev, struct device *master, void *data)
 		return -ENXIO;
 
 	config.info = info;
+	priv->gpu_pdev = to_platform_device(dev);
 
 	DBG("Found GPU: %"ADRENO_CHIPID_FMT, ADRENO_CHIPID_ARGS(config.chip_id));
 
@@ -240,7 +240,8 @@ static int adreno_bind(struct device *dev, struct device *master, void *data)
 	gpu = info->funcs->init(drm);
 	if (IS_ERR(gpu)) {
 		dev_warn(drm->dev, "failed to load adreno gpu\n");
-		return PTR_ERR(gpu);
+		ret = PTR_ERR(gpu);
+		goto err_clear_pdev;
 	}
 
 	ret = dev_pm_opp_of_find_icc_paths(dev, NULL);
@@ -253,6 +254,7 @@ static int adreno_bind(struct device *dev, struct device *master, void *data)
 
 err_destroy:
 	gpu->funcs->destroy(gpu);
+err_clear_pdev:
 	priv->gpu_pdev = NULL;
 	return ret;
 }
@@ -263,10 +265,8 @@ static void adreno_unbind(struct device *dev, struct device *master,
 	struct msm_drm_private *priv = msm_drm_get_priv(master);
 	struct msm_gpu *gpu = dev_to_gpu(dev);
 
-	if (pm_runtime_enabled(dev))
-		WARN_ON_ONCE(adreno_system_suspend(dev));
-	if (gpu->irq)
-		msm_gpu_irq_fini(gpu);
+	adreno_gpu_quiesce(gpu);
+	priv->gpu = NULL;
 	gpu->funcs->destroy(gpu);
 
 	priv->gpu_pdev = NULL;
@@ -327,8 +327,13 @@ static int adreno_runtime_resume(struct device *dev)
 {
 	struct msm_gpu *gpu = dev_to_gpu(dev);
 	int ret = gpu->funcs->pm_resume(gpu);
-	if (!ret)
-		ret = msm_perfcntr_resume(gpu);
+	if (ret)
+		return ret;
+
+	ret = msm_perfcntr_resume(gpu);
+	if (ret)
+		gpu->funcs->pm_suspend(gpu);
+
 	return ret;
 }
 
@@ -341,9 +346,15 @@ static int adreno_runtime_suspend(struct device *dev)
 	 * runtime suspend.  In the system suspend path, we've
 	 * already waited for active jobs to complete.
 	 */
-	WARN_ON_ONCE(gpu->active_submits);
+	WARN_ON_ONCE(gpu->active_submits && !gpu->quiescing);
 
 	msm_perfcntr_suspend(gpu);
+
+	if (gpu->quiescing) {
+		/* Perf counter selection also runs on the submit workqueue. */
+		for (int i = 0; i < gpu->nr_rings; i++)
+			flush_workqueue(gpu->rb[i]->sched.submit_wq);
+	}
 
 	return gpu->funcs->pm_suspend(gpu);
 }
@@ -368,6 +379,38 @@ static void suspend_scheduler(struct msm_gpu *gpu)
 
 		drm_sched_wqueue_stop(sched);
 	}
+}
+
+void adreno_gpu_quiesce(struct msm_gpu *gpu)
+{
+	struct device *dev = &gpu->pdev->dev;
+
+	if (gpu->quiescing)
+		return;
+
+	suspend_scheduler(gpu);
+	if (!wait_event_timeout(gpu->retire_event, !READ_ONCE(gpu->active_submits),
+				msecs_to_jiffies(1000)))
+		dev_err(dev, "Forcing GPU off with submissions pending\n");
+
+	/*
+	 * Prevent late recovery or fault capture from restarting the GPU.
+	 * Flush recovery before shutting off the GPU and its GMU IRQs.
+	 */
+	WRITE_ONCE(gpu->quiescing, true);
+	msm_gpu_irq_fini(gpu);
+	if (pm_runtime_enabled(dev)) {
+		pm_runtime_disable(dev);
+		if (!pm_runtime_status_suspended(dev)) {
+			int ret = adreno_runtime_suspend(dev);
+
+			if (!WARN_ON_ONCE(ret))
+				pm_runtime_set_suspended(dev);
+		}
+	}
+
+	msm_gpu_drain(gpu);
+	msm_devfreq_cleanup(gpu);
 }
 
 static void resume_scheduler(struct msm_gpu *gpu)

@@ -2183,41 +2183,47 @@ static int a6xx_pm_resume(struct msm_gpu *gpu)
 		ret = PTR_ERR(opp);
 		goto err_set_opp;
 	}
-	dev_pm_opp_put(opp);
-
 	/* Set the core clock and bus bw, having VDD scaling in mind */
-	dev_pm_opp_set_opp(&gpu->pdev->dev, opp);
+	ret = dev_pm_opp_set_opp(&gpu->pdev->dev, opp);
+	dev_pm_opp_put(opp);
+	if (ret)
+		goto err_set_opp;
 
-	pm_runtime_resume_and_get(gmu->dev);
-	pm_runtime_resume_and_get(gmu->gxpd);
+	ret = pm_runtime_resume_and_get(gmu->dev);
+	if (ret < 0)
+		goto err_clear_opp;
+
+	ret = pm_runtime_resume_and_get(gmu->gxpd);
+	if (ret < 0)
+		goto err_put_gmu;
 
 	ret = clk_bulk_prepare_enable(gpu->nr_clocks, gpu->grp_clks);
 	if (ret)
-		goto err_bulk_clk;
+		goto err_put_gx;
 
 	ret = clk_bulk_prepare_enable(gmu->nr_clocks, gmu->clocks);
-	if (ret) {
-		clk_bulk_disable_unprepare(gpu->nr_clocks, gpu->grp_clks);
-		goto err_bulk_clk;
-	}
+	if (ret)
+		goto err_disable_gpu_clks;
 
 	if (adreno_is_a619_holi(adreno_gpu))
 		a6xx_sptprac_enable(gmu);
 
-	/* If anything goes south, tear the GPU down piece by piece.. */
-	if (ret) {
-err_bulk_clk:
-		pm_runtime_put(gmu->gxpd);
-		pm_runtime_put(gmu->dev);
-		dev_pm_opp_set_opp(&gpu->pdev->dev, NULL);
-	}
-err_set_opp:
-	mutex_unlock(&a6xx_gpu->gmu.lock);
+	mutex_unlock(&gmu->lock);
+	msm_devfreq_resume(gpu);
+	a6xx_llc_activate(a6xx_gpu);
 
-	if (!ret) {
-		msm_devfreq_resume(gpu);
-		a6xx_llc_activate(a6xx_gpu);
-	}
+	return 0;
+
+err_disable_gpu_clks:
+	clk_bulk_disable_unprepare(gpu->nr_clocks, gpu->grp_clks);
+err_put_gx:
+	pm_runtime_put_sync(gmu->gxpd);
+err_put_gmu:
+	pm_runtime_put_sync(gmu->dev);
+err_clear_opp:
+	dev_pm_opp_set_opp(&gpu->pdev->dev, NULL);
+err_set_opp:
+	mutex_unlock(&gmu->lock);
 
 	return ret;
 }
@@ -2266,6 +2272,8 @@ static int a6xx_pm_suspend(struct msm_gpu *gpu)
 
 	/* Drain the outstanding traffic on memory buses */
 	adreno_gpu->funcs->bus_halt(adreno_gpu, true);
+	if (gpu->quiescing && gpu->active_submits)
+		a6xx_gpu_sw_reset(gpu, true);
 
 	if (adreno_is_a619_holi(adreno_gpu))
 		a6xx_sptprac_disable(gmu);

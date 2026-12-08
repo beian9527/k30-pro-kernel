@@ -57,9 +57,18 @@ static void msm_job_free(struct drm_sched_job *job)
 	msm_gem_submit_put(submit);
 }
 
+static void msm_job_cancel(struct drm_sched_job *job)
+{
+	struct msm_gem_submit *submit = to_msm_submit(job);
+
+	/* GPU teardown signaled the fences after stopping the hardware. */
+	WARN_ON_ONCE(!dma_fence_is_signaled(submit->hw_fence));
+}
+
 static const struct drm_sched_backend_ops msm_sched_ops = {
 	.run_job = msm_job_run,
-	.free_job = msm_job_free
+	.free_job = msm_job_free,
+	.cancel_job = msm_job_cancel
 };
 
 struct msm_ringbuffer *msm_ringbuffer_new(struct msm_gpu *gpu, int id,

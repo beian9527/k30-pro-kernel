@@ -482,6 +482,8 @@ static void recover_worker(struct kthread_work *work)
 	int i;
 
 	mutex_lock(&gpu->lock);
+	if (READ_ONCE(gpu->quiescing))
+		goto out_unlock;
 
 	DRM_DEV_ERROR(dev->dev, "%s: hangcheck recover!\n", gpu->name);
 
@@ -606,6 +608,9 @@ void msm_gpu_fault_crashstate_capture(struct msm_gpu *gpu, struct msm_gpu_fault_
 	unsigned int noreclaim_flag;
 
 	mutex_lock(&gpu->lock);
+	if (READ_ONCE(gpu->quiescing))
+		goto resume_smmu;
+
 
 	submit = find_submit(cur_ring, cur_ring->memptrs->fence + 1);
 	if (submit && submit->fault_dumped)
@@ -877,6 +882,37 @@ void msm_gpu_irq_fini(struct msm_gpu *gpu)
 	/* Recovery can queue retirement behind a worker flush. */
 	kthread_flush_work(&gpu->recover_work);
 	kthread_flush_worker(gpu->worker);
+}
+
+void msm_gpu_drain(struct msm_gpu *gpu)
+{
+	int i;
+
+	/* GPU and GMU IRQs have stopped producing work. */
+	kthread_flush_work(&gpu->recover_work);
+	kthread_flush_worker(gpu->worker);
+
+	for (i = 0; i < gpu->nr_rings; i++) {
+		struct msm_ringbuffer *ring = gpu->rb[i];
+		struct msm_gem_submit *submit;
+
+		msm_fence_context_stop(ring->fctx);
+
+		/* The GPU can no longer reach the remaining jobs. */
+		list_for_each_entry(submit, &ring->submits, node) {
+			struct dma_fence *fence = submit->hw_fence;
+			unsigned long flags;
+
+			spin_lock_irqsave(&ring->fctx->spinlock, flags);
+			if (!dma_fence_is_signaled_locked(fence)) {
+				dma_fence_set_error(fence, -ENODEV);
+				dma_fence_signal_locked(fence);
+			}
+			spin_unlock_irqrestore(&ring->fctx->spinlock, flags);
+		}
+	}
+
+	retire_submits(gpu);
 }
 
 static int get_clocks(struct platform_device *pdev, struct msm_gpu *gpu)

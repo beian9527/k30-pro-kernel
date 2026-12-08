@@ -6,6 +6,7 @@
  */
 
 #include <linux/cleanup.h>
+#include <linux/compat.h>
 #include <linux/dma-mapping.h>
 #include <linux/fault-inject.h>
 #include <linux/debugfs.h>
@@ -90,10 +91,13 @@ static int msm_drm_uninit(struct device *dev, const struct component_ops *gpu_op
 	 * shutdown will be successful.
 	 */
 	if (ddev->registered) {
-		drm_dev_unregister(ddev);
+		drm_dev_unplug(ddev);
 		if (priv->kms)
 			msm_drm_kms_unregister(dev);
 	}
+
+	if (priv->gpu_pdev)
+		adreno_gpu_quiesce(dev_to_gpu(&priv->gpu_pdev->dev));
 
 	msm_gem_shrinker_cleanup(ddev);
 
@@ -102,19 +106,12 @@ static int msm_drm_uninit(struct device *dev, const struct component_ops *gpu_op
 	if (priv->kms)
 		msm_drm_kms_uninit(dev);
 
-	if (priv->gpu_pdev) {
-		struct device *gpu_dev = &priv->gpu_pdev->dev;
-
-		if (pm_runtime_enabled(gpu_dev))
-			WARN_ON_ONCE(adreno_system_suspend(gpu_dev));
-		msm_devfreq_cleanup(dev_to_gpu(gpu_dev));
-	}
-
 	if (gpu_ops)
 		gpu_ops->unbind(dev, dev, NULL);
 	else
 		component_unbind_all(dev, ddev);
 
+	priv->dev = NULL;
 	ddev->dev_private = NULL;
 	drm_dev_put(ddev);
 
@@ -181,12 +178,12 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
 
 	ret = msm_gem_shrinker_init(ddev);
 	if (ret)
-		goto err_msm_uninit;
+		goto err_unbind;
 
 	if (priv->kms_init) {
 		ret = msm_drm_kms_init(dev, drv);
 		if (ret)
-			goto err_msm_uninit;
+			goto err_unbind;
 	}
 
 	ret = drm_dev_register(ddev, 0);
@@ -207,7 +204,15 @@ err_msm_uninit:
 
 	return ret;
 
+err_unbind:
+	msm_gem_shrinker_cleanup(ddev);
+	if (gpu_ops)
+		gpu_ops->unbind(dev, dev, NULL);
+	else
+		component_unbind_all(dev, ddev);
 err_put_dev:
+	priv->dev = NULL;
+	ddev->dev_private = NULL;
 	drm_dev_put(ddev);
 
 	return ret;
@@ -287,12 +292,20 @@ static int context_init(struct drm_device *dev, struct drm_file *file)
 
 static int msm_open(struct drm_device *dev, struct drm_file *file)
 {
+	int idx, ret;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+
 	/* For now, load gpu on open.. to avoid the requirement of having
 	 * firmware in the initrd.
 	 */
 	load_gpu(dev);
 
-	return context_init(dev, file);
+	ret = context_init(dev, file);
+	drm_dev_exit(idx);
+
+	return ret;
 }
 
 static void context_close(struct msm_context *ctx)
@@ -304,15 +317,16 @@ static void context_close(struct msm_context *ctx)
 
 static void msm_postclose(struct drm_device *dev, struct drm_file *file)
 {
-	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_context *ctx = file->driver_priv;
+	int idx;
 
-	/*
-	 * It is not possible to set sysprof param to non-zero if gpu
-	 * is not initialized:
-	 */
-	if (priv->gpu)
-		msm_context_set_sysprof(ctx, priv->gpu, 0);
+	if (drm_dev_enter(dev, &idx)) {
+		struct msm_drm_private *priv = dev->dev_private;
+
+		if (priv->gpu)
+			msm_context_set_sysprof(ctx, priv->gpu, 0);
+		drm_dev_exit(idx);
+	}
 
 	context_close(ctx);
 }
@@ -846,9 +860,41 @@ static void msm_show_fdinfo(struct drm_printer *p, struct drm_file *file)
 	drm_show_memory_stats(p, file);
 }
 
+static long msm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct drm_file *priv = file->private_data;
+	struct drm_device *dev = priv->minor->dev;
+	long ret;
+	int idx;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+
+#ifdef CONFIG_COMPAT
+	if (in_compat_syscall())
+		ret = drm_compat_ioctl(file, cmd, arg);
+	else
+#endif
+		ret = drm_ioctl(file, cmd, arg);
+
+	drm_dev_exit(idx);
+	return ret;
+}
+
 static const struct file_operations fops = {
 	.owner = THIS_MODULE,
-	DRM_GEM_FOPS,
+	.open = drm_open,
+	.release = drm_release,
+	.unlocked_ioctl = msm_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = msm_ioctl,
+#endif
+	.poll = drm_poll,
+	.read = drm_read,
+	.llseek = noop_llseek,
+	.get_unmapped_area = drm_gem_get_unmapped_area,
+	.mmap = drm_gem_mmap,
+	.fop_flags = FOP_UNSIGNED_OFFSET,
 	.show_fdinfo = drm_show_fdinfo,
 };
 

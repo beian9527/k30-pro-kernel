@@ -302,5 +302,6 @@ void msm_gem_shrinker_cleanup(struct drm_device *dev)
 	if (priv->shrinker) {
 		WARN_ON(unregister_vmap_purge_notifier(&priv->vmap_notifier));
 		shrinker_free(priv->shrinker);
+		priv->shrinker = NULL;
 	}
 }
