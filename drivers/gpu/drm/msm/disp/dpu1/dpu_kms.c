@@ -1280,6 +1280,7 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 	dpu_vbif_init_memtypes(dpu_kms);
 
 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
+	kms->panel_recovery_stopped = false;
 
 	return 0;
 

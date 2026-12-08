@@ -160,6 +160,13 @@ static bool ww_mutex_trylock(struct mutex *m, void *a) {
     mutex_lock(m); return true;
 }
 static void drm_modeset_unlock(struct drm_modeset_lock *m) { mutex_unlock(&m->mutex); }
+static bool msm_kms_queue_panel_recovery(struct drm_connector *c) { return false; }
+static void msm_kms_cancel_panel_recovery(struct drm_connector *c, bool sync)
+{
+    assert(current->lock.held != sync);
+}
+static void drm_connector_get(struct drm_connector *c) { assert(c); }
+static void drm_connector_put(struct drm_connector *c) { assert(c); }
 static void drm_sysfs_connector_hotplug_event(struct drm_connector *c) {
     assert(!current->lock.held && !c->dev->mode_config.connection_mutex.mutex.held);
     assert(c->state->link_status == DRM_MODE_LINK_STATUS_BAD); notifications++;
@@ -592,6 +599,7 @@ static bool mod_delayed_work(void *wq, struct delayed_work *work, unsigned long 
 static bool ww_mutex_trylock(struct mutex *lock, void *ctx)
 { assert(!panel->lock.held); if (lock->held) return false; mutex_lock(lock); return true; }
 static void drm_modeset_unlock(struct drm_modeset_lock *lock) { mutex_unlock(&lock->mutex); }
+static bool msm_kms_queue_panel_recovery(struct drm_connector *c) { return false; }
 static void drm_sysfs_connector_hotplug_event(struct drm_connector *connector)
 {
     assert(!panel->lock.held && !connector->dev->mode_config.connection_mutex.mutex.held);

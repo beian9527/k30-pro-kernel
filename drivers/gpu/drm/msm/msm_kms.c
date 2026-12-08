@@ -14,6 +14,7 @@
 #include <drm/drm_mode_config.h>
 #include <drm/drm_vblank.h>
 #include <drm/clients/drm_client_setup.h>
+#include <drm/msm_panel_recovery.h>
 
 #include "disp/msm_disp_snapshot.h"
 #include "msm_drv.h"
@@ -30,6 +31,296 @@ static const struct drm_mode_config_funcs mode_config_funcs = {
 static const struct drm_mode_config_helper_funcs mode_config_helper_funcs = {
 	.atomic_commit_tail = msm_atomic_commit_tail,
 };
+
+/* Reuse the DRM acquire context so atomic state helpers can relock objects. */
+static int msm_recovery_trylock(struct drm_modeset_lock *lock,
+				struct drm_modeset_acquire_ctx *ctx)
+{
+	if (!ww_mutex_trylock(&lock->mutex, &ctx->ww_ctx))
+		return -EBUSY;
+
+	list_add(&lock->head, &ctx->locked);
+	return 0;
+}
+
+static int msm_recovery_trylock_all(struct drm_device *dev,
+				    struct drm_modeset_acquire_ctx *ctx)
+{
+	struct drm_private_obj *obj;
+	struct drm_crtc *crtc;
+	struct drm_plane *plane;
+
+	if (msm_recovery_trylock(&dev->mode_config.connection_mutex, ctx))
+		return -EBUSY;
+	drm_for_each_crtc(crtc, dev)
+		if (msm_recovery_trylock(&crtc->mutex, ctx))
+			return -EBUSY;
+	drm_for_each_plane(plane, dev)
+		if (msm_recovery_trylock(&plane->mutex, ctx))
+			return -EBUSY;
+	drm_for_each_privobj(obj, dev)
+		if (msm_recovery_trylock(&obj->lock, ctx))
+			return -EBUSY;
+	return 0;
+}
+
+static bool msm_recovery_commit_idle(struct drm_crtc_commit *commit)
+{
+	return !commit || (completion_done(&commit->hw_done) &&
+			   completion_done(&commit->flip_done) &&
+			   completion_done(&commit->cleanup_done));
+}
+
+static bool msm_recovery_dependencies_idle(struct drm_atomic_commit *state)
+{
+	struct drm_connector_state *conn_state;
+	struct drm_plane_state *plane_state;
+	struct drm_crtc_state *crtc_state;
+	struct drm_connector *connector;
+	struct drm_crtc_commit *commit;
+	struct drm_plane *plane __maybe_unused;
+	struct drm_crtc *crtc;
+	int i;
+
+	for_each_old_crtc_in_state(state, crtc, crtc_state, i) {
+		if (!msm_recovery_commit_idle(crtc_state->commit))
+			return false;
+		spin_lock(&crtc->commit_lock);
+		list_for_each_entry(commit, &crtc->commit_list, commit_entry) {
+			if (!completion_done(&commit->cleanup_done)) {
+				spin_unlock(&crtc->commit_lock);
+				return false;
+			}
+		}
+		spin_unlock(&crtc->commit_lock);
+	}
+	for_each_old_connector_in_state(state, connector, conn_state, i)
+		if (!msm_recovery_commit_idle(conn_state->commit))
+			return false;
+	for_each_old_plane_in_state(state, plane, plane_state, i)
+		if (!msm_recovery_commit_idle(plane_state->commit))
+			return false;
+
+	return true;
+}
+
+static bool msm_panel_recovery_pending(struct msm_kms *kms,
+				       unsigned int seq)
+{
+	bool pending;
+
+	spin_lock(&kms->panel_recovery_lock);
+	pending = kms->panel_recovery_connector && kms->panel_recovery_seq == seq;
+	spin_unlock(&kms->panel_recovery_lock);
+	return pending;
+}
+
+static int msm_panel_recover(struct msm_kms *kms, struct drm_connector *connector,
+			     unsigned int seq)
+{
+	struct drm_device *dev = kms->dev;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_connector_state *conn_state;
+	struct drm_crtc_state *crtc_state;
+	struct drm_atomic_commit *state = NULL;
+	struct drm_crtc *crtc;
+	int ret;
+
+	if (!mutex_trylock(&dev->master_mutex))
+		return -EBUSY;
+	if (dev->master) {
+		ret = -EBUSY;
+		goto unlock_master;
+	}
+	if (!mutex_trylock(&dev->mode_config.mutex)) {
+		ret = -EBUSY;
+		goto unlock_master;
+	}
+	drm_modeset_acquire_init(&ctx, 0);
+	ret = msm_recovery_trylock_all(dev, &ctx);
+	if (ret)
+		goto out;
+
+	crtc = connector->state->crtc;
+	if (!crtc || !crtc->state->active || crtc->state->self_refresh_active ||
+	    connector->state->link_status != DRM_MODE_LINK_STATUS_BAD) {
+		ret = -ECANCELED;
+		goto out;
+	}
+
+	state = drm_atomic_commit_alloc(dev);
+	if (!state) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	state->acquire_ctx = &ctx;
+	crtc_state = drm_atomic_get_crtc_state(state, crtc);
+	if (IS_ERR(crtc_state)) {
+		ret = PTR_ERR(crtc_state);
+		goto out;
+	}
+	conn_state = drm_atomic_get_connector_state(state, connector);
+	if (IS_ERR(conn_state)) {
+		ret = PTR_ERR(conn_state);
+		goto out;
+	}
+	crtc_state->mode_changed = true;
+	conn_state->link_status = DRM_MODE_LINK_STATUS_GOOD;
+	ret = drm_atomic_check_only(state);
+	if (ret)
+		goto out;
+	if (!msm_recovery_dependencies_idle(state)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!msm_panel_recovery_pending(kms, seq)) {
+		ret = -ECANCELED;
+		goto out;
+	}
+
+	WRITE_ONCE(kms->panel_recovery_commit, state);
+	ret = dev->mode_config.funcs->atomic_commit(dev, state, false);
+	WRITE_ONCE(kms->panel_recovery_commit, NULL);
+out:
+	if (state)
+		drm_atomic_commit_put(state);
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	mutex_unlock(&dev->mode_config.mutex);
+unlock_master:
+	mutex_unlock(&dev->master_mutex);
+	return ret;
+}
+
+static void msm_panel_recovery_worker(struct work_struct *work)
+{
+	struct msm_kms *kms = container_of(to_delayed_work(work), struct msm_kms,
+					  panel_recovery_work);
+	struct drm_connector *connector, *finished = NULL;
+	unsigned int seq;
+	int idx, ret = -ECANCELED;
+
+	spin_lock(&kms->panel_recovery_lock);
+	connector = kms->panel_recovery_connector;
+	if (connector)
+		drm_connector_get(connector);
+	seq = kms->panel_recovery_seq;
+	spin_unlock(&kms->panel_recovery_lock);
+	if (!connector)
+		return;
+
+	if (drm_dev_enter(kms->dev, &idx)) {
+		ret = msm_panel_recover(kms, connector, seq);
+		drm_dev_exit(idx);
+	}
+
+	spin_lock(&kms->panel_recovery_lock);
+	if (kms->panel_recovery_seq == seq) {
+		if (ret == -EBUSY) {
+			mod_delayed_work(system_dfl_wq, &kms->panel_recovery_work,
+					 msecs_to_jiffies(100));
+		} else {
+			finished = kms->panel_recovery_connector;
+			kms->panel_recovery_connector = NULL;
+		}
+	}
+	spin_unlock(&kms->panel_recovery_lock);
+
+	if (!ret)
+		drm_info(kms->dev, "panel recovery modeset complete on %s\n", connector->name);
+	else if (ret != -EBUSY && ret != -ECANCELED)
+		drm_err(kms->dev, "panel recovery modeset failed: %pe\n", ERR_PTR(ret));
+	if (finished)
+		drm_connector_put(finished);
+	drm_connector_put(connector);
+}
+
+#if IS_ENABLED(CONFIG_DRM_MSM_DPU)
+static struct msm_kms *msm_connector_kms(struct drm_connector *connector)
+{
+	struct drm_device *dev = connector->dev;
+	struct msm_drm_private *priv;
+
+	if (dev->mode_config.funcs != &mode_config_funcs ||
+	    connector->connector_type != DRM_MODE_CONNECTOR_DSI)
+		return NULL;
+	priv = dev->dev_private;
+	return priv ? priv->kms : NULL;
+}
+
+bool msm_kms_queue_panel_recovery(struct drm_connector *connector)
+{
+	struct msm_kms *kms;
+	bool queued = false;
+	int idx;
+
+	if (!drm_dev_enter(connector->dev, &idx))
+		return false;
+	kms = msm_connector_kms(connector);
+	if (!kms)
+		goto out;
+
+	spin_lock(&kms->panel_recovery_lock);
+	if (kms->panel_recovery_stopped)
+		goto unlock;
+	if (!kms->panel_recovery_connector) {
+		drm_connector_get(connector);
+		kms->panel_recovery_connector = connector;
+		kms->panel_recovery_seq++;
+		mod_delayed_work(system_dfl_wq, &kms->panel_recovery_work, 0);
+	}
+	queued = kms->panel_recovery_connector == connector;
+unlock:
+	spin_unlock(&kms->panel_recovery_lock);
+out:
+	drm_dev_exit(idx);
+	return queued;
+}
+EXPORT_SYMBOL_GPL(msm_kms_queue_panel_recovery);
+
+void msm_kms_cancel_panel_recovery(struct drm_connector *connector, bool sync)
+{
+	struct msm_kms *kms;
+	bool cancelled = false;
+	int idx;
+
+	if (!connector || !drm_dev_enter(connector->dev, &idx))
+		return;
+	kms = msm_connector_kms(connector);
+	if (!kms)
+		goto out;
+
+	spin_lock(&kms->panel_recovery_lock);
+	if (kms->panel_recovery_connector == connector) {
+		kms->panel_recovery_connector = NULL;
+		kms->panel_recovery_seq++;
+		cancelled = true;
+	}
+	spin_unlock(&kms->panel_recovery_lock);
+	if (sync)
+		flush_delayed_work(&kms->panel_recovery_work);
+	if (cancelled)
+		drm_connector_put(connector);
+out:
+	drm_dev_exit(idx);
+}
+EXPORT_SYMBOL_GPL(msm_kms_cancel_panel_recovery);
+#endif
+
+static void msm_stop_panel_recovery(struct msm_kms *kms)
+{
+	struct drm_connector *connector;
+
+	spin_lock(&kms->panel_recovery_lock);
+	kms->panel_recovery_stopped = true;
+	connector = kms->panel_recovery_connector;
+	kms->panel_recovery_connector = NULL;
+	kms->panel_recovery_seq++;
+	spin_unlock(&kms->panel_recovery_lock);
+	cancel_delayed_work_sync(&kms->panel_recovery_work);
+	if (connector)
+		drm_connector_put(connector);
+}
 
 static irqreturn_t msm_irq(int irq, void *arg)
 {
@@ -221,6 +512,7 @@ void msm_drm_kms_unregister(struct device *dev)
 	struct msm_drm_private *priv = msm_drm_get_priv(dev);
 	struct drm_device *ddev = priv->dev;
 
+	msm_stop_panel_recovery(priv->kms);
 	drm_atomic_helper_shutdown(ddev);
 }
 
@@ -296,6 +588,9 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 	ddev->mode_config.helper_private = &mode_config_helper_funcs;
 
 	kms->dev = ddev;
+	spin_lock_init(&kms->panel_recovery_lock);
+	INIT_DELAYED_WORK(&kms->panel_recovery_work, msm_panel_recovery_worker);
+	kms->panel_recovery_stopped = true;
 	ret = kms->funcs->hw_init(kms);
 	if (ret) {
 		DRM_DEV_ERROR(dev, "kms hw init failed: %d\n", ret);
@@ -384,7 +679,7 @@ void msm_kms_shutdown(struct platform_device *pdev)
 	 * shutdown will be successful.
 	 */
 	if (drm && drm->registered && priv->kms)
-		drm_atomic_helper_shutdown(drm);
+		msm_drm_kms_unregister(&pdev->dev);
 }
 
 void msm_drm_kms_post_init(struct device *dev)

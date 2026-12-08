@@ -821,6 +821,199 @@ int main(void) {
             run_c(shim + duplicate + mutant + main, assertion=expected)
         print('DPU missing real duplicate call/pending reset: same behavioral oracle rejected both')
 
+    def test_msm_panel_recovery_commit_order(self):
+        path = 'drivers/gpu/drm/msm/msm_kms.c'
+        shim = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#define DRM_MODE_LINK_STATUS_BAD 1
+#define DRM_MODE_LINK_STATUS_GOOD 0
+#define WRITE_ONCE(dst, src) ((dst) = (src))
+#define ERR_PTR(err) ((void *)(intptr_t)(err))
+#define PTR_ERR(ptr) ((intptr_t)(ptr))
+#define IS_ERR(ptr) ((uintptr_t)(ptr) > (uintptr_t)-4096)
+struct drm_modeset_acquire_ctx { bool locked; };
+struct drm_crtc_commit { bool hw_done, flip_done, cleanup_done; };
+static bool completion_done(bool *completion) { return *completion; }
+struct drm_crtc_state { bool active, self_refresh_active, mode_changed; };
+struct drm_crtc { struct drm_crtc_state *state; };
+struct drm_connector_state { struct drm_crtc *crtc; int link_status; };
+struct drm_connector { struct drm_connector_state *state; };
+struct drm_atomic_commit {
+    struct drm_modeset_acquire_ctx *acquire_ctx;
+    struct drm_connector_state connector;
+    struct drm_crtc_state crtc;
+};
+struct drm_device;
+struct mode_config_funcs {
+    int (*atomic_commit)(struct drm_device *, struct drm_atomic_commit *, bool);
+};
+struct drm_device { bool master_mutex, master; struct {
+    bool mutex;
+    const struct mode_config_funcs *funcs;
+} mode_config; };
+struct msm_kms { struct drm_device *dev; struct drm_atomic_commit *panel_recovery_commit; };
+
+static bool blocked_modeset, pending = true;
+static int alloc_error, check_error, commit_error, staged, submitted;
+static struct drm_crtc_commit dependency = { true, true, true };
+static struct drm_atomic_commit next;
+static struct msm_kms kms;
+static bool mutex_trylock(bool *held)
+{
+    if (*held) return false;
+    *held = true;
+    return true;
+}
+static void mutex_unlock(bool *held) { assert(*held); *held = false; }
+static void drm_modeset_acquire_init(struct drm_modeset_acquire_ctx *ctx, int flags)
+{ ctx->locked = false; }
+static int msm_recovery_trylock_all(struct drm_device *dev, struct drm_modeset_acquire_ctx *ctx)
+{
+    assert(dev->mode_config.mutex && dev->master_mutex);
+    ctx->locked = true;
+    return blocked_modeset ? -EBUSY : 0;
+}
+static struct drm_atomic_commit *drm_atomic_commit_alloc(struct drm_device *dev)
+{
+    assert(dev->mode_config.mutex && !staged);
+    if (alloc_error) return NULL;
+    staged++;
+    return &next;
+}
+static struct drm_crtc_state *drm_atomic_get_crtc_state(struct drm_atomic_commit *state,
+                                                      struct drm_crtc *crtc)
+{ assert(state->acquire_ctx->locked); state->crtc = *crtc->state; return &state->crtc; }
+static struct drm_connector_state *drm_atomic_get_connector_state(struct drm_atomic_commit *state,
+                                                                 struct drm_connector *connector)
+{ state->connector = *connector->state; return &state->connector; }
+static int drm_atomic_check_only(struct drm_atomic_commit *state)
+{
+    assert(state->crtc.mode_changed && state->connector.link_status == DRM_MODE_LINK_STATUS_GOOD);
+    return check_error;
+}
+static bool msm_panel_recovery_pending(struct msm_kms *dev_kms, unsigned int seq)
+{ assert(dev_kms == &kms && seq == 7); return pending; }
+static void drm_atomic_commit_put(struct drm_atomic_commit *state)
+{ assert(staged == 1 && state->acquire_ctx->locked); staged--; }
+static void drm_modeset_drop_locks(struct drm_modeset_acquire_ctx *ctx) { ctx->locked = false; }
+static void drm_modeset_acquire_fini(struct drm_modeset_acquire_ctx *ctx) { assert(!ctx->locked); }
+static int atomic_commit(struct drm_device *dev, struct drm_atomic_commit *state, bool nonblock)
+{
+    assert(dev->mode_config.mutex && dev->master_mutex && state->acquire_ctx->locked);
+    assert(state == kms.panel_recovery_commit && !nonblock && pending);
+    submitted++;
+    return commit_error;
+}
+'''
+        dependency = r'''
+static bool msm_recovery_dependencies_idle(struct drm_atomic_commit *state)
+{ assert(state->acquire_ctx->locked); return msm_recovery_commit_idle(&dependency); }
+'''
+        test = r'''
+int main(void)
+{
+    const struct mode_config_funcs funcs = { atomic_commit };
+    struct drm_device dev = { .mode_config.funcs = &funcs };
+    struct drm_crtc_state crtc_state = { .active = true };
+    struct drm_crtc crtc = { &crtc_state };
+    struct drm_connector_state conn_state = { &crtc, DRM_MODE_LINK_STATUS_BAD };
+    struct drm_connector conn = { &conn_state };
+    kms.dev = &dev;
+
+    dev.master = true;
+    assert(msm_panel_recover(&kms, &conn, 7) == -EBUSY && !dev.master_mutex);
+    dev.master = false;
+    blocked_modeset = true;
+    assert(msm_panel_recover(&kms, &conn, 7) == -EBUSY && !staged);
+    blocked_modeset = false;
+    dependency.hw_done = false;
+    assert(msm_panel_recover(&kms, &conn, 7) == -EBUSY && !submitted);
+    dependency.hw_done = true;
+    dependency.flip_done = false;
+    assert(msm_panel_recover(&kms, &conn, 7) == -EBUSY && !submitted);
+    dependency.flip_done = true;
+    dependency.cleanup_done = false;
+    assert(msm_panel_recover(&kms, &conn, 7) == -EBUSY && !submitted);
+    dependency.cleanup_done = true;
+    alloc_error = 1;
+    assert(msm_panel_recover(&kms, &conn, 7) == -ENOMEM && !staged);
+    alloc_error = 0;
+    check_error = -EINVAL;
+    assert(msm_panel_recover(&kms, &conn, 7) == -EINVAL && !staged);
+    check_error = 0;
+    pending = false;
+    assert(msm_panel_recover(&kms, &conn, 7) == -ECANCELED && !submitted);
+    pending = true;
+    crtc_state.active = false;
+    assert(msm_panel_recover(&kms, &conn, 7) == -ECANCELED && !submitted);
+    crtc_state.active = true;
+    commit_error = -EBUSY;
+    assert(msm_panel_recover(&kms, &conn, 7) == -EBUSY && submitted == 1);
+    assert(!kms.panel_recovery_commit && !staged);
+    commit_error = 0;
+    assert(!msm_panel_recover(&kms, &conn, 7) && submitted == 2);
+    assert(!kms.panel_recovery_commit && !staged && !dev.master_mutex && !dev.mode_config.mutex);
+}
+'''
+        run_c(shim + function(path, 'msm_recovery_commit_idle') + dependency
+              + function(path, 'msm_panel_recover') + test)
+
+    def test_panel_recovery_defers_actual_prepared_fence(self):
+        path = 'drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c'
+        shim = r'''
+#include <assert.h>
+#include <stdbool.h>
+#define READ_ONCE(x) (x)
+#define DPU_DEBUG_PLANE(plane, format, args...) ((void)(plane), (void)(args))
+#define DPU_ERROR(...) ((void)0)
+struct drm_framebuffer { struct { int id; } base; };
+struct msm_kms { void *panel_recovery_commit; };
+struct msm_drm_private { struct msm_kms *kms; };
+struct drm_device { struct msm_drm_private *dev_private; };
+struct drm_plane { struct drm_device *dev; };
+struct drm_plane_state { struct drm_framebuffer *fb; void *state; bool *fence; };
+struct dpu_plane { int unused; };
+struct dpu_plane_state { bool needs_dirtyfb; };
+static struct dpu_plane dpu;
+static struct dpu_plane_state dpu_state;
+static bool fence_signaled;
+static int fence_error, pins;
+#define to_dpu_plane(p) (&dpu)
+#define to_dpu_plane_state(s) (&dpu_state)
+static int drm_gem_plane_helper_prepare_fb(struct drm_plane *plane, struct drm_plane_state *state)
+{ assert(!state->fence); state->fence = &fence_signaled; return fence_error; }
+static bool dma_fence_is_signaled(bool *fence) { return *fence; }
+static int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool dirty)
+{ assert(fb); pins++; return 0; }
+'''
+        test = r'''
+int main(void)
+{
+    struct drm_framebuffer fb = {};
+    struct drm_plane_state state = { .fb = &fb, .state = &fb };
+    struct msm_kms kms = { .panel_recovery_commit = state.state };
+    struct msm_drm_private priv = { .kms = &kms };
+    struct drm_device dev = { .dev_private = &priv };
+    struct drm_plane plane = { .dev = &dev };
+
+    assert(dpu_plane_prepare_fb(&plane, &state) == -EBUSY && !pins);
+    state.fence = NULL;
+    fence_error = -ENOMEM;
+    assert(dpu_plane_prepare_fb(&plane, &state) == -ENOMEM && !pins);
+    state.fence = NULL;
+    fence_error = 0;
+    fence_signaled = true;
+    assert(!dpu_plane_prepare_fb(&plane, &state) && pins == 1);
+    state.fence = NULL;
+    kms.panel_recovery_commit = NULL;
+    fence_signaled = false;
+    assert(!dpu_plane_prepare_fb(&plane, &state) && pins == 2);
+}
+'''
+        run_c(shim + function(path, 'dpu_plane_prepare_fb') + test)
+
 
 
 if __name__ == "__main__":

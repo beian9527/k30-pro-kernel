@@ -138,6 +138,12 @@ struct msm_drm_thread {
 struct msm_kms {
 	const struct msm_kms_funcs *funcs;
 	struct drm_device *dev;
+	struct delayed_work panel_recovery_work;
+	spinlock_t panel_recovery_lock;
+	struct drm_connector *panel_recovery_connector;
+	struct drm_atomic_commit *panel_recovery_commit;
+	unsigned int panel_recovery_seq;
+	bool panel_recovery_stopped;
 
 	struct hdmi *hdmi;
 

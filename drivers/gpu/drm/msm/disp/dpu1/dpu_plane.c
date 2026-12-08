@@ -645,6 +645,7 @@ static void _dpu_plane_color_fill(struct dpu_plane *pdpu,
 static int dpu_plane_prepare_fb(struct drm_plane *plane,
 		struct drm_plane_state *new_state)
 {
+	struct msm_drm_private *priv = plane->dev->dev_private;
 	struct drm_framebuffer *fb = new_state->fb;
 	struct dpu_plane *pdpu = to_dpu_plane(plane);
 	struct dpu_plane_state *pstate = to_dpu_plane_state(new_state);
@@ -660,7 +661,14 @@ static int dpu_plane_prepare_fb(struct drm_plane *plane,
 	 *       we can use msm_atomic_prepare_fb() instead of doing the
 	 *       implicit fence and fb prepare by hand here.
 	 */
-	drm_gem_plane_helper_prepare_fb(plane, new_state);
+	ret = drm_gem_plane_helper_prepare_fb(plane, new_state);
+	if (new_state->state &&
+	    READ_ONCE(priv->kms->panel_recovery_commit) == new_state->state) {
+		if (ret)
+			return ret;
+		if (new_state->fence && !dma_fence_is_signaled(new_state->fence))
+			return -EBUSY;
+	}
 
 	ret = msm_framebuffer_prepare(new_state->fb, pstate->needs_dirtyfb);
 	if (ret) {

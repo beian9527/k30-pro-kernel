@@ -9,6 +9,7 @@
 
 #include <linux/backlight.h>
 #include <linux/delay.h>
+#include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
@@ -33,6 +34,7 @@
 #include <drm/drm_of.h>
 #include <drm/drm_panel.h>
 #include <drm/drm_sysfs.h>
+#include <drm/msm_panel_recovery.h>
 
 #define AMS667UU01_MAX_BRIGHTNESS	2047
 
@@ -50,6 +52,7 @@
  * up for the rest of the session.
  */
 #define AMS667UU01_ESD_ARM_RETRIES		3
+#define AMS667UU01_ESD_MAX_RECOVERIES		2
 #define AMS667UU01_ESD_ARM_RETRY_DELAY		msecs_to_jiffies(1000)
 /* Slow poll once the fast retries are spent: never lose ESD protection. */
 #define AMS667UU01_ESD_ARM_POLL_DELAY		msecs_to_jiffies(8000)
@@ -93,6 +96,7 @@ struct ams667uu01 {
 	int esd_irq;
 	bool esd_armed;
 	unsigned int esd_arm_retries;
+	unsigned int esd_recoveries;
 	struct delayed_work esd_recover_work;
 	struct delayed_work esd_arm_work;
 
@@ -365,6 +369,10 @@ static void ams667uu01_esd_arm_work(struct work_struct *work)
 	}
 
 	ctx->esd_arm_retries = 0;
+	if (ctx->esd_recoveries)
+		dev_info(&ctx->dsi->dev, "ESD line healthy, applied brightness %u\n",
+			 ctx->actual_brightness);
+	ctx->esd_recoveries = 0;
 	ctx->esd_armed = true;
 	enable_irq(ctx->esd_irq);
 	dev_dbg(&ctx->dsi->dev, "ESD monitor armed\n");
@@ -440,7 +448,14 @@ static void ams667uu01_esd_recover(struct work_struct *work)
 	}
 	connector->state->link_status = DRM_MODE_LINK_STATUS_BAD;
 	ctx->recovery_requested = false;
-	dev_err(&ctx->dsi->dev, "panel fault: userspace modeset required\n");
+	if (!ctx->supplies_error && ctx->esd_recoveries < AMS667UU01_ESD_MAX_RECOVERIES &&
+	    msm_kms_queue_panel_recovery(connector)) {
+		ctx->esd_recoveries++;
+		dev_warn(&ctx->dsi->dev, "panel fault: requested KMS recovery (%u/%u)\n",
+			 ctx->esd_recoveries, AMS667UU01_ESD_MAX_RECOVERIES);
+	} else {
+		dev_err(&ctx->dsi->dev, "panel fault: link status bad\n");
+	}
 	mutex_unlock(&ctx->lock);
 	drm_modeset_unlock(connection_mutex);
 
@@ -474,16 +489,25 @@ static irqreturn_t ams667uu01_esd_irq(int irq, void *data)
 /* Called without modeset locks, before KMS destroys its private objects. */
 static void ams667uu01_monitor_stop(struct ams667uu01 *ctx)
 {
+	struct drm_connector *connector;
+
 	mutex_lock(&ctx->lock);
 	ctx->monitoring = false;
 	ctx->recovery_requested = false;
 	ams667uu01_esd_disarm(ctx);
+	connector = ctx->connector;
+	if (connector)
+		drm_connector_get(connector);
 	mutex_unlock(&ctx->lock);
 
 	if (ctx->esd_gpio)
 		synchronize_irq(ctx->esd_irq);
 	cancel_delayed_work_sync(&ctx->esd_recover_work);
 	cancel_delayed_work_sync(&ctx->esd_arm_work);
+	if (connector) {
+		msm_kms_cancel_panel_recovery(connector, true);
+		drm_connector_put(connector);
+	}
 }
 
 /* Stop every queueing source before releasing panel resources. */
@@ -767,6 +791,7 @@ static void ams667uu01_bridge_disable(struct drm_bridge *bridge,
 	mutex_lock(&ctx->lock);
 	ctx->display_requested = false;
 	ctx->recovery_requested = false;
+	msm_kms_cancel_panel_recovery(ctx->connector, false);
 	mutex_unlock(&ctx->lock);
 	drm_panel_disable(&ctx->panel);
 }
@@ -787,6 +812,33 @@ static int ams667uu01_bridge_get_modes(struct drm_bridge *bridge,
 	return drm_panel_get_modes(panel, connector);
 }
 
+static int ams667uu01_test_recovery(void *data, u64 value)
+{
+	struct ams667uu01 *ctx = data;
+	int ret = 0;
+
+	if (value != 1)
+		return -EINVAL;
+	mutex_lock(&ctx->lock);
+	if (!ams667uu01_esd_active(ctx) || !ctx->connector) {
+		ret = -EBUSY;
+	} else {
+		ctx->recovery_requested = true;
+		mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work, 0);
+	}
+	mutex_unlock(&ctx->lock);
+	return ret;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(ams667uu01_test_recovery_fops, NULL,
+			 ams667uu01_test_recovery, "%llu\n");
+
+static void ams667uu01_bridge_debugfs_init(struct drm_bridge *bridge,
+					  struct dentry *root)
+{
+	debugfs_create_file("test_panel_recovery", 0200, root,
+			    bridge_to_ams667uu01(bridge), &ams667uu01_test_recovery_fops);
+}
+
 static const struct drm_bridge_funcs ams667uu01_bridge_funcs = {
 	.attach = ams667uu01_bridge_attach,
 	.destroy = ams667uu01_bridge_destroy,
@@ -802,6 +854,7 @@ static const struct drm_bridge_funcs ams667uu01_bridge_funcs = {
 	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
 	.atomic_get_input_bus_fmts = drm_atomic_helper_bridge_propagate_bus_fmt,
 	.get_modes = ams667uu01_bridge_get_modes,
+	.debugfs_init = ams667uu01_bridge_debugfs_init,
 };
 
 /* ---- backlight ------------------------------------------------------ */
