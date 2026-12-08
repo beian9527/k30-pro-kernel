@@ -337,6 +337,7 @@ static void gpi_disable_interrupts(struct gpii *g) {
 static void tasklet_kill(int *p) { *p = 1; }
 static void gpi_free_chan_memory(struct gchan *gchan);
 static void vchan_synchronize(struct virt_dma_chan *vc);
+static void gpi_reset_chan(struct gchan *c);
 '''
 
 
@@ -451,6 +452,13 @@ while True: signal.pause()
               function(path, "gpi_drain_callbacks") + function(path, "gpi_stop_channels") +
               r'''
 static void vchan_synchronize(struct virt_dma_chan *vc) { tasklet_kill(&vc->task); }
+static unsigned int discarded[2];
+static void gpi_reset_chan(struct gchan *c) {
+    assert(!c->gpii->gchan[0].started && !c->gpii->gchan[1].started);
+    assert(c->vc.task && c->gpii->ev_task);
+    discarded[c->chid]++;
+}
+
 static void vchan_free_chan_resources(struct virt_dma_chan *vc) { assert(vc->task); }
 #define kfree(p) ((void)(p))
 ''' + function(path, "gpi_free_chan_memory") + function(path, "gpi_unprepare") +
@@ -479,9 +487,12 @@ int main(void) {
         setup(&g, &dev);
         assert(!gpi_pause(&g.gchan[0].chan) && irq_depth == 1);
         assert(!gpi_pause(&g.gchan[1].chan) && irq_depth == 1);
+        memset(discarded, 0, sizeof(discarded));
         if (fail)
             fail_at = steps + 2;
         gpi_free_chan_resources(&g.gchan[0].chan);
+        assert(g.gchan[1].ch_ring.configured);
+        assert(discarded[0] == !fail && discarded[1] == !fail);
         assert(!irq_depth && irq_enables == 1);
         assert(g.gchan[0].allocated == fail && g.gchan[0].ch_ring.configured == fail);
         if (fail) {
@@ -961,6 +972,13 @@ int main(void)
         path = "drivers/dma/qcom/gpi.c"
         run_c(COMMON + GPI + function(path, "gpi_send_cmd") + r'''
 static void vchan_synchronize(struct virt_dma_chan *vc) { tasklet_kill(&vc->task); }
+static unsigned int discarded[2];
+static void gpi_reset_chan(struct gchan *c) {
+    assert(!c->gpii->gchan[0].started && !c->gpii->gchan[1].started);
+    assert(c->vc.task && c->gpii->ev_task);
+    discarded[c->chid]++;
+}
+
 static void vchan_free_chan_resources(struct virt_dma_chan *vc) { assert(vc->task == 1); }
 #define kfree(p) ((void)(p))
 static int gpi_alloc_chan(struct gchan *c, bool alloc) {
@@ -1340,6 +1358,13 @@ static void wait_for_completion(struct completion *c) {
  assert(c->done);
 }
 static void vchan_synchronize(struct virt_dma_chan *vc) { tasklet_kill(&vc->task); }
+static unsigned int discarded[2];
+static void gpi_reset_chan(struct gchan *c) {
+    assert(!c->gpii->gchan[0].started && !c->gpii->gchan[1].started);
+    assert(c->vc.task && c->gpii->ev_task);
+    discarded[c->chid]++;
+}
+
 static void vchan_free_chan_resources(struct virt_dma_chan *vc) {
  assert(!provider && !dma_registered && vc->task == 1);
  if (vc->resources) { freed_channels++; vc->resources = false; }

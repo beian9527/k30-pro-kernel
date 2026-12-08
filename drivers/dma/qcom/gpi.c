@@ -2076,6 +2076,10 @@ static int gpi_unprepare(struct gpii *gpii)
 		if (!gchan->allocated)
 			continue;
 
+		/* The peer can still have a client and retain its ring. */
+		if (gpii->ev_allocated)
+			gpi_reset_chan(gchan);
+
 		ret = gpi_send_cmd(gpii, gchan, GPI_CH_CMD_DE_ALLOC);
 		if (ret)
 			return ret;
