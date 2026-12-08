@@ -541,6 +541,8 @@ struct gpi_desc {
 	void *db; /* DB register to program */
 	struct gchan *gchan;
 	struct gpi_i2c_dma_buf *i2c_buf;
+	bool i2c_read_cmd;
+	u32 first_tre;
 	struct gpi_tre tre[MAX_TRE];
 	u32 num_tre;
 };
@@ -972,6 +974,52 @@ exit_irq:
 	return IRQ_HANDLED;
 }
 
+static struct virt_dma_desc *gpi_event_desc(struct gchan *gchan, void *tre)
+{
+	struct gpi_ring *ring = &gchan->ch_ring;
+	struct virt_dma_chan *vc = &gchan->vc;
+	struct virt_dma_desc *vd, *match = NULL;
+	struct gpi_desc *desc;
+	unsigned long flags;
+	LIST_HEAD(consumed);
+	u32 index, distance;
+
+	spin_lock_irqsave(&vc->lock, flags);
+	if (gchan->protocol != QCOM_GPI_I2C || gchan->chid != GPI_TX_CHAN) {
+		match = vchan_next_desc(vc);
+		goto out;
+	}
+
+	if (tre < ring->base || tre >= ring->base + ring->len ||
+	    (tre - ring->base) % ring->el_size)
+		goto out;
+	index = (tre - ring->base) / ring->el_size;
+
+	/* Linked reads can finish on RX without a separate event for TX GO. */
+	list_for_each_entry(vd, &vc->desc_issued, node) {
+		desc = to_gpi_desc(vd);
+		distance = (index + ring->elements - desc->first_tre) % ring->elements;
+		if (distance < desc->num_tre) {
+			match = vd;
+			break;
+		}
+		if (!desc->i2c_read_cmd)
+			break;
+	}
+	if (!match)
+		goto out;
+
+	/* The event proves the hardware has passed every preceding TX GO. */
+	while ((vd = vchan_next_desc(vc)) != match) {
+		dma_cookie_complete(&vd->tx);
+		list_move_tail(&vd->node, &consumed);
+	}
+out:
+	spin_unlock_irqrestore(&vc->lock, flags);
+	vchan_dma_desc_free_list(vc, &consumed);
+	return match;
+}
+
 /* process DMA Immediate completion data events */
 static void gpi_process_imed_data_event(struct gchan *gchan,
 					struct immediate_data_event *imed_event)
@@ -994,13 +1042,11 @@ static void gpi_process_imed_data_event(struct gchan *gchan,
 		return;
 	}
 
-	spin_lock_irqsave(&gchan->vc.lock, flags);
-	vd = vchan_next_desc(&gchan->vc);
+	vd = gpi_event_desc(gchan, tre);
 	if (!vd) {
 		struct gpi_ere *gpi_ere;
 		struct gpi_tre *gpi_tre;
 
-		spin_unlock_irqrestore(&gchan->vc.lock, flags);
 		dev_dbg(gpii->gpi_dev->dev, "event without a pending descriptor!\n");
 		gpi_ere = (struct gpi_ere *)imed_event;
 		dev_dbg(gpii->gpi_dev->dev,
@@ -1015,7 +1061,6 @@ static void gpi_process_imed_data_event(struct gchan *gchan,
 		return;
 	}
 	gpi_desc = to_gpi_desc(vd);
-	spin_unlock_irqrestore(&gchan->vc.lock, flags);
 
 	/*
 	 * RP pointed by Event is to last TRE processed,
@@ -1073,12 +1118,10 @@ static void gpi_process_xfer_compl_event(struct gchan *gchan,
 		return;
 	}
 
-	spin_lock_irqsave(&gchan->vc.lock, flags);
-	vd = vchan_next_desc(&gchan->vc);
+	vd = gpi_event_desc(gchan, ev_rp);
 	if (!vd) {
 		struct gpi_ere *gpi_ere;
 
-		spin_unlock_irqrestore(&gchan->vc.lock, flags);
 		dev_err(gpii->gpi_dev->dev, "Event without a pending descriptor!\n");
 		gpi_ere = (struct gpi_ere *)compl_event;
 		dev_err(gpii->gpi_dev->dev,
@@ -1089,7 +1132,6 @@ static void gpi_process_xfer_compl_event(struct gchan *gchan,
 	}
 
 	gpi_desc = to_gpi_desc(vd);
-	spin_unlock_irqrestore(&gchan->vc.lock, flags);
 
 	/*
 	 * RP pointed by Event is to last TRE processed,
@@ -1981,6 +2023,7 @@ gpi_prep_config_sg(struct dma_chan *chan, struct scatterlist *sgl,
 	} else if (gchan->protocol == QCOM_GPI_I2C) {
 		i2c = peripheral;
 		i = gpi_create_i2c_tre(gchan, gpi_desc, sgl, i2c, flags);
+		gpi_desc->i2c_read_cmd = i2c->op == I2C_WRITE && i2c->multi_msg;
 		if (i2c->buf) {
 			refcount_inc(&i2c->buf->refs);
 			gpi_desc->i2c_buf = i2c->buf;
@@ -2031,15 +2074,16 @@ static void gpi_issue_pending(struct dma_chan *chan)
 	if (vchan_issue_pending(&gchan->vc))
 		vd = list_last_entry(&gchan->vc.desc_issued,
 				     struct virt_dma_desc, node);
-	spin_unlock_irqrestore(&gchan->vc.lock, flags);
 
 	/* nothing to do list is empty */
 	if (!vd) {
+		spin_unlock_irqrestore(&gchan->vc.lock, flags);
 		read_unlock_irqrestore(&gpii->pm_lock, pm_lock_flags);
 		return;
 	}
 
 	gpi_desc = to_gpi_desc(vd);
+	gpi_desc->first_tre = (ch_ring->wp - ch_ring->base) / ch_ring->el_size;
 	for (i = 0; i < gpi_desc->num_tre; i++) {
 		tre = &gpi_desc->tre[i];
 		gpi_queue_xfer(gpii, gchan, tre, &wp);
@@ -2047,6 +2091,7 @@ static void gpi_issue_pending(struct dma_chan *chan)
 
 	gpi_desc->db = ch_ring->wp;
 	gpi_write_ch_db(gchan, &gchan->ch_ring, gpi_desc->db);
+	spin_unlock_irqrestore(&gchan->vc.lock, flags);
 	read_unlock_irqrestore(&gpii->pm_lock, pm_lock_flags);
 }
 

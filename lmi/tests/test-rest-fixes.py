@@ -785,6 +785,98 @@ int main(void) {
 '''
         run_c(COMMON + GPI + shim + real + test)
 
+    def test_gpi_linked_read_does_not_consume_next_write_completion(self):
+        run_c(COMMON + r'''
+#include <stddef.h>
+#define QCOM_GPI_I2C 3
+#define GPI_TX_CHAN 0
+#define spin_lock_irqsave(lock, flags) do { (flags) = 0; assert(!(*(lock))++); } while (0)
+#define spin_unlock_irqrestore(lock, flags) assert(!(flags) && (*(lock))-- == 1)
+struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD(name) struct list_head name = { &name, &name }
+#define entry(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define list_for_each_entry(pos, head, member) \
+    for (struct list_head *link = (head)->next; \
+         link != (head) && ((pos) = entry(link, __typeof__(*(pos)), member)); link = link->next)
+
+static void add_tail(struct list_head *node, struct list_head *head)
+{
+    node->next = head;
+    node->prev = head->prev;
+    head->prev->next = node;
+    head->prev = node;
+}
+static void remove_entry(struct list_head *node)
+{
+    node->prev->next = node->next;
+    node->next->prev = node->prev;
+}
+static void list_move_tail(struct list_head *node, struct list_head *head)
+{
+    remove_entry(node);
+    add_tail(node, head);
+}
+
+struct virt_dma_desc { struct list_head node; int tx; };
+struct virt_dma_chan { struct list_head desc_issued; int lock; };
+struct gpi_desc { struct virt_dma_desc vd; bool i2c_read_cmd; u32 first_tre, num_tre; };
+struct gpi_ring { void *base; u32 len, el_size, elements; };
+struct gchan { struct gpi_ring ch_ring; struct virt_dma_chan vc; int protocol, chid; };
+static int released;
+
+static struct gpi_desc *to_gpi_desc(struct virt_dma_desc *desc)
+{
+    return entry(desc, struct gpi_desc, vd);
+}
+static struct virt_dma_desc *vchan_next_desc(struct virt_dma_chan *vc)
+{
+    struct list_head *head = &vc->desc_issued;
+    assert(vc->lock == 1);
+    return head->next == head ? NULL : entry(head->next, struct virt_dma_desc, node);
+}
+static void dma_cookie_complete(int *cookie)
+{
+    assert(*cookie);
+    *cookie = 0;
+}
+static void vchan_dma_desc_free_list(struct virt_dma_chan *vc, struct list_head *head)
+{
+    assert(!vc->lock);
+    while (head->next != head) {
+        struct virt_dma_desc *vd = entry(head->next, struct virt_dma_desc, node);
+        assert(!vd->tx && to_gpi_desc(vd)->i2c_read_cmd);
+        remove_entry(&vd->node);
+        released++;
+    }
+}
+''' + function("drivers/dma/qcom/gpi.c", "gpi_event_desc") + r'''
+int main(void)
+{
+    char ring[8][16];
+    struct gchan tx = {
+        .ch_ring = { ring, sizeof(ring), sizeof(ring[0]), 8 },
+        .protocol = QCOM_GPI_I2C, .chid = GPI_TX_CHAN,
+    };
+    struct list_head *issued = &tx.vc.desc_issued;
+    struct gpi_desc go = { .vd.tx = 1, .i2c_read_cmd = true, .first_tre = 7, .num_tre = 2 };
+    struct gpi_desc write = { .vd.tx = 2, .first_tre = 1, .num_tre = 3 };
+    struct gpi_desc later = { .vd.tx = 3, .first_tre = 4, .num_tre = 2 };
+
+    issued->next = issued->prev = issued;
+    add_tail(&go.vd.node, issued);
+    add_tail(&write.vd.node, issued);
+    add_tail(&later.vd.node, issued);
+    assert(gpi_event_desc(&tx, ring[0]) == &go.vd && !released);
+    assert(!gpi_event_desc(&tx, ring[5]) && !released);
+    assert(!gpi_event_desc(&tx, ring[6]) && !released);
+    assert(gpi_event_desc(&tx, ring[3]) == &write.vd);
+    assert(released == 1 && write.vd.tx == 2 && issued->next == &write.vd.node);
+    assert(!gpi_event_desc(&tx, ring[0]) && released == 1);
+    tx.chid = 1;
+    assert(gpi_event_desc(&tx, ring[0]) == &write.vd);
+}
+''')
+
     def test_geni_gpi_consumer_buffer_lifetime(self):
         i2c = "drivers/i2c/busses/i2c-qcom-geni.c"
         header = "include/linux/dma/qcom-gpi-dma.h"
@@ -796,7 +888,7 @@ int main(void) {
         hdr = (ROOT / header).read_text()
         config = hdr[hdr.index("struct gpi_i2c_dma_buf {"):hdr.index("#endif")]
         real = '\n'.join(function(i2c, name) for name in (
-            "i2c_gpi_cb_result", "geni_i2c_gpi_map_buf",
+            "i2c_gpi_cb_result", "i2c_gpi_read_cmd_result", "geni_i2c_gpi_map_buf",
             "geni_i2c_gpi_submit", "geni_i2c_gpi_stop", "geni_i2c_gpi_xfer",
         ))
         shim = r'''
@@ -943,7 +1035,6 @@ int main(void)
     struct i2c_msg msg = {.addr = 0x38, .len = sizeof(caller),
                           .flags = I2C_M_RD | I2C_M_DMA_SAFE, .buf = caller};
 
-    tx_only = true;
     assert(geni_i2c_gpi_xfer(&gi2c, &msg, 1) == 1);
     assert(synced == 1 && !mapped && !dev_refs && caller[0] == 0x42);
 
@@ -953,7 +1044,6 @@ int main(void)
     assert(descriptors[0].held && descriptors[0].held->refs == 1);
     assert(geni_i2c_gpi_xfer(&gi2c, &msg, 1) == -EIO);
     assert(issued == 2 && stops == 2 && synced == 1 && mapped == 1);
-    tx_only = false;
     fail_rx_prep = fail_stop = false;
     assert(geni_i2c_gpi_xfer(&gi2c, &msg, 1) == 1);
     assert(!gi2c.gpi_stop_failed && synced == 2 && !mapped && !dev_refs);
@@ -965,6 +1055,11 @@ int main(void)
     fail_stop = timeout = false;
     io_error = true;
     assert(geni_i2c_gpi_xfer(&gi2c, &msg, 1) == -EIO);
+    assert(!mapped && !dev_refs && synced == 2);
+
+    io_error = false;
+    tx_only = true;
+    assert(geni_i2c_gpi_xfer(&gi2c, &msg, 1) == -ETIMEDOUT);
     assert(!mapped && !dev_refs && synced == 2);
     puts("GENI GPI: driver buffer, failed RX prep, timeout quarantine and retry PASS");
 }

@@ -592,6 +592,13 @@ static void i2c_gpi_cb_result(void *cb, const struct dmaengine_result *result)
 	complete(&xfer->done);
 }
 
+static void i2c_gpi_read_cmd_result(void *cb, const struct dmaengine_result *result)
+{
+	/* TX GO reports command errors. RX completion owns the read data. */
+	if (result->result != DMA_TRANS_NOERROR)
+		i2c_gpi_cb_result(cb, result);
+}
+
 static struct geni_i2c_gpi_msg *
 geni_i2c_gpi_map_buf(struct geni_i2c_dev *gi2c, const struct i2c_msg *msg)
 {
@@ -653,7 +660,7 @@ static int geni_i2c_gpi_submit(struct geni_i2c_gpi_msg *xfer, struct dma_chan *c
 	if (!desc)
 		return -EIO;
 
-	desc->callback_result = i2c_gpi_cb_result;
+	desc->callback_result = read_cmd ? i2c_gpi_read_cmd_result : i2c_gpi_cb_result;
 	desc->callback_param = xfer;
 
 	cookie = dmaengine_submit(desc);
@@ -737,7 +744,6 @@ static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], i
 			goto stop;
 
 		if (read) {
-			/* The controller may report a linked read through its TX GO TRE. */
 			dma_sync_single_for_cpu(buf->dev, buf->addr, buf->len, buf->dir);
 			memcpy(msg->buf, buf->data, msg->len);
 		}
