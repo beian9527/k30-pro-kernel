@@ -315,12 +315,16 @@ static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
 	offset = secs - raw_secs;
 
 	/*
-	 * Defer small changes, including second-boundary quantisation, until
-	 * shutdown. Compare against storage so gradual drift still accumulates.
+	 * Persist as soon as the correction reaches a second. A wider window
+	 * self-locks instead of accumulating: the driver's shutdown hook runs
+	 * after userspace has already copied the EFI variable store, so only a
+	 * write made here (from the shutdown hwclock sync) still reaches the
+	 * store. With a 30 s window a multi-second bias was never written back
+	 * and every boot started that far ahead (2026-12-08, ABI116).
 	 * Signed modular subtraction also handles the u32 counter wrapping.
 	 */
 	delta = (s32)(offset - rtc_dd->persisted_offset);
-	if (!rtc_dd->has_persisted_offset || delta <= -30 || delta >= 30) {
+	if (!rtc_dd->has_persisted_offset || delta <= -1 || delta >= 1) {
 		rc = pm8xxx_rtc_write_offset(rtc_dd, offset);
 		if (rc)
 			return rc;
