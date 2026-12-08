@@ -593,8 +593,14 @@ fi
 	trap 'rm -rf "$MOD_STAGE"' EXIT
 	mkdir -p "$MOD_STAGE/lib/modules/$KERNELRELEASE"
 	if grep -q '^CONFIG_.*=m$' "$OUT_DIR/.config"; then
+		MOD_INSTALL_ARGS=()
+		# The full DWARF used to produce vmlinux BTF is build-time data.
+		if grep -qx 'CONFIG_DEBUG_INFO_BTF=y' "$OUT_DIR/.config"; then
+			MOD_INSTALL_ARGS+=(INSTALL_MOD_STRIP=1)
+		fi
 		echo "== installing modules into clean staging directory =="
-		make O="$OUT_DIR" "${MAKE_ARGS[@]}" LOCALVERSION= INSTALL_MOD_PATH="$MOD_STAGE" modules_install
+		make O="$OUT_DIR" "${MAKE_ARGS[@]}" LOCALVERSION= INSTALL_MOD_PATH="$MOD_STAGE" \
+			"${MOD_INSTALL_ARGS[@]}" modules_install
 	fi
 	python3 "$REPO_ROOT/lmi/scripts/payload_manifest.py" validate-modules \
 		"$OUT_DIR" "$KERNELRELEASE" "$MOD_STAGE/lib/modules/$KERNELRELEASE"
