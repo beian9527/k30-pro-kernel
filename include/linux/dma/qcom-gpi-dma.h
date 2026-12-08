@@ -6,6 +6,11 @@
 #ifndef QCOM_GPI_DMA_H
 #define QCOM_GPI_DMA_H
 
+#include <linux/device.h>
+#include <linux/dma-mapping.h>
+#include <linux/refcount.h>
+#include <linux/slab.h>
+
 /**
  * enum spi_transfer_cmd - spi transfer commands
  * @SPI_TX: SPI peripheral TX command
@@ -54,6 +59,31 @@ enum i2c_op {
 	I2C_READ,
 };
 
+/*
+ * A GENI buffer is usable by DMA until its GPI descriptor completes or
+ * the channel is reset. The I2C driver also holds a reference while
+ * copying data between this buffer and the caller's message.
+ */
+struct gpi_i2c_dma_buf {
+	refcount_t refs;
+	struct device *dev;
+	enum dma_data_direction dir;
+	size_t len;
+	dma_addr_t addr;
+	void *data;
+};
+
+static inline void gpi_i2c_dma_buf_put(struct gpi_i2c_dma_buf *buf)
+{
+	if (!buf || !refcount_dec_and_test(&buf->refs))
+		return;
+
+	dma_unmap_single(buf->dev, buf->addr, buf->len, buf->dir);
+	put_device(buf->dev);
+	kfree(buf->data);
+	kfree(buf);
+}
+
 /**
  * struct gpi_i2c_config - i2c config for peripheral
  *
@@ -68,6 +98,7 @@ enum i2c_op {
  * @rx_len: receive length for buffer
  * @op: i2c cmd
  * @multi_msg: is part of multi i2c r-w msgs
+ * @buf: optional reference-counted mapping for this descriptor
  */
 struct gpi_i2c_config {
 	u8 set_config;
@@ -81,6 +112,7 @@ struct gpi_i2c_config {
 	u32 rx_len;
 	enum i2c_op op;
 	bool multi_msg;
+	struct gpi_i2c_dma_buf *buf;
 };
 
 #endif /* QCOM_GPI_DMA_H */
