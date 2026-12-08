@@ -8,7 +8,6 @@
 #include <linux/efi.h>
 #include <linux/of.h>
 #include <linux/module.h>
-#include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/init.h>
 #include <linux/rtc.h>
@@ -18,6 +17,8 @@
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/stddef.h>
+#include <linux/string.h>
 #include <linux/unaligned.h>
 
 #include <asm/byteorder.h>
@@ -63,12 +64,10 @@ struct qcom_uefi_rtc_info {
  * @alarm_irq:		alarm irq number
  * @regs:		register description
  * @dev:		device structure
- * @rtc_info:		qcom uefi rtc-info structure
+ * @rtc_info_reserved:	firmware-owned bytes preserved when writing RTCInfo
  * @nvmem_cell:		nvmem cell for offset
  * @offset:		offset from epoch in seconds
  * @has_offset:		the time counter's epoch and @offset are valid
- * @persisted_offset:	last successfully stored offset
- * @has_persisted_offset: whether the storage contains a valid offset
  */
 struct pm8xxx_rtc {
 	struct rtc_device *rtc;
@@ -78,12 +77,10 @@ struct pm8xxx_rtc {
 	int alarm_irq;
 	const struct pm8xxx_rtc_regs *regs;
 	struct device *dev;
-	struct qcom_uefi_rtc_info rtc_info;
+	u8 rtc_info_reserved[sizeof_field(struct qcom_uefi_rtc_info, reserved)];
 	struct nvmem_cell *nvmem_cell;
 	u32 offset;
 	bool has_offset;
-	u32 persisted_offset;
-	bool has_persisted_offset;
 };
 
 /* On success, the caller owns the EFI variable lock. */
@@ -115,8 +112,8 @@ MODULE_IMPORT_NS("EFIVAR");
 
 static int pm8xxx_rtc_read_uefi_offset(struct pm8xxx_rtc *rtc_dd)
 {
-	struct qcom_uefi_rtc_info *rtc_info = &rtc_dd->rtc_info;
-	unsigned long size = sizeof(*rtc_info);
+	struct qcom_uefi_rtc_info rtc_info;
+	unsigned long size = sizeof(rtc_info);
 	struct device *dev = rtc_dd->dev;
 	efi_status_t status;
 	u32 offset_gps;
@@ -127,7 +124,7 @@ static int pm8xxx_rtc_read_uefi_offset(struct pm8xxx_rtc *rtc_dd)
 		return rc;
 
 	status = efivar_get_variable(QCOM_UEFI_NAME, &QCOM_UEFI_GUID, NULL,
-				     &size, rtc_info);
+				     &size, &rtc_info);
 	efivar_unlock();
 
 	if (status != EFI_SUCCESS) {
@@ -135,15 +132,16 @@ static int pm8xxx_rtc_read_uefi_offset(struct pm8xxx_rtc *rtc_dd)
 		return efi_status_to_err(status);
 	}
 
-	if (size != sizeof(*rtc_info)) {
+	if (size != sizeof(rtc_info)) {
 		dev_dbg(dev, "unexpected UEFI structure size %lu\n", size);
 		return -EINVAL;
 	}
 
-	dev_dbg(dev, "uefi_rtc_info = %*ph\n", (int)size, rtc_info);
+	dev_dbg(dev, "uefi_rtc_info = %*ph\n", (int)size, &rtc_info);
 
 	/* Convert from GPS to Unix time offset */
-	offset_gps = le32_to_cpu(rtc_info->offset_gps);
+	offset_gps = le32_to_cpu(rtc_info.offset_gps);
+	memcpy(rtc_dd->rtc_info_reserved, rtc_info.reserved, sizeof(rtc_info.reserved));
 	rtc_dd->offset = offset_gps + (u32)RTC_TIMESTAMP_EPOCH_GPS;
 
 	return 0;
@@ -151,7 +149,7 @@ static int pm8xxx_rtc_read_uefi_offset(struct pm8xxx_rtc *rtc_dd)
 
 static int pm8xxx_rtc_write_uefi_offset(struct pm8xxx_rtc *rtc_dd, u32 offset)
 {
-	struct qcom_uefi_rtc_info rtc_info = rtc_dd->rtc_info;
+	struct qcom_uefi_rtc_info rtc_info;
 	unsigned long size = sizeof(rtc_info);
 	struct device *dev = rtc_dd->dev;
 	efi_status_t status;
@@ -166,6 +164,7 @@ static int pm8xxx_rtc_write_uefi_offset(struct pm8xxx_rtc *rtc_dd, u32 offset)
 	offset_gps = offset - (u32)RTC_TIMESTAMP_EPOCH_GPS;
 
 	rtc_info.offset_gps = cpu_to_le32(offset_gps);
+	memcpy(rtc_info.reserved, rtc_dd->rtc_info_reserved, sizeof(rtc_info.reserved));
 
 	dev_dbg(dev, "efi_rtc_info = %*ph\n", (int)size, &rtc_info);
 
@@ -177,8 +176,6 @@ static int pm8xxx_rtc_write_uefi_offset(struct pm8xxx_rtc *rtc_dd, u32 offset)
 		dev_dbg(dev, "failed to write UEFI offset: %lx\n", status);
 		return efi_status_to_err(status);
 	}
-
-	rtc_dd->rtc_info = rtc_info;
 
 	return 0;
 }
@@ -272,28 +269,18 @@ static int pm8xxx_rtc_read_raw(struct pm8xxx_rtc *rtc_dd, u32 *secs)
 
 static int pm8xxx_rtc_write_offset(struct pm8xxx_rtc *rtc_dd, u32 offset)
 {
-	int rc;
-
 	if (rtc_dd->nvmem_cell)
-		rc = pm8xxx_rtc_write_nvmem_offset(rtc_dd, offset);
-	else if (rtc_dd->use_uefi)
-		rc = pm8xxx_rtc_write_uefi_offset(rtc_dd, offset);
-	else
-		return -ENODEV;
-	if (rc)
-		return rc;
+		return pm8xxx_rtc_write_nvmem_offset(rtc_dd, offset);
+	if (rtc_dd->use_uefi)
+		return pm8xxx_rtc_write_uefi_offset(rtc_dd, offset);
 
-	rtc_dd->persisted_offset = offset;
-	rtc_dd->has_persisted_offset = true;
-
-	return 0;
+	return -ENODEV;
 }
 
 static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
 {
 	u32 raw_secs;
 	u32 offset;
-	s32 delta;
 	int rc;
 
 	/*
@@ -314,28 +301,20 @@ static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
 
 	offset = secs - raw_secs;
 
-	/*
-	 * Persist as soon as the correction reaches a second. A wider window
-	 * self-locks instead of accumulating: the driver's shutdown hook runs
-	 * after userspace has already copied the EFI variable store, so only a
-	 * write made here (from the shutdown hwclock sync) still reaches the
-	 * store. With a 30 s window a multi-second bias was never written back
-	 * and every boot started that far ahead (2026-12-08, ABI116).
-	 * Signed modular subtraction also handles the u32 counter wrapping.
-	 */
-	delta = (s32)(offset - rtc_dd->persisted_offset);
-	if (!rtc_dd->has_persisted_offset || delta <= -1 || delta >= 1) {
+	/* Userspace saves the EFI store before driver shutdown. */
+	if (!rtc_dd->has_offset || offset != rtc_dd->offset) {
 		rc = pm8xxx_rtc_write_offset(rtc_dd, offset);
 		if (rc)
 			return rc;
+		rtc_dd->offset = offset;
+		rtc_dd->has_offset = true;
 	} else if (IS_ENABLED(CONFIG_EFI) && rtc_dd->use_uefi) {
+		/* An unchanged set_time still requires a writable EFI backend. */
 		rc = pm8xxx_rtc_lock_uefi_write();
 		if (rc)
 			return rc;
 		efivar_unlock();
 	}
-
-	rtc_dd->offset = offset;
 
 	return 0;
 }
@@ -415,13 +394,6 @@ static int pm8xxx_rtc_set_time(struct device *dev, struct rtc_time *tm)
 
 	if (rc)
 		return rc;
-
-	/*
-	 * A persisted offset makes the RTC readable from now on, even on a
-	 * device that booted without one: the first set_time() creates the
-	 * UEFI variable.
-	 */
-	rtc_dd->has_offset = true;
 
 	dev_dbg(dev, "set time: %ptRd %ptRt (%u + %u)\n", tm, tm,
 			secs - rtc_dd->offset, rtc_dd->offset);
@@ -696,6 +668,7 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 
 	rtc_dd->allow_set_time = of_property_read_bool(pdev->dev.of_node,
 						      "allow-set-time");
+	rtc_dd->has_offset = true;
 	if (!rtc_dd->allow_set_time) {
 		rc = pm8xxx_rtc_probe_offset(rtc_dd);
 		if (rc == -ENOENT) {
@@ -707,16 +680,10 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 			 */
 			dev_warn(rtc_dd->dev,
 				 "offset storage unavailable, RTC read disabled\n");
+			rtc_dd->has_offset = false;
 		} else if (rc) {
 			return rc;
-		} else {
-			rtc_dd->has_offset = true;
-			rtc_dd->persisted_offset = rtc_dd->offset;
-			rtc_dd->has_persisted_offset = rtc_dd->nvmem_cell ||
-						       rtc_dd->use_uefi;
 		}
-	} else {
-		rtc_dd->has_offset = true;
 	}
 
 	rc = pm8xxx_rtc_enable(rtc_dd);
@@ -752,26 +719,8 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	return devm_rtc_register_device(rtc_dd->rtc);
 }
 
-static void pm8xxx_shutdown(struct platform_device *pdev)
-{
-	struct pm8xxx_rtc *rtc_dd = platform_get_drvdata(pdev);
-	int rc;
-
-	mutex_lock(&rtc_dd->rtc->ops_lock);
-	if (!rtc_dd->allow_set_time && rtc_dd->has_offset &&
-	    (rtc_dd->nvmem_cell || rtc_dd->use_uefi) &&
-	    (!rtc_dd->has_persisted_offset ||
-	     rtc_dd->offset != rtc_dd->persisted_offset)) {
-		rc = pm8xxx_rtc_write_offset(rtc_dd, rtc_dd->offset);
-		if (rc)
-			dev_err(rtc_dd->dev, "failed to persist RTC offset: %d\n", rc);
-	}
-	mutex_unlock(&rtc_dd->rtc->ops_lock);
-}
-
 static struct platform_driver pm8xxx_rtc_driver = {
 	.probe		= pm8xxx_rtc_probe,
-	.shutdown	= pm8xxx_shutdown,
 	.driver	= {
 		.name		= "rtc-pm8xxx",
 		.of_match_table	= pm8xxx_id_table,
