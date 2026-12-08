@@ -1835,7 +1835,8 @@ static int gpi_create_i2c_tre(struct gchan *chan, struct gpi_desc *desc,
 		tre->dword[3] = u32_encode_bits(TRE_TYPE_GO, TRE_FLAGS_TYPE);
 
 		if (i2c->multi_msg)
-			tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_LINK);
+			/* Reclaim TX GO even when the following transfers only read. */
+			tre->dword[3] |= TRE_FLAGS_LINK | TRE_FLAGS_IEOB;
 		else
 			tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_CHAIN);
 	}
