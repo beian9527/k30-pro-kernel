@@ -823,8 +823,12 @@ static int ams667uu01_test_recovery(void *data, u64 value)
 	if (!ams667uu01_esd_active(ctx) || !ctx->connector) {
 		ret = -EBUSY;
 	} else {
-		ctx->recovery_requested = true;
-		mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work, 0);
+		/* Simulate lost panel output while keeping the requested brightness. */
+		ret = ams667uu01_write_brightness(ctx, 0);
+		if (!ret) {
+			ctx->recovery_requested = true;
+			mod_delayed_work(system_dfl_wq, &ctx->esd_recover_work, 0);
+		}
 	}
 	mutex_unlock(&ctx->lock);
 	return ret;
