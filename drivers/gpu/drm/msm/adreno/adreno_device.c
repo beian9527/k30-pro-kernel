@@ -265,7 +265,8 @@ static void adreno_unbind(struct device *dev, struct device *master,
 
 	if (pm_runtime_enabled(dev))
 		WARN_ON_ONCE(adreno_system_suspend(dev));
-	msm_gpu_irq_fini(gpu);
+	if (gpu->irq)
+		msm_gpu_irq_fini(gpu);
 	gpu->funcs->destroy(gpu);
 
 	priv->gpu_pdev = NULL;

@@ -2495,7 +2495,12 @@ static void a6xx_gmu_unbind(struct device *dev, struct device *master, void *dat
 {
 	struct msm_drm_private *priv = msm_drm_get_priv(master);
 	struct msm_gpu *gpu = dev_to_gpu(&priv->gpu_pdev->dev);
+	struct device *gpu_dev = &gpu->pdev->dev;
 
+	/* The component core can unwind GMU before it unbinds the GPU. */
+	if (pm_runtime_enabled(gpu_dev))
+		WARN_ON_ONCE(adreno_system_suspend(gpu_dev));
+	msm_gpu_irq_fini(gpu);
 	a6xx_gmu_destroy(to_a6xx_gpu(to_adreno_gpu(gpu)));
 }
 
