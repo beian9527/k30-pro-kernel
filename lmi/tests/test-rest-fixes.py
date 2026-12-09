@@ -406,6 +406,73 @@ static const struct h4_recv_pkt qca_recv_pkts[] = { { 4, 2, 1, 1, 255, event } }
 
 
 class RestFixes(unittest.TestCase):
+    def test_gpi_soc_ee_offsets_and_legacy_property(self):
+        source = (ROOT / "drivers/dma/qcom/gpi.c").read_text()
+        match_struct = source.split("struct gpi_match_data {", 1)[1].split("};", 1)[0]
+        match_table = source.split("static const struct gpi_match_data gpi_default_data;", 1)[1]
+        match_table = match_table.split("MODULE_DEVICE_TABLE", 1)[0]
+        selection = source.split("ret = of_property_read_variable_u32_array", 1)[1]
+        selection = "ret = of_property_read_variable_u32_array" + selection.split(
+            "\tif (!gpi_reg_layout_valid", 1)[0]
+        run_c(COMMON + r'''
+#include <errno.h>
+typedef uint64_t resource_size_t;
+struct gpi_match_data {
+''' + match_struct + r'''
+};
+struct of_device_id { const char *compatible; const struct gpi_match_data *data; };
+static const struct gpi_match_data gpi_default_data;
+''' + match_table + r'''
+struct device { void *of_node; };
+struct resource { resource_size_t start; };
+static int property_result;
+static u32 property_value;
+static int of_property_read_variable_u32_array(void *node, const char *name,
+                                             u32 *value, int min, int max) {
+    assert(!strcmp(name, "qcom,gpi-ee-offset") && min == 1 && max == 1);
+    *value = property_value;
+    return property_result;
+}
+#define dev_err_probe(dev, error, message) (error)
+static int select_offset(const char *compatible, resource_size_t base) {
+    const struct gpi_match_data *match_data = NULL;
+    struct device dev = {};
+    struct { struct device *dev; } device = { .dev = &dev }, *gpi_dev = &device;
+    struct resource resource = { .start = base }, *res = &resource;
+    u32 ee_offset;
+    int ret;
+    for (const struct of_device_id *entry = gpi_of_match; entry->compatible; entry++) {
+        if (!strcmp(entry->compatible, compatible))
+            match_data = entry->data;
+    }
+''' + selection + r'''
+    return ee_offset;
+}
+int main(void) {
+    property_result = -EINVAL;
+    assert(select_offset("qcom,sm8250-gpi-dma", 0xa00000) == 0x6000);
+    assert(select_offset("qcom,sm8250-gpi-dma", 0x900000) == 0);
+    assert(select_offset("qcom,sm8250-gpi-dma", 0x800000) == 0);
+    assert(select_offset("qcom,sm8250-gpi-dma", 0x100a00000ULL) == 0);
+    assert(select_offset("qcom,sdm845-gpi-dma", 0xa00000) == 0);
+    assert(select_offset("qcom,sm8150-gpi-dma", 0xa00000) == 0);
+    assert(select_offset("unmatched", 0xa00000) == 0);
+    const char *offset_10000[] = { "qcom,sm6350-gpi-dma", "qcom,sc7280-gpi-dma",
+                                 "qcom,sm8350-gpi-dma", "qcom,sm8450-gpi-dma" };
+    for (unsigned i = 0; i < sizeof(offset_10000) / sizeof(offset_10000[0]); i++)
+        assert(select_offset(offset_10000[i], 0xa00000) == 0x10000);
+    property_result = 1;
+    property_value = 0;
+    assert(select_offset("qcom,sm8250-gpi-dma", 0xa00000) == 0);
+    property_value = 0x6000;
+    assert(select_offset("qcom,sdm845-gpi-dma", 0xa00000) == 0x6000);
+    property_result = -ENODATA;
+    assert(select_offset("qcom,sm8250-gpi-dma", 0xa00000) == -EINVAL);
+    property_result = -EOVERFLOW;
+    assert(select_offset("qcom,sm8250-gpi-dma", 0xa00000) == -EINVAL);
+}
+''')
+
     def test_runner_preserves_input_and_failure_output(self):
         command = [sys.executable, "-c", "import sys; "
                    "print(sys.stdin.read()); print('supplier failed', file=sys.stderr); "

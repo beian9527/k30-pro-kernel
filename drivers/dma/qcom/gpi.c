@@ -469,6 +469,12 @@ struct gpi_ring {
 	bool configured;
 };
 
+struct gpi_match_data {
+	u32 ee_offset;
+	/* A nonzero base restricts this offset to one controller instance. */
+	resource_size_t ee_offset_base;
+};
+
 struct gpi_dev {
 	struct dma_device dma_device;
 	struct completion released;
@@ -2439,6 +2445,7 @@ static void gpi_unmap_registers(void *data)
 
 static int gpi_probe(struct platform_device *pdev)
 {
+	const struct gpi_match_data *match_data = device_get_match_data(&pdev->dev);
 	struct gpi_dev *gpi_dev;
 	struct resource *res;
 	unsigned int i;
@@ -2484,13 +2491,16 @@ static int gpi_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	/* The board override and match data must both fit the MMIO layout. */
+	/* Keep explicit offsets for compatibility with existing device trees. */
 	ret = of_property_read_variable_u32_array(gpi_dev->dev->of_node,
 						  "qcom,gpi-ee-offset",
 						  &ee_offset, 1, 1);
 	if (ret == -EINVAL) {
 		/* Property absent: fall back to the SoC match data. */
-		ee_offset = (uintptr_t)device_get_match_data(gpi_dev->dev);
+		ee_offset = 0;
+		if (match_data && (!match_data->ee_offset_base ||
+				   match_data->ee_offset_base == res->start))
+			ee_offset = match_data->ee_offset;
 	} else if (ret < 0) {
 		/* -ENODATA/-EOVERFLOW: the property exists but is malformed. */
 		return dev_err_probe(gpi_dev->dev, -EINVAL,
@@ -2666,19 +2676,34 @@ static void gpi_remove(struct platform_device *pdev)
 	}
 }
 
+static const struct gpi_match_data gpi_default_data;
+
+static const struct gpi_match_data gpi_ee_offset_10000 = {
+	.ee_offset = 0x10000,
+};
+
+/*
+ * SM8250 QUP1 uses the same 0x6000 subtraction as the vendor Kona driver.
+ * Match the physical controller, leaving the other instances unchanged.
+ */
+static const struct gpi_match_data gpi_sm8250_data = {
+	.ee_offset = 0x6000,
+	.ee_offset_base = 0xa00000,
+};
+
 static const struct of_device_id gpi_of_match[] = {
-	{ .compatible = "qcom,sdm845-gpi-dma", .data = (void *)0x0 },
-	{ .compatible = "qcom,sm6350-gpi-dma", .data = (void *)0x10000 },
+	{ .compatible = "qcom,sdm845-gpi-dma", .data = &gpi_default_data },
+	{ .compatible = "qcom,sm6350-gpi-dma", .data = &gpi_ee_offset_10000 },
 	/*
 	 * Do not grow the list for compatible devices. Instead use
 	 * qcom,sdm845-gpi-dma (for ee_offset = 0x0) or qcom,sm6350-gpi-dma
 	 * (for ee_offset = 0x10000).
 	 */
-	{ .compatible = "qcom,sc7280-gpi-dma", .data = (void *)0x10000 },
-	{ .compatible = "qcom,sm8150-gpi-dma", .data = (void *)0x0 },
-	{ .compatible = "qcom,sm8250-gpi-dma", .data = (void *)0x0 },
-	{ .compatible = "qcom,sm8350-gpi-dma", .data = (void *)0x10000 },
-	{ .compatible = "qcom,sm8450-gpi-dma", .data = (void *)0x10000 },
+	{ .compatible = "qcom,sc7280-gpi-dma", .data = &gpi_ee_offset_10000 },
+	{ .compatible = "qcom,sm8150-gpi-dma", .data = &gpi_default_data },
+	{ .compatible = "qcom,sm8250-gpi-dma", .data = &gpi_sm8250_data },
+	{ .compatible = "qcom,sm8350-gpi-dma", .data = &gpi_ee_offset_10000 },
+	{ .compatible = "qcom,sm8450-gpi-dma", .data = &gpi_ee_offset_10000 },
 	{ },
 };
 MODULE_DEVICE_TABLE(of, gpi_of_match);

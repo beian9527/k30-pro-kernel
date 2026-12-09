@@ -570,7 +570,6 @@
 };
 
 &gpi_dma1 {
-	qcom,gpi-ee-offset = <0x6000>;
 	status = "okay";
 };
 
