@@ -207,12 +207,21 @@ static int ttyport_set_parity(struct serdev_controller *ctrl,
 	return 0;
 }
 
-static int ttyport_wait_until_sent(struct serdev_controller *ctrl, long timeout)
+static void ttyport_wait_until_sent(struct serdev_controller *ctrl, long timeout)
 {
 	struct serport *serport = serdev_controller_get_drvdata(ctrl);
-	struct tty_struct *tty = serport->tty;
 
-	return tty_wait_until_sent(tty, timeout);
+	tty_wait_until_sent(serport->tty, timeout);
+}
+
+static int ttyport_drain(struct serdev_controller *ctrl, long timeout)
+{
+	struct serport *serport = serdev_controller_get_drvdata(ctrl);
+
+	if (!serport->port->ops || !serport->port->ops->drain)
+		return -EOPNOTSUPP;
+
+	return serport->port->ops->drain(serport->tty, timeout);
 }
 
 static int ttyport_get_tiocm(struct serdev_controller *ctrl)
@@ -257,6 +266,7 @@ static const struct serdev_controller_ops ctrl_ops = {
 	.set_parity = ttyport_set_parity,
 	.set_baudrate = ttyport_set_baudrate,
 	.wait_until_sent = ttyport_wait_until_sent,
+	.drain = ttyport_drain,
 	.get_tiocm = ttyport_get_tiocm,
 	.set_tiocm = ttyport_set_tiocm,
 	.break_ctl = ttyport_break_ctl,

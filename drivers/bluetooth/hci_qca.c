@@ -1466,10 +1466,18 @@ static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
 	if (ret)
 		goto flush;
 
-	if (hu->serdev)
-		ret = serdev_device_wait_until_sent(hu->serdev, CMD_TRANS_TIMEOUT);
-	else
-		ret = tty_wait_until_sent(hu->tty, CMD_TRANS_TIMEOUT);
+	if (hu->serdev) {
+		ret = serdev_device_drain(hu->serdev, CMD_TRANS_TIMEOUT);
+		/* QCA6390 needs confirmed drain before changing the host rate. */
+		if (ret == -EOPNOTSUPP && qca_soc_type(hu) != QCA_QCA6390) {
+			serdev_device_wait_until_sent(hu->serdev, CMD_TRANS_TIMEOUT);
+			ret = 0;
+		}
+	} else if (hu->tty->port->ops && hu->tty->port->ops->drain) {
+		ret = hu->tty->port->ops->drain(hu->tty, CMD_TRANS_TIMEOUT);
+	} else {
+		tty_wait_until_sent(hu->tty, CMD_TRANS_TIMEOUT);
+	}
 	if (ret)
 		goto flush;
 

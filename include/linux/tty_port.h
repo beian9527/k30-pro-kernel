@@ -29,6 +29,8 @@ struct tty_struct;
  *
  * @destruct: called on the final put of a port. Free resources, possibly incl.
  *	the port itself.
+ * @drain: optionally confirm the software queue and hardware transmitter are
+ *	empty, returning an error on failure
  */
 struct tty_port_operations {
 	bool (*carrier_raised)(struct tty_port *port);
@@ -36,6 +38,7 @@ struct tty_port_operations {
 	void (*shutdown)(struct tty_port *port);
 	int (*activate)(struct tty_port *port, struct tty_struct *tty);
 	void (*destruct)(struct tty_port *port);
+	int (*drain)(struct tty_struct *tty, long timeout);
 };
 
 struct tty_port_client_operations {

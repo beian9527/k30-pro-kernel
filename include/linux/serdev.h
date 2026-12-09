@@ -85,7 +85,8 @@ struct serdev_controller_ops {
 	void (*set_flow_control)(struct serdev_controller *, bool);
 	int (*set_parity)(struct serdev_controller *, enum serdev_parity);
 	unsigned int (*set_baudrate)(struct serdev_controller *, unsigned int);
-	int (*wait_until_sent)(struct serdev_controller *ctrl, long timeout);
+	void (*wait_until_sent)(struct serdev_controller *, long);
+	int (*drain)(struct serdev_controller *, long);
 	int (*get_tiocm)(struct serdev_controller *);
 	int (*set_tiocm)(struct serdev_controller *, unsigned int, unsigned int);
 	int (*break_ctl)(struct serdev_controller *ctrl, unsigned int break_state);
@@ -197,7 +198,8 @@ int devm_serdev_device_open(struct device *, struct serdev_device *);
 unsigned int serdev_device_set_baudrate(struct serdev_device *, unsigned int);
 void serdev_device_set_flow_control(struct serdev_device *, bool);
 int serdev_device_write_buf(struct serdev_device *, const u8 *, size_t);
-int serdev_device_wait_until_sent(struct serdev_device *serdev, long timeout);
+void serdev_device_wait_until_sent(struct serdev_device *, long);
+int serdev_device_drain(struct serdev_device *, long);
 int serdev_device_get_tiocm(struct serdev_device *);
 int serdev_device_set_tiocm(struct serdev_device *, int, int);
 int serdev_device_break_ctl(struct serdev_device *serdev, int break_state);
@@ -244,7 +246,8 @@ static inline int serdev_device_write_buf(struct serdev_device *serdev,
 {
 	return -ENODEV;
 }
-static inline int serdev_device_wait_until_sent(struct serdev_device *sdev, long timeout)
+static inline void serdev_device_wait_until_sent(struct serdev_device *sdev, long timeout) {}
+static inline int serdev_device_drain(struct serdev_device *sdev, long timeout)
 {
 	return -EOPNOTSUPP;
 }

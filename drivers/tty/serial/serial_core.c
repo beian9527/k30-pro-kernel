@@ -1771,7 +1771,7 @@ static void uart_tty_port_shutdown(struct tty_port *port)
 	uart_change_pm(state, UART_PM_STATE_OFF);
 }
 
-static int uart_wait_until_sent(struct tty_struct *tty, int timeout)
+static int uart_wait_tx_empty(struct tty_struct *tty, long timeout)
 {
 	struct uart_state *state = tty->driver_data;
 	struct uart_port *port;
@@ -1784,7 +1784,7 @@ static int uart_wait_until_sent(struct tty_struct *tty, int timeout)
 
 	if (port->type == PORT_UNKNOWN || port->fifosize == 0) {
 		uart_port_deref(port);
-		return -EOPNOTSUPP;
+		return -ENODEV;
 	}
 
 	/*
@@ -1845,6 +1845,26 @@ static int uart_wait_until_sent(struct tty_struct *tty, int timeout)
 	}
 	uart_port_deref(port);
 	return ret;
+}
+
+static void uart_wait_until_sent(struct tty_struct *tty, int timeout)
+{
+	uart_wait_tx_empty(tty, timeout);
+}
+
+static int uart_drain(struct tty_struct *tty, long timeout)
+{
+	if (!timeout)
+		timeout = MAX_SCHEDULE_TIMEOUT;
+
+	timeout = wait_event_interruptible_timeout(tty->write_wait,
+			tty_io_error(tty) || !tty_chars_in_buffer(tty), timeout);
+	if (timeout <= 0)
+		return timeout ?: -ETIMEDOUT;
+	if (tty_io_error(tty))
+		return -EIO;
+
+	return uart_wait_tx_empty(tty, timeout == MAX_SCHEDULE_TIMEOUT ? 0 : timeout);
 }
 
 /*
@@ -2779,6 +2799,7 @@ static const struct tty_port_operations uart_port_ops = {
 	.dtr_rts	= uart_dtr_rts,
 	.activate	= uart_port_activate,
 	.shutdown	= uart_tty_port_shutdown,
+	.drain		= uart_drain,
 };
 
 /**

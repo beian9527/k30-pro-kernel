@@ -794,12 +794,18 @@ struct qca_data {
     struct sk_buff *baudrate_skb;
     int baudrate_tx_status;
 };
+struct tty_struct;
+struct tty_port_operations {
+    int (*drain)(struct tty_struct *tty, long timeout);
+};
+struct tty_port { const struct tty_port_operations *ops; };
+struct tty_struct { struct tty_port *port; };
 struct hci_uart {
     struct work_struct write_work;
     struct serdev_device *serdev;
     struct hci_dev *hdev;
     struct qca_data *priv;
-    void *tty;
+    struct tty_struct *tty;
     const struct uart_proto *proto;
     unsigned long flags, tx_state;
     struct sk_buff *tx_skb;
@@ -945,16 +951,20 @@ static void serdev_device_write_flush(struct serdev_device *dev)
     accepted_len = 0;
 }
 
-static int serdev_device_wait_until_sent(struct serdev_device *dev, long timeout)
+static int serdev_device_drain(struct serdev_device *dev, long timeout)
 {
     assert(timeout == CMD_TRANS_TIMEOUT && !uart->tx_skb);
     assert(accepted_len >= 5);
     drained++;
     return drain_error;
 }
-static int tty_wait_until_sent(void *tty, long timeout)
+static void serdev_device_wait_until_sent(struct serdev_device *dev, long timeout)
 {
-    return serdev_device_wait_until_sent(uart->serdev, timeout);
+    assert(!"QCA6390 cannot use an unverified transmitter drain");
+}
+static void tty_wait_until_sent(struct tty_struct *tty, long timeout)
+{
+    assert(!"QCA6390 uses serdev");
 }
 '''
 
@@ -999,9 +1009,13 @@ int main(void)
     assert(qca_set_baudrate(&hdev, 14) == -ETIMEDOUT);
     assert(!live && !accepted_len && drained == 2 && settle == 1 && flushes == 2);
 
+    drain_error = -EOPNOTSUPP;
+    assert(qca_set_baudrate(&hdev, 14) == -EOPNOTSUPP);
+    assert(!live && !accepted_len && drained == 3 && settle == 1 && flushes == 3);
+
     write_error = -EIO;
     assert(qca_set_baudrate(&hdev, 14) == -EIO);
-    assert(!live && !accepted_len && hdev.stat.err_tx == 1 && flushes == 3);
+    assert(!live && !accepted_len && hdev.stat.err_tx == 1 && flushes == 4);
     return 0;
 }
 '''
