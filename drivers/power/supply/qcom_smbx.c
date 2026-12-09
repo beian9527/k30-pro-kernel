@@ -1331,7 +1331,6 @@ static const struct smb_init_register smb2_init_seq[] = {
 	{ .addr = USBIN_OPTIONS_1_CFG, .mask = HVDCP_EN_BIT, .val = 0 },
 	/*
 	 * Match downstream defaults
-	 * CHG_EN_SRC_BIT - charger enable is controlled by software
 	 * CHG_EN_POLARITY_BIT - polarity of charge enable pin when in HW control
 	 *                       pulled low on OnePlus 6 and SHIFT6mq
 	 * PRETOFAST_TRANSITION_CFG_BIT -
@@ -1344,7 +1343,7 @@ static const struct smb_init_register smb2_init_seq[] = {
 	 *                       instead of ??
 	 */
 	{ .addr = SMB2_CHGR_CFG2,
-	  .mask = CHG_EN_SRC_BIT | CHG_EN_POLARITY_BIT |
+	  .mask = CHG_EN_POLARITY_BIT |
 		  PRETOFAST_TRANSITION_CFG_BIT | BAT_OV_ECC_BIT | I_TERM_BIT |
 		  AUTO_RECHG_BIT | EN_ANALOG_DROP_IN_VBATT_BIT |
 		  CHARGER_INHIBIT_BIT,
