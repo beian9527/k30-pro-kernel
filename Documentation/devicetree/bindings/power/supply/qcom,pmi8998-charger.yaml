@@ -52,6 +52,16 @@ properties:
       a battery current limit, the board limit cannot raise this default.
     minimum: 25000
 
+  qcom,jeita-hard-thresholds:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+    description:
+      SMB5 battery hard-temperature thresholds as raw NTC ADC codes, in vendor
+      battery-profile order (cold, hot). The driver applies them only while
+      charging is disabled, and only when they narrow the inherited firmware
+      window. SMB2 does not support this property.
+
 required:
   - compatible
   - reg
@@ -63,6 +73,15 @@ required:
 
 allOf:
   - $ref: power-supply.yaml#
+  - if:
+      properties:
+        compatible:
+          enum:
+            - qcom,pmi8998-charger
+            - qcom,pm660-charger
+    then:
+      properties:
+        qcom,jeita-hard-thresholds: false
   - if:
       properties:
         compatible:
