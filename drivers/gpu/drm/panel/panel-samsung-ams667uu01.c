@@ -170,8 +170,6 @@ static int ams667uu01_send_init_seq(struct ams667uu01 *ctx)
 				     0x20);
 	mipi_dsi_dcs_write_seq_multi(&dsi, MIPI_DCS_WRITE_POWER_SAVE, 0x00);
 	mipi_dsi_msleep(&dsi, 67);
-	mipi_dsi_dcs_set_display_on_multi(&dsi);
-	mipi_dsi_msleep(&dsi, 20);
 
 	return dsi.accum_err;
 }
@@ -198,18 +196,22 @@ static int ams667uu01_write_brightness(struct ams667uu01 *ctx, u16 brightness)
 
 static int ams667uu01_on(struct ams667uu01 *ctx, u16 brightness)
 {
+	struct mipi_dsi_multi_context dsi = { .dsi = ctx->dsi };
 	int ret;
 
 	ret = ams667uu01_send_init_seq(ctx);
 	if (ret)
 		return ret;
 
-	/*
-	 * Restore the cached brightness: the freshly initialised panel
-	 * always comes up at its (very bright) power-on default.  The caller
-	 * snapshots the level under ctx->lock before starting a power cycle.
-	 */
-	return ams667uu01_write_brightness(ctx, brightness);
+	/* Apply the requested brightness before making the frame visible. */
+	ret = ams667uu01_write_brightness(ctx, brightness);
+	if (ret)
+		return ret;
+
+	mipi_dsi_dcs_set_display_on_multi(&dsi);
+	mipi_dsi_msleep(&dsi, 20);
+
+	return dsi.accum_err;
 }
 
 static int ams667uu01_off(struct ams667uu01 *ctx)
@@ -543,12 +545,7 @@ static int ams667uu01_prepare(struct drm_panel *panel)
 		ret = -ENODEV;
 	} else if (!ctx->powered) {
 		ctx->display_requested = true;
-		/*
-		 * ams667uu01_on() restores the cached level, so keep whatever
-		 * the backlight core last asked for instead of forcing a level
-		 * here: the DT has no default-brightness-level, and the
-		 * registered backlight default is the only initial value.
-		 */
+		/* The cache holds the boot default or the last requested level. */
 		ctx->esd_arm_retries = 0;
 		ret = ams667uu01_power_on(ctx, ctx->brightness);
 		ctx->last_error = ret;
@@ -912,6 +909,7 @@ static int ams667uu01_probe(struct mipi_dsi_device *dsi)
 	struct device *dev = &dsi->dev;
 	struct ams667uu01_bridge *bridge;
 	struct ams667uu01 *ctx;
+	u32 default_brightness;
 	int i, ret;
 
 	ctx = devm_drm_panel_alloc(dev, struct ams667uu01, panel,
@@ -995,11 +993,18 @@ static int ams667uu01_probe(struct mipi_dsi_device *dsi)
 	ctx->panel.prepare_prev_first = true;
 
 	{
-		const struct backlight_properties props = {
+		struct backlight_properties props = {
 			.type = BACKLIGHT_RAW,
 			.brightness = AMS667UU01_MAX_BRIGHTNESS,
 			.max_brightness = AMS667UU01_MAX_BRIGHTNESS,
 		};
+
+		if (!device_property_read_u32(dev, "default-brightness",
+					      &default_brightness) &&
+		    default_brightness > 0 &&
+		    default_brightness <= props.max_brightness)
+			props.brightness = default_brightness;
+		ctx->brightness = props.brightness;
 
 		ctx->panel.backlight =
 			devm_backlight_device_register(dev, dev_name(dev),

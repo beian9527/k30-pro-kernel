@@ -499,6 +499,8 @@
 	panel@0 {
 		compatible = "xiaomi,lmi-ams667uu01";
 		reg = <0>;
+		/* J11 XBL default: 13% of the 11-bit DCS brightness range. */
+		default-brightness = <266>;
 
 		pinctrl-0 = <&sde_dsi_active>, <&sde_te_active>, <&sde_esd_default>;
 		pinctrl-names = "default";

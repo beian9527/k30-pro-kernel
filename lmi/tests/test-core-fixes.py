@@ -128,6 +128,7 @@ struct ams667uu01 {
 };
 static struct ams667uu01 *current;
 static int init_error, off_error, reset_count, brightness_error, on_calls;
+static u16 applied_brightness;
 static unsigned int recover_queued, arm_queued, last_delay, notifications;
 static int gpio_value = 1, trylocks;
 static void *system_dfl_wq;
@@ -143,6 +144,8 @@ static int ams667uu01_on(struct ams667uu01 *c, u16 b) {
 }
 static int ams667uu01_off(struct ams667uu01 *c) { return off_error; }
 static int ams667uu01_write_brightness(struct ams667uu01 *c, u16 b) {
+    if (!brightness_error)
+        applied_brightness = b;
     return brightness_error;
 }
 static void disable_irq_nosync(int irq) { }
@@ -658,6 +661,16 @@ int main(void)
         shim = re.sub(r"static int ams667uu01_on\([^}]+\}", r'''
 static int ams667uu01_send_init_seq(struct ams667uu01 *c) {
     assert(!c->reset_gpio->value); on_calls++; return init_error;
+}
+struct mipi_dsi_multi_context { struct mipi_dsi_device *dsi; int accum_err; };
+static int display_on_calls;
+static void mipi_dsi_dcs_set_display_on_multi(struct mipi_dsi_multi_context *dsi) {
+    assert(applied_brightness == 266);
+    assert(dsi->dsi == current->dsi);
+    display_on_calls++;
+}
+static void mipi_dsi_msleep(struct mipi_dsi_multi_context *dsi, unsigned int ms) {
+    assert(display_on_calls == 1 && ms == 20);
 }''', PANEL)
         self.assertNotEqual(shim, PANEL)
         main = r'''
@@ -665,24 +678,26 @@ int main(void) {
     struct regulator rails[2]={0}; struct gpio_desc reset={1};
     struct regulator_bulk_data supplies[2]={{&rails[0],"io"},{&rails[1],"ci"}};
     struct mipi_dsi_device dsi={0}; struct ams667uu01 c={
-        .dsi=&dsi,.supplies=supplies,.reset_gpio=&reset,.brightness=300};
+        .dsi=&dsi,.supplies=supplies,.reset_gpio=&reset,.brightness=266};
     current=&c; dsi.ctx=&c; brightness_error=-EIO;
     assert(ams667uu01_prepare(&c.panel)==-EIO);
     assert(c.last_error==-EIO && c.recovery_requested && !c.powered && reset.value);
     assert(!c.supplies_enabled && !rails[0].refs && !rails[1].refs && on_calls==1);
+    assert(!display_on_calls);
     brightness_error=0;
     assert(!ams667uu01_prepare(&c.panel) && !ams667uu01_enable(&c.panel));
-    assert(c.powered && c.enabled && !c.last_error && on_calls==2 && c.brightness==300);
+    assert(c.powered && c.enabled && !c.last_error && on_calls==2 && c.brightness==266);
+    assert(display_on_calls==1);
     assert(!ams667uu01_disable(&c.panel) && !ams667uu01_unprepare(&c.panel));
     assert(!rails[0].refs && !rails[1].refs);
     puts("real on() brightness failure unwinds rails; explicit modeset restores cache PASS");
 }
 '''
         self.compile_run(shim + on + funcs + main)
-        mutant = on.replace("return ams667uu01_write_brightness(ctx, brightness);", "return 0;")
+        mutant = on.replace("ret = ams667uu01_write_brightness(ctx, brightness);", "ret = 0;")
         self.assertNotEqual(mutant, on)
         self.compile_run(shim + mutant + funcs + main,
-            assertion='ams667uu01_prepare(&c.panel)==-EIO')
+            assertion='applied_brightness == 266')
         print("swallowed real on() brightness error: same failure oracle rejected")
 
     def test_panel_lifecycle(self):
