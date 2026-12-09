@@ -13,6 +13,7 @@
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/limits.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -112,6 +113,7 @@ enum smb_generation {
 
 /* SMB5 hard temperature thresholds, hot followed by cold, big endian */
 #define SMB5_JEITA_HARD_THRESHOLD_CFG			0x98
+#define SMB5_JEITA_HARD_THRESHOLD_PROPERTY		"qcom,jeita-hard-thresholds"
 
 
 #define OTG_CFG						0x153
@@ -1565,10 +1567,48 @@ static int smb_set_fast_charge_current(struct smb_chip *chip, int pack_ua)
 	return regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG, raw);
 }
 
+/*
+ * The DT property follows the vendor battery-profile order: cold, then hot.
+ * The register stores hot first and cold second. NTC ADC codes decrease as
+ * temperature rises, so a narrower window raises the hot code and lowers the
+ * cold code.
+ *
+ * Return 0 when the requested window is a safe narrowing, 1 when the firmware
+ * window is already inside the requested window, and an error when neither
+ * window contains the other. The caller must never widen a firmware limit.
+ */
+static int smb5_validate_jeita_window(u16 inherited_hot, u16 inherited_cold,
+				      const u32 requested[2])
+{
+	u32 requested_cold = requested[0];
+	u32 requested_hot = requested[1];
+
+	if (!inherited_hot || inherited_cold == U16_MAX ||
+	    inherited_hot >= inherited_cold || requested_hot > U16_MAX ||
+	    requested_cold > U16_MAX || !requested_hot ||
+	    requested_cold == U16_MAX || requested_hot >= requested_cold)
+		return -EINVAL;
+
+	if (requested_hot == inherited_hot && requested_cold == inherited_cold)
+		return 1;
+
+	if (requested_hot >= inherited_hot && requested_cold <= inherited_cold)
+		return 0;
+
+	if (inherited_hot >= requested_hot && inherited_cold <= requested_cold)
+		return 1;
+
+	return -ERANGE;
+}
+
 static int smb_check_charge_config(struct smb_chip *chip)
 {
 	u8 thresholds[4];
+	u8 verify[4];
+	u32 requested[2];
 	unsigned int val, hot, cold;
+	int threshold_action;
+	bool configure_thresholds;
 	int rc;
 
 	rc = regmap_read(chip->regmap, chip->base + WD_CFG, &val);
@@ -1589,12 +1629,21 @@ static int smb_check_charge_config(struct smb_chip *chip)
 	if (rc)
 		return rc;
 	if (chip->gen == SMB2) {
+		if (device_property_present(chip->dev,
+					    SMB5_JEITA_HARD_THRESHOLD_PROPERTY))
+			return dev_err_probe(chip->dev, -EINVAL,
+					     "SMB2 does not support SMB5 hard JEITA thresholds\n");
+
 		/* SMB2 receives its hard temperature-limit state from the FG. */
 		if (!(val & JEITA_EN_HARDLIMIT_BIT))
 			return dev_err_probe(chip->dev, -EINVAL,
 					     "Battery hard temperature limits are disabled\n");
 	} else {
 		/* SMB5 hard limits are independent of the soft compensation bits. */
+		if (!(val & JEITA_EN_HARDLIMIT_BIT))
+			return dev_err_probe(chip->dev, -EINVAL,
+					     "Battery hard temperature limits are disabled\n");
+
 		rc = regmap_bulk_read(chip->regmap,
 				      chip->base + SMB5_JEITA_HARD_THRESHOLD_CFG,
 				      thresholds, sizeof(thresholds));
@@ -1606,6 +1655,54 @@ static int smb_check_charge_config(struct smb_chip *chip)
 		if (!hot || cold == 0xffff || hot >= cold)
 			return dev_err_probe(chip->dev, -EINVAL,
 					     "Invalid battery hard temperature thresholds\n");
+
+		configure_thresholds = device_property_present(chip->dev,
+							       SMB5_JEITA_HARD_THRESHOLD_PROPERTY);
+		if (configure_thresholds) {
+			rc = device_property_read_u32_array(chip->dev,
+							    SMB5_JEITA_HARD_THRESHOLD_PROPERTY,
+					requested, ARRAY_SIZE(requested));
+			if (rc)
+				return dev_err_probe(chip->dev, rc,
+						     "Couldn't read hard JEITA thresholds\n");
+
+			threshold_action = smb5_validate_jeita_window(hot, cold, requested);
+			if (threshold_action < 0)
+				return dev_err_probe(chip->dev, threshold_action,
+						     "Unsafe hard JEITA threshold window\n");
+
+			if (threshold_action == 0) {
+				/* Charging remains disabled until the full write verifies. */
+				put_unaligned_be16(requested[1], thresholds);
+				put_unaligned_be16(requested[0], thresholds + 2);
+				rc = regmap_bulk_write(chip->regmap,
+						       chip->base + SMB5_JEITA_HARD_THRESHOLD_CFG,
+						       thresholds, sizeof(thresholds));
+				if (rc)
+					return dev_err_probe(chip->dev, rc,
+							     "Couldn't program hard JEITA thresholds\n");
+
+				rc = regmap_bulk_read(chip->regmap,
+						      chip->base + SMB5_JEITA_HARD_THRESHOLD_CFG,
+						      verify, sizeof(verify));
+				if (rc)
+					return dev_err_probe(chip->dev, rc,
+							     "Couldn't verify hard JEITA thresholds\n");
+
+				if (get_unaligned_be16(verify) != requested[1] ||
+				    get_unaligned_be16(verify + 2) != requested[0])
+					return dev_err_probe(chip->dev, -EIO,
+							     "Hard JEITA threshold readback mismatch\n");
+
+				dev_info(chip->dev,
+					 "Programmed hard JEITA thresholds cold=0x%04x hot=0x%04x\n",
+					 requested[0], requested[1]);
+			} else {
+				dev_info(chip->dev,
+					 "Keeping narrower firmware hard JEITA thresholds hot=0x%04x cold=0x%04x\n",
+					 hot, cold);
+			}
+		}
 	}
 
 	dev_dbg(chip->dev, "Inherited JEITA configuration: 0x%02x\n", val);

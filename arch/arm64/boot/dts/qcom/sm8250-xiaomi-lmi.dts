@@ -135,9 +135,10 @@
 		charge-full-design-microamp-hours = <4700000>;
 		energy-full-design-microwatt-hours = <17500000>;
 		voltage-min-design-microvolt = <3400000>;
-		voltage-max-design-microvolt = <4460000>;
+		/* Keep the fixed float limit within the original pack's cold-zone FV. */
+		voltage-max-design-microvolt = <4450000>;
 		constant-charge-current-max-microamp = <3000000>;
-		constant-charge-voltage-max-microvolt = <4460000>;
+		constant-charge-voltage-max-microvolt = <4450000>;
 	};
 
 	vph_pwr: vph-pwr-regulator {
@@ -672,6 +673,8 @@
 	 * the value to the battery's constant-charge-current-max-microamp.
 	 */
 	qcom,fast-charge-current-max-microamp = <3000000>;
+	/* 3 A / 4.45 V stay within the OEM profile from 11°C through 48°C. */
+	qcom,jeita-hard-thresholds = <0x4b7d 0x1de6>;
 };
 
 &pm8150b_fg {
