@@ -313,7 +313,8 @@ static int psci_sys_reset(struct notifier_block *nb, unsigned long action,
 	u32 function_id = PSCI_0_2_FN_SYSTEM_RESET;
 	int ret;
 
-	if ((reboot_mode == REBOOT_WARM || reboot_mode == REBOOT_SOFT) &&
+	if (!panic_on_this_cpu() &&
+	    (reboot_mode == REBOOT_WARM || reboot_mode == REBOOT_SOFT) &&
 	    psci_system_reset2_supported) {
 		/*
 		 * reset_type[31] = 0 (architectural)
