@@ -30,6 +30,11 @@ properties:
 
   rotation: true
 
+  default-brightness:
+    $ref: /schemas/leds/backlight/common.yaml#/properties/default-brightness
+    minimum: 1
+    maximum: 2047
+
   vddio-supply:
     description: I/O and logic voltage supply
 
@@ -70,6 +75,7 @@ examples:
                     compatible = "xiaomi,lmi-ams667uu01";
                     reg = <0>;
                     rotation = <0>;
+                    default-brightness = <266>;
 
                     vddio-supply = <&vreg_l14a_1p8>;
                     vci-supply = <&vreg_l10c_3p0>;
