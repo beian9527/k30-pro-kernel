@@ -153,6 +153,7 @@ class GpuFixes(unittest.TestCase):
 #include <assert.h>
 #include <stdbool.h>
 #include <string.h>
+typedef unsigned int u32;
 #define ERR_PTR(e) ((void *)(long)(e))
 #define PTR_ERR(p) ((long)(p))
 #define IS_ERR(p) ((unsigned long)(p) >= (unsigned long)-4095)
@@ -207,6 +208,7 @@ static int devm_regulator_bulk_get_const(struct device *dev, int count,
 }
 ''' + probe + r'''
     (void)bridge;
+    (void)default_brightness;
     (void)ret;
     return 0;
 }
@@ -233,6 +235,7 @@ int main(void)
                                   "struct mipi_dsi_device { unsigned long mode_flags;", 1)
         fixture = re.sub(r"static int ams667uu01_write_brightness\([^\n]*\n[^}]*}\n",
                          "", fixture)
+        fixture = fixture.replace("static u16 applied_brightness;\n", "", 1)
         shim = r'''
 #define MIPI_DSI_MODE_LPM 1
 #define READ_ONCE(x) (x)
