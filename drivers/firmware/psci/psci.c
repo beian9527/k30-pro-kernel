@@ -13,6 +13,7 @@
 #include <linux/errno.h>
 #include <linux/linkage.h>
 #include <linux/of.h>
+#include <linux/panic.h>
 #include <linux/pm.h>
 #include <linux/printk.h>
 #include <linux/psci.h>
@@ -309,17 +310,23 @@ static int get_set_conduit_method(const struct device_node *np)
 static int psci_sys_reset(struct notifier_block *nb, unsigned long action,
 			  void *data)
 {
-	if ((reboot_mode == REBOOT_WARM || reboot_mode == REBOOT_SOFT) &&
+	u32 function_id = PSCI_0_2_FN_SYSTEM_RESET;
+	int ret;
+
+	if (!panic_on_this_cpu() &&
+	    (reboot_mode == REBOOT_WARM || reboot_mode == REBOOT_SOFT) &&
 	    psci_system_reset2_supported) {
 		/*
 		 * reset_type[31] = 0 (architectural)
 		 * reset_type[30:0] = 0 (SYSTEM_WARM_RESET)
 		 * cookie = 0 (ignored by the implementation)
 		 */
-		invoke_psci_fn(PSCI_FN_NATIVE(1_1, SYSTEM_RESET2), 0, 0, 0);
-	} else {
-		invoke_psci_fn(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0);
+		function_id = PSCI_FN_NATIVE(1_1, SYSTEM_RESET2);
 	}
+	ret = invoke_psci_fn(function_id, 0, 0, 0);
+	if (panic_on_this_cpu())
+		pr_emerg("panic reset %#x returned %d on CPU%u (IRQs disabled=%d)\n",
+			 function_id, ret, raw_smp_processor_id(), irqs_disabled());
 
 	return NOTIFY_DONE;
 }

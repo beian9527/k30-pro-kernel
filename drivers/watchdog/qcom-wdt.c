@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/panic.h>
 #include <linux/platform_device.h>
 #include <linux/watchdog.h>
 
@@ -121,7 +122,14 @@ static int qcom_wdt_restart(struct watchdog_device *wdd, unsigned long action,
 			    void *data)
 {
 	struct qcom_wdt *wdt = to_qcom_wdt(wdd);
+	bool panic_restart = panic_on_this_cpu();
+	u32 initial_en = 0, initial_sts = 0;
 	u32 timeout;
+
+	if (panic_restart) {
+		initial_en = readl_relaxed(wdt_addr(wdt, WDT_EN));
+		initial_sts = readl_relaxed(wdt_addr(wdt, WDT_STS));
+	}
 
 	/*
 	 * Trigger watchdog bite:
@@ -141,6 +149,17 @@ static int qcom_wdt_restart(struct watchdog_device *wdd, unsigned long action,
 	wmb();
 
 	mdelay(150);
+	if (panic_restart) {
+		u32 en = readl(wdt_addr(wdt, WDT_EN));
+		u32 sts = readl(wdt_addr(wdt, WDT_STS));
+		u32 bark = readl(wdt_addr(wdt, WDT_BARK_TIME));
+		u32 bite = readl(wdt_addr(wdt, WDT_BITE_TIME));
+
+		pr_emerg("qcom-wdt: panic restart returned on CPU%u (IRQs disabled=%d)\n",
+			 raw_smp_processor_id(), irqs_disabled());
+		pr_emerg("qcom-wdt: initial EN=%#x STS=%#x, after 150 ms EN=%#x STS=%#x BARK=%#x BITE=%#x\n",
+			 initial_en, initial_sts, en, sts, bark, bite);
+	}
 	return 0;
 }
 
