@@ -1255,7 +1255,9 @@ int main(void) {
 
     def test_qca_rx_power_cycle(self):
         path = "drivers/bluetooth/hci_qca.c"
-        run_c(COMMON + QCA + function("drivers/bluetooth/hci_h4.c", "h4_recv_buf", False) +
+        run_c(COMMON + QCA +
+              function("net/bluetooth/hci_h4.c", "h4_recv_skb", False) +
+              function("drivers/bluetooth/hci_h4.c", "h4_recv_buf", False) +
               function(path, "qca_set_rx") + function(path, "qca_recv") + r'''
 static const u8 response[] = { 4, 0x0e, 4, 1, 0x48, 0xfc, 1 };
 static struct qca_data qca;
@@ -1330,7 +1332,8 @@ static void gpiod_set_value_cansleep(void *gpio,int value) { assert(!value); pow
 static int gpiod_get_value_cansleep(void *gpio) { return 0; }
 static void msleep(int delay) { }
 '''
-        functions = function('drivers/bluetooth/hci_h4.c','h4_recv_buf',False)
+        functions = (function('net/bluetooth/hci_h4.c', 'h4_recv_skb', False) +
+                     function('drivers/bluetooth/hci_h4.c', 'h4_recv_buf', False))
         functions += function(path,'qca_set_rx') + function(path,'qca_recv')
         power_off = function(path,'qca_power_off')
         main = r'''
