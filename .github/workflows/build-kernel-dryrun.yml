@@ -1,0 +1,63 @@
+name: Kernel build (dry run)
+
+# 只验证配置合并与 ledger 校验，不做完整编译。
+# 通过后再把 steps 扩展成 package-deb.sh 完整构建。
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'lmi/scripts/**'
+      - 'configs/**'
+      - 'Makefile'
+      - '.github/workflows/build-kernel-dryrun.yml'
+
+jobs:
+  dryrun:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # ledger 校验要核对 git commit，浅克隆会失败
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev dwarves cpio rsync kmod \
+            device-tree-compiler zstd python3 git
+
+      - name: Toolchain info
+        run: |
+          echo "arch: $(uname -m)"
+          gcc --version | head -1
+          make --version | head -1
+          python3 --version
+
+      - name: Kernel dry run (config merge + ledger check)
+        run: |
+          bash lmi/scripts/build-kernel.sh --dry-run -O out-dryrun 2>&1 | tee dryrun.log
+
+      - name: Show result
+        if: always()
+        run: |
+          echo "=== out-dryrun ==="
+          ls -la out-dryrun/ 2>/dev/null || echo "(no output dir)"
+          echo "=== .config head ==="
+          head -30 out-dryrun/.config 2>/dev/null || echo "(no .config)"
+          echo "=== ledger ==="
+          ls -l configs/kernel-abi.ledger 2>/dev/null || echo "(no ledger)"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dryrun-result
+          path: |
+            dryrun.log
+            out-dryrun/.config
+          if-no-files-found: warn
