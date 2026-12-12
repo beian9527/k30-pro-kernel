@@ -6,10 +6,6 @@ name: Kernel build (Debian 12 container)
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'ci/lmi-7.3.8.patch'
-      - '.github/workflows/build-kernel-dryrun.yml'
 
 jobs:
   dryrun:
