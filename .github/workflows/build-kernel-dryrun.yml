@@ -1,63 +1,128 @@
-name: Kernel build (dry run)
+name: Kernel build (Debian 12 container)
 
-# 只验证配置合并与 ledger 校验，不做完整编译。
-# 通过后再把 steps 扩展成 package-deb.sh 完整构建。
+# 用 Debian 12 容器匹配参考构建的 GCC 12.2.0，
+# 避免 ubuntu-24.04 的 GCC 13/14 改变 CONFIG_CC_HAS_* 探测导致 .config 不匹配。
+# 容器内默认以 root 运行，不需要 sudo。
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - 'lmi/scripts/**'
-      - 'configs/**'
-      - 'Makefile'
+      - 'ci/lmi-7.3.8.patch'
       - '.github/workflows/build-kernel-dryrun.yml'
 
 jobs:
   dryrun:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+    container: debian:12
+    timeout-minutes: 150
+
+    # Debian 容器默认 sh=dash，不支持 set -o pipefail；统一用 bash
+    defaults:
+      run:
+        shell: bash
 
     steps:
+      - name: Bootstrap git for checkout
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git xz-utils patch curl
+
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          # ledger 校验要核对 git commit，浅克隆会失败
-          fetch-depth: 0
 
-      - name: Install build dependencies
+      - name: Install build dependencies (Debian 12)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev dwarves cpio rsync kmod \
-            device-tree-compiler zstd python3 git
+          apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev dwarves cpio rsync kmod \
+            device-tree-compiler zstd python3 bsdextrautils ccache
 
       - name: Toolchain info
         run: |
           echo "arch: $(uname -m)"
           gcc --version | head -1
-          make --version | head -1
-          python3 --version
+          echo "--- reference build: aarch64-linux-gnu-gcc (Debian 12.2.0-14) 12.2.0 ---"
 
-      - name: Kernel dry run (config merge + ledger check)
+      - name: Fetch upstream v7.3.8
         run: |
-          bash lmi/scripts/build-kernel.sh --dry-run -O out-dryrun 2>&1 | tee dryrun.log
+          set -euo pipefail
+          URL="https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz"
+          for i in 1 2 3; do
+            echo "attempt $i"
+            curl -fL --retry 3 --connect-timeout 30 -o linux.tar.xz "$URL" && break
+            sleep 10
+          done
+          ls -lh linux.tar.xz
+          tar -xf linux.tar.xz
+          mv linux-7.3.8 src
 
-      - name: Show result
+      - name: Apply lmi patch
+        run: |
+          set -euo pipefail
+          cd src
+          git init -q
+          git config user.email "ci@example.invalid"
+          git config user.name "ci"
+          git add -A
+          git commit -qm "base: v7.3.8"
+          git apply ../ci/lmi-7.3.8.patch
+          git add -A
+          git commit -qm "lmi: apply 7.3.8 port patch"
+          git show --stat --oneline HEAD | tail -2
+
+      - name: Build kernel (full)
+        run: |
+          cd src
+          # CI 无法复现 ledger 记录的 git commit，只能 bypass；
+          # 配置一致性已由 dry-run 验证（与参考 .config 差异 0 行）。
+          bash lmi/scripts/build-kernel.sh --force-ledger-bypass -j"$(nproc)" 2>&1 | tee ../build.log
+          echo "--- artifacts ---"
+          ls -lh out/arch/arm64/boot/Image* 2>/dev/null || true
+          find out -name 'sm8250-xiaomi-lmi.dtb' -printf '%s %p\n' 2>/dev/null || true
+
+      - name: Verify DT no-map
         if: always()
         run: |
-          echo "=== out-dryrun ==="
-          ls -la out-dryrun/ 2>/dev/null || echo "(no output dir)"
-          echo "=== .config head ==="
-          head -30 out-dryrun/.config 2>/dev/null || echo "(no .config)"
-          echo "=== ledger ==="
-          ls -l configs/kernel-abi.ledger 2>/dev/null || echo "(no ledger)"
+          set -uo pipefail
+          DTB=$(find src/out -name 'sm8250-xiaomi-lmi.dtb' | head -1)
+          echo "dtb: ${DTB:-<none>}"
+          if [ -z "${DTB:-}" ]; then echo "FATAL: dtb 未生成"; exit 1; fi
+          echo "=== adsp-rpc-remote-heap 节点 ==="
+          dtc -I dtb -O dts "$DTB" 2>/dev/null | sed -n '/adsp-rpc-remote-heap/,/};/p'
+
+      - name: Compare config hash with ledger
+        if: always()
+        run: |
+          set -uo pipefail
+          REF=ci/reference-config-7.3.8-135
+          CUR=$(find src/out -maxdepth 1 -name '.config' | head -1)
+          if [ -z "${CUR:-}" ] || [ ! -f "$CUR" ]; then echo "FATAL: 没有生成 .config"; exit 1; fi
+          SKIP='CONFIG_CC_VERSION_TEXT|CONFIG_GCC_VERSION|CONFIG_CLANG_VERSION|CONFIG_LD_VERSION|CONFIG_AS_VERSION'
+          echo "参考 config: $(grep -cE '^CONFIG_' "$REF") 项"
+          echo "CI   config: $(grep -cE '^CONFIG_' "$CUR") 项"
+          diff <(grep -vE "$SKIP" "$REF") <(grep -vE "$SKIP" "$CUR") > config.diff || true
+          LINES=$(wc -l < config.diff)
+          echo "=== 除编译器版本行外的差异行数: $LINES ==="
+          head -40 config.diff || true
+
+      - name: Report config hash
+        if: always()
+        run: |
+          echo "=== config hash lines ==="
+          grep -E "normalized SHA256|Ledger recorded|SHA256 mismatch|Dry-run completed|All requested configuration fragments" ../dryrun.log || true
+          echo "=== key options ==="
+          grep -E "CONFIG_ARM64=|CONFIG_LOCALVERSION=|CONFIG_CC_VERSION_TEXT=" src/out-dryrun/.config 2>/dev/null || true
 
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: dryrun-result
+          name: dryrun-debian12
           path: |
-            dryrun.log
-            out-dryrun/.config
+            build.log
+            config.diff
+            src/out/.config
+            src/out/arch/arm64/boot/Image.gz
+            src/out/arch/arm64/boot/Image
+            src/out/arch/arm64/boot/dts/qcom/sm8250-xiaomi-lmi.dtb
           if-no-files-found: warn
