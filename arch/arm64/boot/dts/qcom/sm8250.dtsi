@@ -868,7 +868,18 @@
 		adsp_rpc_remote_heap_mem: adsp-rpc-remote-heap {
 			compatible = "shared-dma-pool";
 			alloc-ranges = <0x0 0x80000000 0x0 0x80000000>;
-			reusable;
+			/*
+			 * fastrpc hands this whole region to the ADSP at probe
+			 * (qcom_scm_assign_mem, HLOS -> LPASS + ADSP_HEAP). If the
+			 * region stays reusable CMA, the page allocator can still
+			 * lend its pages to page cache / anonymous memory; under
+			 * memory pressure the kernel then writes to pages the
+			 * hypervisor has already taken away from HLOS, which resets
+			 * the device with nothing in the kernel log or pstore
+			 * (PS_HOLD reset, fatal SGI in the TZ diagnostic area).
+			 * Mark it no-map so it is never handed out.
+			 */
+			no-map;
 			alignment = <0x0 0x400000>;
 			size = <0x0 0x800000>;
 		};
